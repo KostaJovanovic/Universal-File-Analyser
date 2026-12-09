@@ -337,6 +337,10 @@ const PATCH_DIGEST = [
 // notes; small ranges stay at one or two. The archived /patch_old page carries
 // no marker, so it keeps the original PATCH_DIGEST above.
 const PATCH_DIGEST_NEW = [
+  { range: '9.60 - 9.62', notes: [
+    '**Huge TIFF pictures**, BigTIFF included, open at any size: the picture paints in as it decodes, on every processor core, and zooms down to its real pixels.',
+    'Every **full-screen view** is easier on a computer and a phone: one viewer for photos, comics, LUT frames and carved images with a counter, swipes and a tap to hide the controls; **documents** scroll as one column of pages; the **PDF view** zooms by pinch and keeps its zoom between pages; and **slides** step through like a slideshow.',
+  ] },
   { range: '9.58 - 9.59', notes: [
     'The **HTML preview** now says when a page draws itself with code it cannot run, **SVG pictures** keep the colours their stylesheet sets, and the start-up screen shows once per tab.',
   ] },
