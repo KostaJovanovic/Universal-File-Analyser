@@ -299,9 +299,15 @@ function buildDocViewer() {
     closeBtn.addEventListener('click', close);
     prevBtn.addEventListener('click', (e) => { e.stopPropagation(); go(current() - 1); });
     nextBtn.addEventListener('click', (e) => { e.stopPropagation(); go(current() + 1); });
-    // A click on the backdrop beside the pages closes - but not one that ends a text selection.
+    // A click on the backdrop beside the pages closes - but only a real click: not
+    // one that ends a text selection, and not the end of a drag (a drag that starts
+    // beside the pages ends with its click on the stage).
+    let downX = 0, downY = 0;
+    overlay.addEventListener('pointerdown', (e) => { downX = e.clientX; downY = e.clientY; }, true);
     overlay.addEventListener('click', (e) => {
         if (e.target !== overlay && e.target !== stage)
+            return;
+        if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5)
             return;
         const sel = window.getSelection && window.getSelection();
         if (sel && String(sel).length)

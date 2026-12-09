@@ -2400,8 +2400,15 @@ function ensureLightbox() {
         onSwipeDown: () => closeLightbox(),
         onChange: scheduleDetail,
     });
+    // A backdrop click closes - a real click only, not the end of a drag or swipe.
+    let downX = 0, downY = 0;
+    lightboxEl.addEventListener('pointerdown', (e) => { downX = e.clientX; downY = e.clientY; }, true);
     lightboxEl.addEventListener('click', (e) => {
-        if (e.target === lightboxEl || e.target === closeBtn)
+        if (e.target === closeBtn) {
+            closeLightbox();
+            return;
+        }
+        if (e.target === lightboxEl && Math.hypot(e.clientX - downX, e.clientY - downY) <= 5)
             closeLightbox();
     });
     document.addEventListener('keydown', (e) => {

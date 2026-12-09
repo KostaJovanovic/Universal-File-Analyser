@@ -92,8 +92,14 @@ function openSlideLightbox(start) {
     closeBtn.addEventListener('click', close);
     prevBtn.addEventListener('click', () => step(-1));
     nextBtn.addEventListener('click', () => step(1));
-    overlay.addEventListener('click', (e) => { if (e.target === overlay)
-        close(); });
+    // Backdrop click closes - a real click only: selecting slide text by dragging out
+    // past the panel ends with its click on the backdrop.
+    let downX = 0, downY = 0;
+    overlay.addEventListener('pointerdown', (e) => { downX = e.clientX; downY = e.clientY; }, true);
+    overlay.addEventListener('click', (e) => {
+        if (e.target === overlay && Math.hypot(e.clientX - downX, e.clientY - downY) <= 5)
+            close();
+    });
     document.addEventListener('keydown', onKey);
     // A sideways swipe on a touch screen turns the slide.
     let sx = 0, sy = 0;

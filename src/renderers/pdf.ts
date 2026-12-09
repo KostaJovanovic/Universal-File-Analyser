@@ -836,9 +836,15 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
       overlay._hide = function () { overlay.hidden = true; document.body.style.overflow = ''; overlay._backClose = null; };
       function close() { if (overlay._backClose) overlay._backClose(); else overlay._hide(); }
       closeBtn.addEventListener('click', close);
-      // Backdrop click closes - but not when finishing a text selection on it.
+      // Backdrop click closes - but only a real click: not the end of a text
+      // selection, and not the end of a drag. Grab-to-pan captures the pointer on
+      // the stage, so the click that follows a pan lands ON the stage and would
+      // otherwise read as a backdrop click and close the viewer mid-pan.
+      let clickX = 0, clickY = 0;
+      overlay.addEventListener('pointerdown', (e) => { clickX = e.clientX; clickY = e.clientY; }, true);
       overlay.addEventListener('click', (e) => {
         if (e.target !== overlay && e.target !== stage) return;
+        if (Math.hypot(e.clientX - clickX, e.clientY - clickY) > 5) return;
         const sel = window.getSelection && window.getSelection();
         if (sel && String(sel).length) return;
         close();
@@ -1346,7 +1352,13 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
     }
     const backClose = openOverlayBack(hide);   // device Back closes it
     closeBtn.addEventListener('click', backClose);
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) backClose(); });
+    // A real click on the backdrop only: dragging the scrollbar and letting go
+    // past the column ends with its click on the backdrop.
+    let downX = 0, downY = 0;
+    overlay.addEventListener('pointerdown', (e) => { downX = e.clientX; downY = e.clientY; }, true);
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay && Math.hypot(e.clientX - downX, e.clientY - downY) <= 5) backClose();
+    });
     document.addEventListener('keydown', onKey);
 
     syncChips();
@@ -1394,7 +1406,13 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
     function hide() { overlay.remove(); document.body.style.overflow = ''; document.removeEventListener('keydown', onKey); }
     const backClose = openOverlayBack(hide);   // device Back closes it
     closeBtn.addEventListener('click', backClose);
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) backClose(); });
+    // A real click on the backdrop only: selecting the text by dragging out past
+    // the panel ends with its click on the backdrop.
+    let downX = 0, downY = 0;
+    overlay.addEventListener('pointerdown', (e) => { downX = e.clientX; downY = e.clientY; }, true);
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay && Math.hypot(e.clientX - downX, e.clientY - downY) <= 5) backClose();
+    });
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') backClose(); };
     document.addEventListener('keydown', onKey);
   }
