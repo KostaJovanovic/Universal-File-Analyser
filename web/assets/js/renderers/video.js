@@ -4,7 +4,7 @@
    (waveform + spectrogram via audio module). */
 import { makePlayer, renderAudio } from './audio.js';
 import { renderPhoto, revealPhotoSection, openLightbox } from './photo.js';
-import { el, row, rowHelp, fmtBytes, h3help, wireInfoToggle, sha256Row, integrityCard, roundFps, asciiBar, downloadBlob, inlineLoader, yieldToMain, setPlayerFill, desktopFileToken } from '../core/util.js';
+import { el, keyOpen, row, rowHelp, fmtBytes, h3help, wireInfoToggle, sha256Row, integrityCard, roundFps, asciiBar, downloadBlob, inlineLoader, yieldToMain, setPlayerFill, desktopFileToken } from '../core/util.js';
 import { HASH_FILE_MAX, AVI_EXTRACT_MAX, FFMPEG_MEMFS_MAX, SCENE_AUTO_MAX, NATIVE_FFMPEG_CHUNK, FFMPEG_REMUX_MAX, TS_SEGMENT_BYTES, FFMPEG_FPS_PROBE_HEAD, PCM_COMPANION_MAX, VIDEO_AUDIO_DECODE_MAX, PCM_DECODE_SAMPLES_MAX, VIDEO_SHA_AUTO_MAX, VIDEO_SHA_BUTTON_MAX, MP4_MOOV_READ_MAX, MP4_AUDIO_READ_BATCH, MP4_AUDIO_READ_GAP, MP4_SAMPLE_TABLE_MAX, isLowMemoryDevice } from '../core/limits.js';
 import { parseAviHeader, openAviData, encodeWav } from './video-avi.js';
 import { appendSonyGyroCard } from './sony-rtmd.js';
@@ -118,12 +118,12 @@ function videoStage(playerEl, transport) {
 // A generated contact-sheet image. Click opens it full-size in the shared
 // lightbox (no photo tools - it's a thumbnail grid, not a single photo).
 function sheetImg(dataUrl) {
-    return el('img', {
+    return keyOpen(el('img', {
         src: dataUrl,
         alt: 'Contact sheet',
         style: 'max-width:100%; margin-top:10px; border:1px solid var(--hairline); display:block; cursor:zoom-in;',
         onclick: () => openLightbox(dataUrl, 'Contact sheet', 'Contact sheet', null, false, false)
-    });
+    }), 'Open the contact sheet full-screen');
 }
 // Determinate sibling of util.js's inlineLoader: the same inline label + ASCII
 // bar, but driven by a known step count instead of bouncing. Used by the jobs

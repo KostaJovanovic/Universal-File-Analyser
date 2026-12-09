@@ -12,36 +12,93 @@ const EMU_PER_PX = 9525; // 914400 EMU/inch ÷ 96 px/inch
 // comment node marks its place in the grid so it can be returned on close. The
 // slide sizes its text from container-query units (see .anr-pptx-slide), so at
 // the overlay's width the text renders large instead of thumbnail-sized.
-function openSlideLightbox(box: HTMLElement, label: ElChild | ElChild[]) {
-  const placeholder = document.createComment('pptx-slide');
-  box.replaceWith(placeholder);
-  box.classList.add('anr-pptx-lightboxed');
+// The deck can be stepped through in place, like a slideshow: the ‹ › buttons,
+// ← / → / PageUp / PageDown, Home / End, or a sideways swipe; the heading counts
+// "Slide 3 / 12". Each step returns the shown slide to the grid first.
+function openSlideLightbox(start: HTMLElement) {
+  const grid = start.parentElement!;
+  let box: HTMLElement | null = null, placeholder: Comment | null = null;
 
-  const closeBtn = el('button', { type: 'button', class: 'fmt-overlay-close' }, '×');
-  const header = el('div', { class: 'fmt-overlay-header' }, [el('h3', {}, label), closeBtn]);
-  const bodyEl = el('div', { class: 'fmt-overlay-body' }, [box]);
-  const inner = el('div', { class: 'fmt-overlay-inner' }, [header, bodyEl]);
+  const title = el('h3', {});
+  const navBtn = (txt: string, label: string) => el('button', { type: 'button', class: 'anr-btn anr-pptx-nav', 'aria-label': label, title: label }, txt);
+  const prevBtn = navBtn('‹', 'Previous slide (←)'), nextBtn = navBtn('›', 'Next slide (→)');
+  const closeBtn = el('button', { type: 'button', class: 'fmt-overlay-close', 'aria-label': 'Close' }, '×');
+  const header = el('div', { class: 'fmt-overlay-header' }, [title, el('div', { class: 'anr-pptx-navs' }, [prevBtn, nextBtn, closeBtn])]);
+  const bodyEl = el('div', { class: 'fmt-overlay-body' });
+  const inner = el('div', { class: 'fmt-overlay-inner', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Slide viewer' }, [header, bodyEl]);
   const overlay = el('div', { class: 'fmt-overlay anr-pptx-lightbox' }, [inner]);
   document.body.appendChild(overlay);
   document.body.style.overflow = 'hidden';
 
-  function hide() {
+  // Put the shown slide back in its place in the grid.
+  function restore() {
+    if (!box) return;
     box.classList.remove('anr-pptx-lightboxed');
     box._anrLightboxClose = null;
-    if (placeholder.parentNode) placeholder.replaceWith(box);   // return it to the grid
+    if (placeholder && placeholder.parentNode) placeholder.replaceWith(box);
     else box.remove();
+    box = placeholder = null;
+  }
+  // The slides that have finished loading (a long deck may still be filling ghosts in).
+  const slides = () => [...grid.children].filter((c) => c.classList.contains('anr-pptx-slide')) as HTMLElement[];
+  function show(b: HTMLElement) {
+    restore();
+    const list = slides(), i = list.indexOf(b);
+    placeholder = document.createComment('pptx-slide');
+    b.replaceWith(placeholder);
+    b.classList.add('anr-pptx-lightboxed');
+    // Let in-slide actions (e.g. analysing an embedded image) dismiss the lightbox
+    // so their result isn't hidden behind the overlay.
+    b._anrLightboxClose = close;
+    bodyEl.replaceChildren(b);
+    bodyEl.scrollTop = 0;
+    box = b;
+    title.textContent = 'Slide ' + (i + 1) + ' / ' + list.length;
+    prevBtn.disabled = i <= 0;
+    nextBtn.disabled = i >= list.length - 1;
+  }
+  // Step by `d` slides from the shown one (Infinity / -Infinity: to either end).
+  function step(d: number) {
+    if (!box) return;
+    const cur = box;
+    restore();
+    const list = slides(), i = list.indexOf(cur);
+    show(list[Math.max(0, Math.min(list.length - 1, i + d))] || cur);
+  }
+
+  function hide() {
+    restore();
     overlay.remove();
     document.body.style.overflow = '';
     document.removeEventListener('keydown', onKey);
   }
   const close = openOverlayBack(hide);   // Back button / Esc / outside-click all close
-  // Let in-slide actions (e.g. analysing an embedded image) dismiss the lightbox
-  // so their result isn't hidden behind the overlay.
-  box._anrLightboxClose = close;
-  function onKey(e: KeyboardEvent) { if (e.key === 'Escape') close(); }
+  function onKey(e: KeyboardEvent) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const k = e.key;
+    if (k === 'Escape') close();
+    else if (k === 'ArrowLeft' || k === 'PageUp') step(-1);
+    else if (k === 'ArrowRight' || k === 'PageDown') step(1);
+    else if (k === 'Home') step(-Infinity);
+    else if (k === 'End') step(Infinity);
+    else return;
+    e.preventDefault();
+  }
   closeBtn.addEventListener('click', close);
+  prevBtn.addEventListener('click', () => step(-1));
+  nextBtn.addEventListener('click', () => step(1));
   overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
   document.addEventListener('keydown', onKey);
+  // A sideways swipe on a touch screen turns the slide.
+  let sx = 0, sy = 0;
+  bodyEl.addEventListener('pointerdown', (e) => { sx = e.clientX; sy = e.clientY; });
+  bodyEl.addEventListener('pointerup', (e) => {
+    if (e.pointerType !== 'touch') return;
+    const dx = e.clientX - sx, dy = e.clientY - sy;
+    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) step(dx < 0 ? 1 : -1);
+  });
+  show(start);
+  closeBtn.focus({ preventScroll: true });
 }
 
 function parseXml(text: string|null) {
@@ -181,7 +238,16 @@ export async function renderPptx(file: File, resultsEl: HTMLElement) {
     // Click a grid thumbnail to open it large in the lightbox; once it IS the
     // lightboxed slide, clicks fall through to its contents (image analyse, notes).
     slideBox.addEventListener('click', () => {
-      if (!slideBox.classList.contains('anr-pptx-lightboxed')) openSlideLightbox(slideBox, 'Slide ' + (i + 1));
+      if (!slideBox.classList.contains('anr-pptx-lightboxed')) openSlideLightbox(slideBox);
+    });
+    slideBox.tabIndex = 0;
+    slideBox.setAttribute('role', 'button');
+    slideBox.setAttribute('aria-label', 'Open slide ' + (i + 1));
+    slideBox.addEventListener('keydown', (e) => {
+      if ((e.key === 'Enter' || e.key === ' ') && e.target === slideBox && !slideBox.classList.contains('anr-pptx-lightboxed')) {
+        e.preventDefault();
+        openSlideLightbox(slideBox);
+      }
     });
 
     if (xml) {

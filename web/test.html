@@ -252,6 +252,7 @@
 <div class="tst-anim"><span class="tst-anim-box" style="animation:anr-css-bar-bounce 1.8s linear infinite"></span><code>anr-css-bar-bounce</code></div>
 <div class="tst-anim"><span class="tst-anim-box" style="animation:patchWoo 1.8s linear infinite"></span><code>patchWoo</code></div>
 <div class="tst-anim"><span class="tst-anim-box" style="animation:anr-fade-in 1.8s linear infinite"></span><code>anr-fade-in</code></div>
+<div class="tst-anim"><span class="tst-anim-box" style="animation:lightbox-in 1.8s linear infinite"></span><code>lightbox-in</code></div>
 <div class="tst-anim"><span class="tst-anim-box" style="animation:anr-nav-flash 1.8s linear infinite"></span><code>anr-nav-flash</code></div>
 <div class="tst-anim"><span class="tst-anim-box" style="animation:anr-altium-ping 1.8s linear infinite"></span><code>anr-altium-ping</code></div>
 <div class="tst-anim"><span class="tst-anim-box" style="animation:anr-ghost-sweep 1.8s linear infinite"></span><code>anr-ghost-sweep</code></div>
@@ -895,6 +896,36 @@
               <button type="button" class="anr-btn anr-cam-zoombtn" aria-pressed="false">Scroll zoom off</button>
               <button type="button" class="anr-btn anr-cam-fsbtn">Fullscreen</button>
             </div>
+          </div>
+
+          <div class="tst-sub">Image lightbox (.lightbox - photo, comic, LUT, bit-plane and carved-image viewers; static replica, the real one is fixed full-screen): caption top-left (.lightbox-meta) led by a .lightbox-count "3 / 12" when there is a set, zoom control (.lightbox-zoom: - / % / +, hidden below 640px where pinch and double-tap replace it) and Close top-right, prev/next chips (.lightbox-nav) on the edges, tools in one bar under the picture (.lightbox-toolbar; a single sideways-scrolling row below 640px) and the gallery's own buttons in .lightbox-actions (an .is-active one is a switched-on choice, like the LUT's Original / Through LUT). .lightbox-status is the centre notice: "Loading…" for a slow picture, or why one can't be shown. Click toggles fit / actual pixels (double-tap on touch), a single tap on touch hides the controls (.lightbox--bare), swipe steps through a set, swipe up or down closes. The document and PDF readers reuse the top bar, the zoom control and the edge chips.</div>
+          <div class="tst-stage tst-stage--dark tst-stage--rel" style="height:340px;overflow:hidden">
+            <p class="lightbox-meta"><span class="lightbox-count">3 / 12</span>IMG_2041.TIF · 48751 × 53910 · 6.0 GB</p>
+            <div class="lightbox-zoom">
+              <button type="button" class="lightbox-zoom-btn" aria-label="Zoom out">−</button>
+              <button type="button" class="lightbox-zoom-pct">11%</button>
+              <button type="button" class="lightbox-zoom-btn" aria-label="Zoom in">+</button>
+            </div>
+            <button type="button" class="lightbox-close">Close</button>
+            <button type="button" class="lightbox-nav lightbox-prev" aria-label="Previous">&#8249;</button>
+            <button type="button" class="lightbox-nav lightbox-next" aria-label="Next">&#8250;</button>
+            <div class="lightbox-center">
+              <div class="lightbox-img-wrap" style="width:300px;height:170px;background:linear-gradient(135deg,#1b2a4a,#6a4a2a 60%,#c9893a)"></div>
+              <div class="lightbox-toolbar">
+                <button type="button" class="lightbox-tool-btn">Focus peaking</button>
+                <button type="button" class="lightbox-tool-btn is-active">Highlights</button>
+                <button type="button" class="lightbox-tool-btn">Shadows</button>
+                <button type="button" class="lightbox-tool-btn">Pixelated</button>
+              </div>
+              <div class="lightbox-actions">
+                <button type="button" class="lightbox-tool-btn">Original</button>
+                <button type="button" class="lightbox-tool-btn is-active">Through LUT</button>
+              </div>
+            </div>
+          </div>
+          <div class="tst-stage tst-stage--dark tst-stage--rel" style="height:120px;overflow:hidden">
+            <p class="lightbox-meta"><span class="lightbox-count">Page 4 / 31</span></p>
+            <p class="lightbox-status">Loading…</p>
           </div>
 
           <div class="tst-sub">Clip render progress chip (.anr-gcode-clipstat - pinned top-centre over the canvas while the G-code viewer exports a video)</div>

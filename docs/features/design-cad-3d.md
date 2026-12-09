@@ -130,7 +130,10 @@ of the colour cube it defines.
 grade stack carrying a baked 3D LUT). Built in `lut.js`.
 
 **How to use it.** Click **Choose photo or video** to preview the LUT
-applied to your own image/video instead of the built-in test chart.
+applied to your own image/video instead of the built-in test chart. Click a
+frame to open it full-screen: the arrows step from frame to frame, and the
+**Original** / **Through LUT** buttons swap the picture in place, keeping the
+zoom and position, so the grade can be compared at any spot.
 
 ```demo
 btn: Choose photo or video

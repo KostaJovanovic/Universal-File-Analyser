@@ -4286,6 +4286,17 @@ audio { width: 100%; }
   font-family: var(--font-mono);
   font-size: var(--t-small);
 }
+/* A big TIFF painting in while it decodes (tiff.ts decodeTiffStreamed): the
+   canvas holds the final shape from the start, the undecoded part shows the
+   surface behind it, and each strip fills in from the top. */
+.anr-tiff-live canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  margin: 0 auto 16px;
+  background: var(--surface);
+  border: var(--bd-hairline);
+}
 
 /* ---------- DETAILS (raw dump) ---------- */
 details {
@@ -6655,20 +6666,26 @@ a.fmt-item-ext:hover { color: var(--accent); text-decoration: underline; text-un
 }
 
 /* ---------- LIGHTBOX ---------- */
+/* Full-screen stage. A top bar (caption left; zoom control and Close right) and
+   the tool bars under the picture float over it. The picture is fitted to the
+   space between them and, zoomed, is clipped by the stage - it never covers
+   the controls. A click on the empty backdrop closes it; .lightbox-center lets
+   those clicks through (pointer-events) so every viewer's backdrop handler,
+   which tests e.target === overlay, keeps working. */
 .lightbox {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.85);
+  background: rgba(0, 0, 0, 0.92);
   z-index: 1000;
   display: none;
-  align-items: center;
-  justify-content: center;
-  padding: 12px;
-  padding-bottom: 5vh;
   cursor: zoom-out;
+  overscroll-behavior: contain;
   -webkit-tap-highlight-color: transparent;
+  animation: lightbox-in var(--dur-fast, 0.15s) ease-out;
 }
 .lightbox:not([hidden]) { display: flex; }
+@keyframes lightbox-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .lightbox { animation: none; } }
 .lightbox img {
   width: 100%;
   height: 100%;
@@ -6714,14 +6731,76 @@ a.fmt-item-ext:hover { color: var(--accent); text-decoration: underline; text-un
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  max-width: 100%;
-  max-height: 100%;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 64px 0 12px;               /* the top bar's height; photo.ts sizeWrap counts the same */
   overflow: hidden;
+  pointer-events: none;
 }
+.lightbox-center > * { pointer-events: auto; }
 .lightbox-img-wrap {
   position: relative;
+  flex: none;
+  will-change: transform;
 }
+/* Full-detail window of a reduced preview (streamed TIFF), placed over the part of
+   the picture it covers. photo.ts loadDetail places it by transform from the
+   top-left corner (a transform isn't pixel-rounded; left/top would be, and the
+   zoom magnifies the rounding). */
+.lightbox-detail {
+  position: absolute;
+  left: 0; top: 0;
+  z-index: 1;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+.lightbox-detail[hidden] { display: none; }
+/* Thin accent line along the top edge while that detail decodes. */
+.lightbox-detail-bar {
+  position: absolute;                 /* the lightbox's box, not the viewport - see .lightbox-close */
+  top: 0; left: 0; right: 0;
+  height: 2px;
+  z-index: 11;
+  background: var(--accent);
+  transform-origin: left;
+  transition: transform 0.15s linear;
+}
+.lightbox-detail-bar[hidden] { display: none; }
+.lightbox-img-wrap.is-zoom-anim { transition: transform 0.24s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.24s ease; }
+@media (prefers-reduced-motion: reduce) { .lightbox-img-wrap.is-zoom-anim { transition: none; } }
+/* Zoom control, top right beside Close: - / % (fit <-> actual pixels) / +. */
+.lightbox-zoom {
+  position: absolute;                 /* the lightbox's box, not the viewport - see .lightbox-close */
+  top: 16px; right: 96px;
+  z-index: 10;
+  display: flex;
+  height: 40px;
+  border: 1px solid var(--border-on-dark-strong);
+  background: rgba(0, 0, 0, 0.55);
+}
+.lightbox-zoom-btn,
+.lightbox-zoom-pct {
+  background: transparent;
+  border: 0;
+  color: var(--on-dark);
+  font-family: var(--font-mono);
+  cursor: pointer;
+  transition: background var(--dur-fast) ease;
+}
+.lightbox-zoom-btn { width: 40px; font-size: 18px; line-height: 1; }
+.lightbox-zoom-pct {
+  min-width: 64px;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  border-left: 1px solid var(--border-on-dark);
+  border-right: 1px solid var(--border-on-dark);
+  font-variant-numeric: tabular-nums;
+}
+.lightbox-zoom-btn:hover,
+.lightbox-zoom-pct:hover { background: var(--border-on-dark); }
 .lightbox-peaking {
   position: absolute;
   inset: 0;
@@ -6754,23 +6833,25 @@ a.fmt-item-ext:hover { color: var(--accent); text-decoration: underline; text-un
   z-index: 5;
 }
 .lightbox-focus-dot[hidden] { display: none; }
-.lightbox-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 6px;
-  margin-top: 8px;
-}
-.lightbox-toolbar:empty { display: none; }
-/* Gallery action bar (Analyse / Download …) - reuses .lightbox-tool-btn chips. */
+/* Tool bars under the picture. Positioned and stacked above it, so a zoomed
+   picture slides UNDER them, with a backing so they stay legible over it. */
+.lightbox-toolbar,
 .lightbox-actions {
+  position: relative;
+  z-index: 4;
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
   gap: 6px;
-  margin-top: 8px;
+  max-width: calc(100% - 24px);
+  padding: 4px;
+  background: rgba(0, 0, 0, 0.55);
+  box-sizing: border-box;
 }
-.lightbox-actions:empty { display: none; }
+.lightbox-toolbar:empty,
+.lightbox-actions:empty,
+.lightbox-toolbar[hidden] { display: none; }
+/* Gallery action bar (Analyse / Download …) - reuses .lightbox-tool-btn chips. */
 /* Prev/next arrows for stepping through a gallery, on the left/right edges. Same
    high-contrast chip treatment as .lightbox-close so they stay legible over any
    image. Sharp-cornered, per the site's no-rounded-corners rule. */
@@ -6827,21 +6908,101 @@ a.fmt-item-ext:hover { color: var(--accent); text-decoration: underline; text-un
   opacity: 0.35;
   cursor: not-allowed;
 }
+/* The caption is the top bar's left side: name and size, never over the picture. */
 .lightbox-meta {
   position: absolute;                 /* the lightbox's box, not the viewport - see .lightbox-close */
-  bottom: 16px; left: 50%;
-  transform: translateX(-50%);
+  top: 16px; left: 16px;
+  z-index: 10;
+  margin: 0;
+  height: 40px;
+  line-height: 40px;
+  box-sizing: border-box;
   color: rgba(255, 255, 255, 0.78);
   font-family: var(--font-mono);
   font-size: 11px;
   letter-spacing: 0.06em;
   text-transform: uppercase;
   white-space: nowrap;
-  max-width: 90%;
+  max-width: calc(100% - 290px);      /* clear of the zoom control and Close */
   overflow: hidden;
   text-overflow: ellipsis;
-  padding: 6px 12px;
-  background: rgba(0,0,0,0.4);
+  padding: 0 12px;
+  background: rgba(0, 0, 0, 0.55);
+}
+.lightbox-meta:empty { display: none; }
+.lightbox-tool-btn { flex: none; }
+/* "3 / 12" at the head of the caption when stepping through a set. */
+.lightbox-count {
+  color: var(--on-dark);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  margin-right: 10px;
+  padding-right: 10px;
+  border-right: 1px solid var(--border-on-dark-strong);
+}
+/* Centre-stage notice: "Loading…" for a slow picture, or why one can't be shown. */
+.lightbox-status {
+  position: absolute;                 /* the lightbox's box, not the viewport - see .lightbox-close */
+  top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 6;
+  margin: 0;
+  padding: 10px 16px;
+  max-width: calc(100% - 48px);
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid var(--border-on-dark-strong);
+  color: var(--on-dark);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-align: center;
+  pointer-events: none;
+}
+.lightbox-status[hidden] { display: none; }
+/* Keyboard focus on the dark stage: the page's focus ring can vanish against it. */
+.lightbox button:focus-visible,
+.lightbox [tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* The readers' page area takes focus on open (so Space scrolls); it is not a control. */
+.lightbox [tabindex="-1"]:focus { outline: none; }
+/* A single tap on a phone hides the controls so the picture has the whole screen;
+   another brings them back (util.ts attachZoomPan). */
+.lightbox-close, .lightbox-meta, .lightbox-zoom, .lightbox-nav,
+.lightbox-toolbar, .lightbox-actions {
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease, opacity var(--dur-fast, 0.15s) ease;
+}
+.lightbox--bare :is(.lightbox-close, .lightbox-meta, .lightbox-zoom, .lightbox-nav, .lightbox-toolbar, .lightbox-actions) {
+  opacity: 0;
+  pointer-events: none;
+}
+/* Phones and narrow windows: pinch and double-tap replace the zoom buttons, the
+   caption takes the room they had, the tools become ONE row that scrolls
+   sideways instead of stacking over the picture, and the prev/next chips shrink
+   to the edges (swiping steps through a gallery too). */
+@media (max-width: 640px) {
+  .lightbox-close { top: 12px; right: 12px; }
+  .lightbox-meta { top: 12px; left: 12px; max-width: calc(100% - 110px); }
+  .lightbox-zoom { display: none; }
+  .lightbox-center { padding: 60px 0 calc(8px + env(safe-area-inset-bottom, 0px)); }
+  .lightbox-toolbar,
+  .lightbox-actions {
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    justify-content: safe center;     /* centred while it fits, scrollable from the start when not */
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .lightbox-toolbar::-webkit-scrollbar,
+  .lightbox-actions::-webkit-scrollbar { display: none; }
+  .lightbox-tool-btn { padding: 10px 12px; }
+  .lightbox-nav { width: 36px; height: 52px; font-size: 24px; opacity: 0.85; }
+  .lightbox-prev { left: 6px; }
+  .lightbox-next { right: 6px; }
 }
 
 /* ---------- UNKNOWN FILE RESULTS ---------- */
@@ -8523,6 +8684,19 @@ a.fmt-item-ext:hover { color: var(--accent); text-decoration: underline; text-un
   cursor: default;
 }
 .anr-pptx-slide.anr-pptx-lightboxed:hover { border-color: var(--hairline); }
+.anr-pptx-lightbox .fmt-overlay-header h3 { margin: 0; font-variant-numeric: tabular-nums; }
+/* Previous / next slide beside the close cross. */
+.anr-pptx-navs { display: flex; align-items: center; gap: 6px; }
+.anr-pptx-nav { min-width: 40px; min-height: 36px; padding: 0 10px; font-size: 18px; line-height: 1; }
+.anr-pptx-nav:disabled { opacity: 0.35; cursor: default; }
+.anr-pptx-navs .fmt-overlay-close { margin-left: 6px; min-width: 36px; min-height: 36px; }
+/* Phones: the slide fills the width and the overlay hugs the screen. */
+@media (max-width: 640px) {
+  .anr-pptx-lightbox { padding: 8px; }
+  .anr-pptx-lightbox .fmt-overlay-inner { max-height: 94vh; }
+  .anr-pptx-lightbox .fmt-overlay-header { padding: 10px 12px 0; }
+  .anr-pptx-lightbox .fmt-overlay-body { padding: 0 12px 12px; }
+}
 
 /* CSV / TSV data table */
 .anr-table-wrap {
@@ -9462,6 +9636,40 @@ a.stats-ext-link:hover { color: var(--accent); text-decoration: none; }
   margin: 0 auto;
   user-select: text;
   -webkit-user-select: text;
+}
+/* Document reader (paged.ts openDocLightbox): the stage fills the space under the
+   top bar and scrolls through every page in one column. The column is the sheet
+   width; its CSS zoom is the reader's zoom. Pages off screen skip rendering
+   (content-visibility), so a 600-page document scrolls as freely as a short one. */
+#anr-doc-viewer .anr-doc-stage {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  touch-action: pan-x pan-y;          /* a pinch is ours (paged.ts), not a page zoom */
+  overscroll-behavior: contain;
+  scrollbar-color: var(--border-on-dark-strong) transparent;
+}
+.anr-doc-col {
+  width: 760px;                       /* PAGE_W in paged.ts */
+  margin: 0 auto;
+  padding: 12px 0 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.anr-doc-col > .anr-page--lightbox {
+  flex: none;
+  max-width: none;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 760px auto 1075px;
+}
+/* A counter on its own (the readers' "Page 3 / 12") needs no divider after it. */
+.lightbox-count:only-child { margin: 0; padding: 0; border: 0; }
+/* On a phone the pages fill the width and scrolling is the way through, so the
+   edge arrows would only sit on the text. */
+@media (max-width: 640px) {
+  #anr-doc-viewer .lightbox-nav { display: none; }
 }
 
 /* PDF page viewer: a canvas with a selectable, position-aligned text layer

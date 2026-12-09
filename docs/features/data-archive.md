@@ -321,8 +321,13 @@ URLs up front.
 minimal built-in reader), or `.cbr`/`.cb7` (via the lazy libarchive
 unrar/7z WASM loader). Built in `comic.js`.
 
-**How to use it.** Click **Read (N pages)** to open the page reader/
-lightbox starting from page 1.
+**How to use it.** Click **Read (N pages)** to open the reader at page 1, or
+a thumbnail to open it at that page. The reader is the shared full-screen
+image viewer (see `images.md`, "Full-screen viewer"): side arrows, a swipe,
+**←** / **→**, **PageUp** / **PageDown** and **Home** / **End** turn pages, a
+**3 / 40** counter shows where you are, and pinch / wheel zoom work as for a
+photo. The next page is unpacked while you read, so turning to it is instant;
+a page that can't be shown says so instead of leaving the screen blank.
 
 ```demo
 btn: Read (48 pages)

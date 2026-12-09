@@ -193,6 +193,74 @@ sensor reconstruction, so it may not exactly match what a dedicated RAW
 developer produces. Demosaic RAW downloads ImageMagick's WASM build
 (~15 MB) only on click.
 
+### TIFF and BigTIFF, at any size
+
+**What it does.** Browsers can't show a TIFF, so Analyser decodes it itself,
+straight off the disk one strip at a time, and runs the normal photo
+analysis on the result. Nothing is ever read whole, so a multi-gigabyte
+print or panorama file opens too. Strips are decompressed in parallel on up
+to 8 background workers: a 6 GB, 2.6-gigapixel BigTIFF takes about 10
+seconds on a 6-core desktop once the file is in the computer's disk cache.
+The first open from a spinning hard drive is limited by the drive instead
+(around 40 seconds for 6 GB). The picture appears straight away in its final
+shape and paints in strip by strip as it decodes. A picture too big for the screen is averaged down to a preview
+of up to 36 megapixels (24 or 12 on lighter devices); the File info card
+still reports the real dimensions and says how far it was reduced. The
+full-screen viewer is still zoomable all the way to the original's real
+pixels: once you zoom past what the preview can show and stop, it decodes
+just the part on screen from the file, at screen resolution, and lays it
+over the preview, painting it in section by section (a thin line along the
+top shows its progress). When you move on, the sharp part you had stays up
+until the new one has finished painting over it. At actual
+pixels that takes about a third of a second; a wide view just past the
+preview's detail takes about a second, since more of the file sits behind it.
+
+**How to reach it.** Automatic - drop a `.tif`/`.tiff`. Built in `tiff.js`
+(`tiffStreamPreview`, `decodeTiffRegion` and the worker pool), with the
+strip decoder in `lib/tiff-strips.js` run by `lib/tiff-worker.js`; called
+from `photo.js`.
+
+**Notes / limits.** Covers classic TIFF and BigTIFF with 8-bit greyscale or
+RGB(A) pixels, stored in strips, uncompressed or Deflate-compressed (with or
+without the horizontal predictor). Tiled, LZW, JPEG-in-TIFF, 16-bit and CMYK
+files fall back to the earlier path: the pages card for a multi-page file,
+otherwise the metadata readout. A multi-page TIFF that is small enough keeps
+its pages card; one too big for it shows its first page.
+
+### Full-screen viewer
+
+**What it does.** Clicking the photo preview (or the histogram, a bit
+plane, a carved image, a comic page or a LUT frame) opens it full-screen.
+The caption sits top-left, led by a **3 / 12** counter when there is a set
+to step through; the zoom control and **Close** sit top-right; the photo
+tools sit in one bar under the picture. Comics, LUT frames, bit planes and
+carved-image galleries all use this one viewer, so they all behave the same.
+A slow picture shows **Loading…** rather than an empty screen, and one that
+can't be displayed says so.
+
+**How to use it.** Mouse: the wheel zooms towards the pointer, a click
+switches between fit-to-screen and actual pixels, and dragging pans once
+zoomed; on a trackpad, a two-finger scroll moves a zoomed picture and a pinch
+zooms. The **- / % / +** control does the same, and the % button shows the
+zoom against actual pixels. Keys: **+** and **-** zoom, **0** fits, **1**
+shows actual pixels, **←** / **→** (or **PageUp** / **PageDown**) step
+through a set, **Home** / **End** jump to its first or last, **Esc** closes.
+**Tab** stays inside the viewer, and closing it returns focus to what opened
+it. On a phone: pinch to zoom, double-tap for fit / actual pixels, a single
+tap hides or shows the controls, swipe sideways for the next or previous
+image, swipe up or down to close, and slide the tool bar sideways to reach
+every tool.
+
+A comic reader unpacks the next page while you read, so turning the page is
+instant. A LUT frame has **Original** and **Through LUT** buttons that swap
+the picture in place, keeping the zoom and position, so the grade can be
+compared at the same spot; the arrows step from frame to frame. A carved
+image offers the gallery's **Analyse** and **Download** in the viewer.
+
+**Notes / limits.** You can zoom to four times actual pixels, so single
+pixels can be inspected. A zoomed picture can't be dragged off the screen,
+and it slides under the controls rather than covering them.
+
 ### Broken/truncated/corrupt image recovery
 
 **What it does.** When a recognised image fails to decode, Analyser
@@ -508,8 +576,8 @@ at the end of the file - after the low-res thumbnail and every smaller level.
 
 ### Browser-undecodable image formats
 
-**What it does.** For image formats no browser can decode (JPEG XL, TIFF,
-JPEG 2000, TGA, OpenEXR, Radiance HDR, PCX, SGI, Sun Raster, CorelDRAW, WMF/EMF, farbfeld, and PSD/PSB when not otherwise handled),
+**What it does.** For image formats no browser can decode (JPEG XL, TIFF
+variants the streamed decoder above doesn't cover, JPEG 2000, TGA, OpenEXR, Radiance HDR, PCX, SGI, Sun Raster, CorelDRAW, WMF/EMF, farbfeld, and PSD/PSB when not otherwise handled),
 Analyser shows a clear "browser limitation" banner plus whatever
 EXIF/IPTC/XMP/ICC metadata exifr can still read from the raw bytes, rather
 than a bare decode error.

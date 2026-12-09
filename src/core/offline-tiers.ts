@@ -119,6 +119,7 @@ export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[
       './assets/js/renderers/email.js', './assets/js/renderers/dataview.js', './assets/js/renderers/diagram.js',
       './assets/js/renderers/iwork.js', './assets/js/renderers/timeline.js', './assets/js/renderers/gitobject.js',
       './assets/js/renderers/paged.js', './assets/js/renderers/proprietary-formats.js', './assets/js/renderers/tiff.js',
+      './assets/js/lib/tiff-strips.js', './assets/js/lib/tiff-worker.js',
       './assets/js/renderers/mpo.js', './assets/js/renderers/ico.js', './assets/js/renderers/embedded-images.js',
       './assets/js/renderers/gif-encode.js', './assets/js/renderers/webp-frames.js', './assets/js/renderers/media-reverse.js', './assets/js/renderers/compare.js',
       // Editing-project / engine viewers + the video gyro-metadata helper, kept in

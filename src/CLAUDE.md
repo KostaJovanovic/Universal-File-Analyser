@@ -145,6 +145,13 @@ js/
                     via ROUTES in app.js). Inventory by domain:
     photo.js · photo-convert.js · photo-recover.js · sonify.js · tiff.js · mpo.js · ico.js · embedded-images.js
       — photo analysis (EXIF, histogram, OCR), HEIC/RAW conversion, multi-image;
+      tiff.js decodes TIFF/BigTIFF of any size straight off the File (no browser
+      decodes TIFF): tiffStreamPreview paints a reduced preview in strip by
+      strip, and decodeTiffRegion serves the lightbox's on-demand full-detail
+      zoom (photo.ts loadDetail). Both run through a pool of lib/tiff-worker.js
+      workers - strips are READ on the main thread in file order (a spinning
+      disk streams instead of seeking between parallel readers) and decoded in
+      the workers; a dead worker's strip is decoded in-thread instead.
       photo-recover.js salvages broken/truncated/corrupt stills (repair a cut-off
       JPEG/PNG, rebuild a damaged JPEG header from a reference photo, carve
       embedded images out of a blob) - the stills twin of video-recover.js.
@@ -371,6 +378,11 @@ js/
                     whole file into a 32-bit WASM heap, so it only gets what
                     this can't read: RAR, 7z, CAB, xz/zstd/bzip2 tarballs,
                     UDF-only discs) ·
+                    tiff-strips / tiff-worker (the DOM-free half of
+                    renderers/tiff.ts: openTiffStrips reads the first image
+                    directory; stripBands decodes ONE strip into per-band partial
+                    sums, which tiff.ts merges - an output band can straddle two
+                    strips. Compiled by both tsconfigs, so no DOM types) ·
                     hash-stream / hash-client / hash-worker (streaming SHA-256,
                     SHA-1, SHA-512, MD5 and CRC-32 that carry state between
                     slices, run in a module worker. core/util.ts's sha256Hex and

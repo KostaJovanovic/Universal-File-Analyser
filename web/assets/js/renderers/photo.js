@@ -6,18 +6,18 @@
    - GPS map via lazy-loaded Leaflet + OSM
    - On-device OCR via lazy-loaded Tesseract.js with language picker
    - SHA-256 file hash */
-import { el, row, rowHelp, fmtBytes, h3help, wireInfoToggle, fileExt, sha256Row, loadScript, loadCss, cloudFileWarning, errorCard, attachZoomPan, openOverlayBack, timeAnomalies, timeAnomalyCard, downloadBlob, inlineLoader, afterPaint, yieldToMain, setPlayerFill } from '../core/util.js';
+import { el, row, rowHelp, fmtBytes, h3help, wireInfoToggle, fileExt, sha256Row, loadScript, loadCss, cloudFileWarning, errorCard, attachZoomPan, openOverlayBack, lightboxOpened, keyOpen, timeAnomalies, timeAnomalyCard, downloadBlob, inlineLoader, afterPaint, yieldToMain, setPlayerFill } from '../core/util.js';
 import { HEIC_EXTS, RAW_EXTS } from '../core/formats.js';
 import { convertHeic, extractRawPreview, convertWithImageMagick, demosaicRaw, extractRawJpegs, extractX3fPreview } from './photo-convert.js';
 import { ascii, latin1, utf8, inflate, findBytes, hexByte, hexBytes } from '../core/binutil.js';
 import { decodeGifFrames } from './gif-frames.js';
 import { decodeWebpFrames } from './webp-frames.js';
-import { ANIM_PIXEL_BUDGET, CGBI_REPAIR_MAX, SCAN_SMALL, OCR_CANVAS_MAX_PX, CANVAS_EDGE_MAX, LSB_PLANE_MAX_PX, PNG_TEXT_INFLATE_MAX, IMAGE_CONTAINER_PEEK, GIF_FRAMES_FILE_MAX } from '../core/limits.js';
+import { ANIM_PIXEL_BUDGET, CGBI_REPAIR_MAX, SCAN_SMALL, OCR_CANVAS_MAX_PX, CANVAS_EDGE_MAX, LSB_PLANE_MAX_PX, WALL_PARSE, PNG_TEXT_INFLATE_MAX, IMAGE_CONTAINER_PEEK, GIF_FRAMES_FILE_MAX } from '../core/limits.js';
 import { isCgbiPng, cgbiToPngBlob } from '../lib/cgbi.js';
 import { encodeAnimatedGif } from './gif-encode.js';
 import { buildIcoImagesCard } from './ico.js';
 import { buildMpoImagesCard } from './mpo.js';
-import { buildTiffPagesCard } from './tiff.js';
+import { buildTiffPagesCard, decodeTiffStreamed, decodeTiffRegion } from './tiff.js';
 import { buildEmbeddedImagesCard } from './embedded-images.js';
 import { computeElaCanvas, analyzeJpegQuantization, computeJpegGhosts, lsbChiSquare, parseXmpHistory, checkIptcDigest } from './photo-forensics.js';
 import { diagnoseImage, repairJpeg, repairPng, decodePngPartial, extractJpegTables, spliceJpegHeader, rebuildHeaderlessJpeg, carveImages, repairHeifContainer, ensureJpegHuffman } from './photo-recover.js';
@@ -176,10 +176,10 @@ async function renderPhotoRecovery(file, bytes, diag, resultsEl, signal) {
         signal.addEventListener('abort', () => URL.revokeObjectURL(url), { once: true });
         out.appendChild(el('p', {}, note));
         if (ok) {
-            out.appendChild(el('img', {
+            out.appendChild(keyOpen(el('img', {
                 src: url, alt: 'Recovered image', style: 'max-width:100%; display:block; border:1px solid var(--hairline); margin-top:10px; cursor:zoom-in;',
                 onclick: () => openLightbox(url, 'Recovered image', 'Recovered image', null, false, false),
-            }));
+            }), 'Open the recovered image full-screen'));
         }
         else {
             out.appendChild(el('p', { class: 'anr-hint' }, 'The recovered file can’t be shown inline in this browser, but the download below opens in desktop viewers (GIMP, Photoshop, IrfanView).'));
@@ -2121,64 +2121,39 @@ function renderLsbPlanes(img, container) {
         }
     }
     catch (_) { /* too small / undecodable - skip the verdict */ }
+    // Runs through the shared lightbox, so it gets its zoom, swipe, keys and Back-button close.
     function openLsbLightbox(startIdx) {
-        const lb = ensureLightbox();
-        const lbWrap = lb.querySelector('.lightbox-img-wrap');
-        const lbImg = lbWrap.querySelector('img:first-child');
-        const toolbar = lb.querySelector('.lightbox-toolbar');
-        const meta = lb.querySelector('.lightbox-meta');
-        toolbar.innerHTML = '';
-        lbWrap.classList.remove('anr-checkerboard');
-        const overlays = lbWrap.querySelectorAll('.lightbox-peaking');
-        overlays.forEach((o) => { o.hidden = true; });
-        lbWrap.querySelector('.lightbox-focus-map').hidden = true;
-        lbWrap.querySelector('.lightbox-focus-dot').hidden = true;
         let idx = startIdx;
+        const caption = (i, bit, tail) => channels[i].label + ' ' + bitLabel(bit) + '  (' + tail + ')';
+        const nav = {
+            onPrev: () => { if (idx > 0)
+                show(idx - 1); },
+            onNext: () => { if (idx < channels.length - 1)
+                show(idx + 1); },
+            actions: [{ label: 'Save PNG', onClick: () => {
+                        const bit = currentBit, ci = idx;
+                        fullPlaneUrl(bit, ci).then((url) => {
+                            const a = el('a', { href: url, download: 'plane_bit' + bit + '_' + channels[ci].label.toLowerCase() + '.png' });
+                            document.body.appendChild(a);
+                            a.click();
+                            setTimeout(() => a.remove(), 500);
+                        }, () => { });
+                    } }],
+        };
+        const navFor = (i) => ({ ...nav, pos: [i, channels.length], onPrev: i > 0 ? nav.onPrev : null, onNext: i < channels.length - 1 ? nav.onNext : null });
         function show(i) {
             idx = i;
-            const ch = channels[idx];
             const bit = currentBit;
-            fullPlaneUrl(bit, idx).then((url) => {
+            fullPlaneUrl(bit, i).then((url) => {
                 if (idx !== i || currentBit !== bit)
                     return; // moved on while it encoded
-                lbImg.onload = () => sizeWrap(lbWrap, img.naturalWidth, img.naturalHeight);
-                lbImg.src = url;
-                meta.textContent = ch.label + ' ' + bitLabel(bit) + '  (' + fullW + ' × ' + fullH
-                    + (fullScale < 1 ? ', sampled from ' + img.naturalWidth + ' × ' + img.naturalHeight : '') + ')';
-            }, () => { meta.textContent = ch.label + ' ' + bitLabel(bit) + '  (full resolution unavailable)'; });
-            prevBtn.style.visibility = idx > 0 ? 'visible' : 'hidden';
-            nextBtn.style.visibility = idx < channels.length - 1 ? 'visible' : 'hidden';
-            label.textContent = ch.label + ' (' + (idx + 1) + '/' + channels.length + ')';
+                openLightbox(url, channels[i].label, caption(i, bit, fullW + ' × ' + fullH
+                    + (fullScale < 1 ? ', sampled from ' + img.naturalWidth + ' × ' + img.naturalHeight : '')), null, false, false, navFor(i));
+            }, () => { if (idx === i)
+                ensureLightbox().querySelector('.lightbox-meta').textContent = caption(i, bit, 'full resolution unavailable'); });
         }
-        const prevBtn = el('button', { type: 'button', class: 'lightbox-tool-btn' }, '← Prev');
-        prevBtn.addEventListener('click', (e) => { e.stopPropagation(); if (idx > 0)
-            show(idx - 1); });
-        const nextBtn = el('button', { type: 'button', class: 'lightbox-tool-btn' }, 'Next →');
-        nextBtn.addEventListener('click', (e) => { e.stopPropagation(); if (idx < channels.length - 1)
-            show(idx + 1); });
-        const label = el('span', { style: 'color:#fff;font-family:var(--font-mono);font-size:11px;letter-spacing:0.1em;text-transform:uppercase;align-self:center' });
-        const saveBtn = el('button', { type: 'button', class: 'lightbox-tool-btn' }, 'Save PNG');
-        saveBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const bit = currentBit, ci = idx;
-            fullPlaneUrl(bit, ci).then((url) => {
-                const a = el('a', { href: url, download: 'plane_bit' + bit + '_' + channels[ci].label.toLowerCase() + '.png' });
-                document.body.appendChild(a);
-                a.click();
-                setTimeout(() => a.remove(), 500);
-            }, () => { });
-        });
-        toolbar.appendChild(prevBtn);
-        toolbar.appendChild(label);
-        toolbar.appendChild(nextBtn);
-        toolbar.appendChild(saveBtn);
-        // Preview src first, full-res loaded in show()
-        const previewSrc = makeLsbPlane(srcData, w, h, channels[idx].offset, currentBit).toDataURL('image/png');
-        lbImg.src = previewSrc;
-        meta.textContent = channels[idx].label + ' ' + bitLabel(currentBit) + '  (loading full resolution…)';
-        lb.hidden = false;
-        document.body.style.overflow = 'hidden';
-        sizeWrap(lbWrap, w, h);
+        // The small preview first; show() swaps in the full-resolution plane.
+        openLightbox(makeLsbPlane(srcData, w, h, channels[idx].offset, currentBit).toDataURL('image/png'), channels[idx].label, caption(idx, currentBit, 'loading full resolution…'), null, false, false, navFor(idx));
         show(idx);
     }
     // (Re)build the three channel previews at the current bit plane.
@@ -2193,6 +2168,7 @@ function renderLsbPlanes(img, container) {
             cv.style.cursor = 'zoom-in';
             const chIdx = ci;
             cv.addEventListener('click', () => openLsbLightbox(chIdx));
+            keyOpen(cv, 'Open the ' + ch.label + ' plane full-screen');
             wrap.appendChild(el('div', { style: 'flex:1; min-width:100px; text-align:center;' }, [
                 el('div', { style: 'font-weight:600; margin-bottom:4px; font-size:13px;' }, ch.label),
                 cv,
@@ -2224,10 +2200,119 @@ let lbZoom = null;
 // open by openLightbox. Drives the prev/next arrows and the ArrowLeft/Right keys.
 let lbNav = null;
 let lbClose = null; // history-aware closer while the lightbox is open
+let lbSeq = 0, lbLoadT = 0; // the picture asked for last, and its "Loading…" timer
 // Nearest-neighbour scaling ("Pixelated") for the preview and the lightbox: the
 // browser's smoothing blurs pixel art and hides single-pixel detail when zoomed.
 // Shared so the choice carries from the thumbnail into the lightbox and back.
 let pixelView = false;
+// Full-detail zoom for a picture shown from a reduced preview (a streamed TIFF):
+// nav.detail = { width, height, decode(x0, y0, x1, y1, s, onProgress, signal) }
+// in the ORIGINAL's pixels. Once a zoom or pan settles past what the preview
+// can show, the visible window is decoded at screen resolution into a canvas
+// laid over exactly that part of the picture. It lives inside the zoomed wrap,
+// so it moves and scales with it until the next settle replaces it. Two canvases:
+// a new window paints in on the back one, ABOVE the last finished one, which is
+// only dropped once the new one completes - so panning never flashes back to blur.
+const lbDetailCvs = [0, 1].map(() => {
+    const c = document.createElement('canvas');
+    c.className = 'lightbox-detail';
+    c.hidden = true;
+    return c;
+});
+let lbDetailFront = 0; // index of the canvas holding the last finished window
+const lbDetailBar = document.createElement('div'); // thin progress line along the top edge
+lbDetailBar.className = 'lightbox-detail-bar';
+lbDetailBar.hidden = true;
+let lbDetailTimer = 0;
+let lbDetailAbort = null;
+function clearDetail() {
+    clearTimeout(lbDetailTimer);
+    if (lbDetailAbort) {
+        lbDetailAbort.abort();
+        lbDetailAbort = null;
+    }
+    for (const c of lbDetailCvs)
+        c.hidden = true;
+    lbDetailBar.hidden = true;
+}
+function scheduleDetail() {
+    clearTimeout(lbDetailTimer);
+    if (lbNav && lbNav.detail)
+        lbDetailTimer = window.setTimeout(loadDetail, 220);
+}
+async function loadDetail() {
+    const d = lbNav && lbNav.detail;
+    const wrap = lbDetailCvs[0].parentElement;
+    const pv = wrap && wrap.querySelector('img');
+    if (!d || !wrap || !pv || !pv.naturalWidth || !lbZoom || !lightboxEl || lightboxEl.hidden)
+        return;
+    // The zoom STATE's box, not the DOM's: mid-animation the DOM box is somewhere else.
+    const wr = lbZoom.rect(), sr = wrap.parentElement.getBoundingClientRect();
+    const vx0 = Math.max(wr.left, sr.left, 0), vx1 = Math.min(wr.right, sr.right, window.innerWidth);
+    const vy0 = Math.max(wr.top, sr.top, 0), vy1 = Math.min(wr.bottom, sr.bottom, window.innerHeight);
+    if (vx1 <= vx0 || vy1 <= vy0)
+        return;
+    // Preview pixel i stands for original pixels [i*k, (i+1)*k), its last one only
+    // partly filled, so the preview spans pw*k original pixels - a little MORE than
+    // the width. Mapping through that span, not the width, is what lines the detail
+    // up with the preview under it.
+    const spanW = pv.naturalWidth * d.previewScale, spanH = pv.naturalHeight * d.previewScale;
+    // The visible window in the original's pixels, and the reduction that puts one
+    // decoded pixel on one device pixel.
+    const x0 = Math.max(0, Math.floor((vx0 - wr.left) / wr.width * spanW));
+    const x1 = Math.min(d.width, Math.ceil((vx1 - wr.left) / wr.width * spanW));
+    const y0 = Math.max(0, Math.floor((vy0 - wr.top) / wr.height * spanH));
+    const y1 = Math.min(d.height, Math.ceil((vy1 - wr.top) / wr.height * spanH));
+    if (x1 <= x0 || y1 <= y0)
+        return;
+    const s = Math.max(1, Math.floor((x1 - x0) / ((vx1 - vx0) * (window.devicePixelRatio || 1))));
+    if (s >= d.previewScale) {
+        clearDetail();
+        return;
+    } // the preview is already this sharp
+    if (lbDetailAbort)
+        lbDetailAbort.abort();
+    const ac = lbDetailAbort = new AbortController();
+    lbDetailBar.style.transform = 'scaleX(0)';
+    lbDetailBar.hidden = false;
+    // The back canvas is sized and placed up front (sizing clears it, so whatever is
+    // under it shows through), then painted in strip by strip as the window decodes.
+    // Placed in the wrap's own (untransformed) box by a TRANSFORM, never by
+    // left/top/width/height: layout rounds those to whole pixels, and the wrap's zoom
+    // then magnifies that rounding (54x on a 2.6-gigapixel TIFF at 1:1), so the
+    // window landed visibly off. A transform is not rounded. Each canvas pixel is s
+    // original pixels; the CSS box is the canvas's own pixel size, origin top-left.
+    const back = 1 - lbDetailFront, cv = lbDetailCvs[back];
+    cv.width = Math.ceil((x1 - x0) / s);
+    cv.height = Math.ceil((y1 - y0) / s);
+    const ctx = cv.getContext('2d');
+    const lw = wrap.offsetWidth, lh = wrap.offsetHeight;
+    cv.style.width = cv.width + 'px';
+    cv.style.height = cv.height + 'px';
+    cv.style.transform = 'translate(' + (x0 / spanW * lw) + 'px, ' + (y0 / spanH * lh) + 'px) scale('
+        + (s / spanW * lw) + ', ' + (s / spanH * lh) + ')';
+    cv.style.imageRendering = s === 1 ? 'pixelated' : ''; // past 1:1, show the real pixels
+    cv.style.zIndex = '2';
+    cv.hidden = false;
+    let img = null;
+    try {
+        img = await d.decode(x0, y0, x1, y1, s, (f) => { if (!ac.signal.aborted)
+            lbDetailBar.style.transform = 'scaleX(' + f + ')'; }, ac.signal, (im, r0, r1) => { if (!ac.signal.aborted)
+            ctx.putImageData(im, 0, 0, 0, r0, im.width, r1 - r0); });
+    }
+    catch (_) {
+        img = null;
+    }
+    if (lbDetailAbort !== ac)
+        return; // superseded: the next window reuses this back canvas
+    lbDetailAbort = null;
+    lbDetailBar.hidden = true;
+    if (!img)
+        return;
+    lbDetailCvs[lbDetailFront].hidden = true;
+    cv.style.zIndex = '';
+    lbDetailFront = back;
+}
 function ensureLightbox() {
     if (lightboxEl)
         return lightboxEl;
@@ -2259,6 +2344,8 @@ function ensureLightbox() {
     shadowsCanvas.className = 'lightbox-peaking';
     shadowsCanvas.hidden = true;
     wrap.appendChild(img);
+    for (const c of lbDetailCvs)
+        wrap.appendChild(c);
     wrap.appendChild(peakingCanvas);
     wrap.appendChild(highlightsCanvas);
     wrap.appendChild(shadowsCanvas);
@@ -2295,11 +2382,24 @@ function ensureLightbox() {
         lbNav.onPrev(); });
     nextBtn.addEventListener('click', (e) => { e.stopPropagation(); if (lbNav && lbNav.onNext)
         lbNav.onNext(); });
-    lbZoom = attachZoomPan(wrap);
     lightboxEl.appendChild(closeBtn);
     lightboxEl.appendChild(prevBtn);
     lightboxEl.appendChild(nextBtn);
     lightboxEl.appendChild(center);
+    lightboxEl.appendChild(lbDetailBar);
+    // "Loading…" while a slow picture (a big page, a full-resolution plane) arrives,
+    // and a plain message when one can't be shown, instead of an empty stage.
+    const status = document.createElement('p');
+    status.className = 'lightbox-status';
+    status.setAttribute('role', 'status');
+    status.hidden = true;
+    lightboxEl.appendChild(status);
+    lbZoom = attachZoomPan(wrap, {
+        onSwipe: (dir) => { const f = lbNav && (dir === 'next' ? lbNav.onNext : lbNav.onPrev); if (f)
+            f(); },
+        onSwipeDown: () => closeLightbox(),
+        onChange: scheduleDetail,
+    });
     lightboxEl.addEventListener('click', (e) => {
         if (e.target === lightboxEl || e.target === closeBtn)
             closeLightbox();
@@ -2311,13 +2411,14 @@ function ensureLightbox() {
             closeLightbox();
             return;
         }
-        if (e.key === 'ArrowLeft' && lbNav && lbNav.onPrev) {
+        if (e.ctrlKey || e.metaKey || e.altKey || !lbNav)
+            return;
+        const f = (e.key === 'ArrowLeft' || e.key === 'PageUp') ? lbNav.onPrev
+            : (e.key === 'ArrowRight' || e.key === 'PageDown') ? lbNav.onNext
+                : e.key === 'Home' ? lbNav.onFirst : e.key === 'End' ? lbNav.onLast : null;
+        if (f) {
             e.preventDefault();
-            lbNav.onPrev();
-        }
-        else if (e.key === 'ArrowRight' && lbNav && lbNav.onNext) {
-            e.preventDefault();
-            lbNav.onNext();
+            f();
         }
     });
     // Re-fit the image to the viewport on resize / device rotation while the
@@ -2339,11 +2440,17 @@ function ensureLightbox() {
     return lightboxEl;
 }
 function sizeWrap(wrap, w, h) {
-    // Fit the image to the viewport, reserving ~140px of vertical room for the
-    // toolbar, meta line and padding so nothing clips on short / landscape windows.
-    // Re-run on resize (see ensureLightbox) so it stays correct at any window size.
-    const maxW = window.innerWidth * 0.9;
-    const maxH = Math.max(160, window.innerHeight - 140);
+    // Fit the image to the stage: the whole lightbox less the top bar (caption,
+    // zoom, close) and whatever tool bars sit under the image. Re-run on resize
+    // (see ensureLightbox) so it stays correct at any window size.
+    const center = wrap.parentElement, lb = center.parentElement;
+    let bars = 0;
+    for (const c of center.children)
+        if (c !== wrap && c.offsetHeight)
+            bars += c.offsetHeight + 8;
+    const navGutter = lb.querySelector('.lightbox-nav:not([hidden])') && window.innerWidth > 640 ? 80 : 0;
+    const maxW = Math.max(120, lb.clientWidth - 2 * Math.max(navGutter, 12));
+    const maxH = Math.max(120, lb.clientHeight - 64 - bars - 12);
     const scale = Math.min(maxW / w, maxH / h, 1);
     wrap.style.width = Math.round(w * scale) + 'px';
     wrap.style.height = Math.round(h * scale) + 'px';
@@ -2435,9 +2542,17 @@ function computeExposureOverlay(imgEl, canvas, mode) {
 }
 export function openLightbox(src, alt, metaText, focusOpts, showAlpha, photoTools = true, nav = null) {
     const lb = ensureLightbox();
-    if (lbZoom)
-        lbZoom.reset();
+    clearDetail();
+    lbNav = nav || null;
     const wrap = lb.querySelector('.lightbox-img-wrap');
+    if (nav && nav.detail)
+        wrap.dataset.nativeWidth = String(nav.detail.width);
+    else
+        delete wrap.dataset.nativeWidth;
+    // nav.keepZoom: the same picture in another form (a LUT's before / after), so the
+    // zoom and position carry over and the two can be compared at one spot.
+    if (lbZoom && !(nav && nav.keepZoom))
+        lbZoom.reset();
     const lbImg = wrap.querySelector('img:first-child');
     const mapOverlay = wrap.querySelector('.lightbox-focus-map');
     const dot = wrap.querySelector('.lightbox-focus-dot');
@@ -2452,11 +2567,45 @@ export function openLightbox(src, alt, metaText, focusOpts, showAlpha, photoTool
     // Normal photos leave it unset and honour the tag.
     lbImg.style.imageOrientation = (nav && nav.rawOrientation) ? 'none' : '';
     lbImg.style.imageRendering = pixelView ? 'pixelated' : '';
-    lbImg.src = src;
-    lbImg.alt = alt || '';
-    lbImg.onload = () => { sizeWrap(wrap, lbImg.naturalWidth, lbImg.naturalHeight); };
-    if (lbImg.complete && lbImg.naturalWidth)
+    const status = lb.querySelector('.lightbox-status');
+    const seq = ++lbSeq;
+    clearTimeout(lbLoadT);
+    status.hidden = true;
+    lbImg.onload = () => {
+        if (seq !== lbSeq)
+            return;
+        clearTimeout(lbLoadT);
+        status.hidden = true;
+        lbImg.style.visibility = '';
         sizeWrap(wrap, lbImg.naturalWidth, lbImg.naturalHeight);
+    };
+    lbImg.onerror = () => {
+        if (seq !== lbSeq || !lbImg.getAttribute('src'))
+            return;
+        clearTimeout(lbLoadT);
+        lbImg.style.visibility = 'hidden'; // not the browser's broken-image icon
+        status.textContent = 'This picture could not be displayed';
+        status.hidden = false;
+    };
+    lbImg.alt = alt || '';
+    if (!src) {
+        // The caller is still producing the picture (unpacking a comic page) and will
+        // open it again with the real one: say so now rather than leave the click unanswered.
+        lbImg.removeAttribute('src');
+        lbImg.style.visibility = 'hidden';
+        status.textContent = 'Loading…';
+        status.hidden = false;
+    }
+    else {
+        lbImg.src = src;
+        // Only for a slow one: a quick swap would just flash the notice.
+        lbLoadT = window.setTimeout(() => {
+            if (seq === lbSeq && !lbImg.complete) {
+                status.textContent = 'Loading…';
+                status.hidden = false;
+            }
+        }, 250);
+    }
     const overlays = wrap.querySelectorAll('.lightbox-peaking');
     const peakingCv = overlays[0], highlightsCv = overlays[1], shadowsCv = overlays[2];
     peakingCv.hidden = true;
@@ -2465,11 +2614,16 @@ export function openLightbox(src, alt, metaText, focusOpts, showAlpha, photoTool
     mapOverlay.hidden = true;
     mapOverlay.src = '';
     dot.hidden = true;
-    lb.querySelector('.lightbox-meta').textContent = metaText || '';
+    const metaEl = lb.querySelector('.lightbox-meta');
+    metaEl.textContent = metaText || '';
+    // nav.pos = [index, total]: a "3 / 12" counter at the head of the caption.
+    if (nav && nav.pos && nav.pos[1] > 1) {
+        metaEl.prepend(el('span', { class: 'lightbox-count' }, (nav.pos[0] + 1) + ' / ' + nav.pos[1]));
+    }
     // Gallery navigation: prev/next arrows, ArrowLeft/Right keys, and action buttons
     // (Analyse / Download …). nav.checker paints the alpha checkerboard so a partly
     // recovered image's transparent region is visible against the dark backdrop.
-    lbNav = nav || null;
+    // (lbNav itself is set at the top, before the zoom reset reads nav.detail.)
     const prevBtn = lb.querySelector('.lightbox-prev');
     const nextBtn = lb.querySelector('.lightbox-next');
     const actionsEl = lb.querySelector('.lightbox-actions');
@@ -2478,7 +2632,9 @@ export function openLightbox(src, alt, metaText, focusOpts, showAlpha, photoTool
     actionsEl.innerHTML = '';
     if (nav && Array.isArray(nav.actions)) {
         for (const a of nav.actions) {
-            const b = el('button', { type: 'button', class: 'lightbox-tool-btn' }, a.label);
+            const b = el('button', { type: 'button', class: 'lightbox-tool-btn' + (a.active ? ' is-active' : '') }, a.label);
+            if (a.title)
+                b.title = a.title;
             b.addEventListener('click', (e) => { e.stopPropagation(); if (a.onClick)
                 a.onClick(); });
             actionsEl.appendChild(b);
@@ -2563,15 +2719,24 @@ export function openLightbox(src, alt, metaText, focusOpts, showAlpha, photoTool
     var wasHidden = lb.hidden;
     lb.hidden = false;
     document.body.style.overflow = 'hidden';
+    // Sized once visible and the tool bars are built: sizeWrap measures both.
+    if (lbImg.complete && lbImg.naturalWidth)
+        sizeWrap(wrap, lbImg.naturalWidth, lbImg.naturalHeight);
     // Push a history entry so the device Back button closes the lightbox. Only on
     // a real open (not when swapping to another image while already open).
-    if (wasHidden)
+    if (wasHidden) {
+        lb.classList.remove('lightbox--bare');
         lbClose = openOverlayBack(hideLightbox);
+        lightboxOpened(lb, 'Image viewer');
+    }
 }
 // Raw hide (no history side effects) - this is what the Back button invokes.
 function hideLightbox() {
     if (!lightboxEl)
         return;
+    clearDetail();
+    clearTimeout(lbLoadT);
+    lightboxEl.querySelector('.lightbox-status').hidden = true;
     lightboxEl.hidden = true;
     document.body.style.overflow = '';
     lbClose = null;
@@ -3469,6 +3634,8 @@ export async function renderPhoto(file, resultsEl, opts = {}) {
     }
     let imgInfo;
     let convertedFile = null;
+    // Set when a TIFF was decoded by streaming: its real size, the preview may be scaled down.
+    let tiffPrev = null;
     // True once a full libraw demosaic has produced the displayed image (manual
     // "Demosaic RAW" button, or the automatic last-resort fallback below). It tells
     // the downstream code the picture is the real sensor image, not an embedded
@@ -3595,7 +3762,15 @@ export async function renderPhoto(file, resultsEl, opts = {}) {
                     }
             }
         }
+        else if (full && (ext === 'tif' || ext === 'tiff' || !ext) // !ext: routed here by its bytes (file-sniff)
+            && (tiffPrev = await decodeTiffStreamed(file, resultsEl, renderSignal))) {
+            // Decoded off disk strip by strip, so this also opens a TIFF far too big to read whole.
+            convertedFile = tiffPrev.file;
+            imgInfo = await loadImageFromFile(convertedFile);
+        }
         else {
+            if (renderSignal.aborted)
+                return;
             resultsEl.innerHTML = '';
             // The <img> load failed. A 1-byte probe can pass for a cloud-only file
             // (OneDrive serves a cached header) while the full image body is missing,
@@ -3794,6 +3969,11 @@ export async function renderPhoto(file, resultsEl, opts = {}) {
             dimsFromMeta = true;
         }
     }
+    if (tiffPrev) {
+        dimW = tiffPrev.width;
+        dimH = tiffPrev.height;
+        dimsFromMeta = true;
+    }
     const pixData = getPixelData(img);
     const hist = computeHistogram(pixData);
     const palette = dominantColors(pixData, 8);
@@ -3849,12 +4029,19 @@ export async function renderPhoto(file, resultsEl, opts = {}) {
     if (previewSlot) {
         previewSlot.innerHTML = '';
         const thumb = el('div', { class: 'section-meta-preview' });
-        const thumbImg = el('img', { src: url, alt: file.name, title: 'Click to enlarge' });
+        const thumbImg = el('img', { src: url, alt: file.name, title: 'Click to enlarge', tabindex: '0', role: 'button' });
         const lightboxCaption = `${dimW} × ${dimH}  ·  ${fmtBytes(file.size)}  ·  ${file.name}`;
+        thumbImg.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            thumbImg.click();
+        } });
         thumbImg.addEventListener('click', () => {
             const fpPctX = (focus.focusX / pixData.width * 100).toFixed(2);
             const fpPctY = (focus.focusY / pixData.height * 100).toFixed(2);
-            openLightbox(url, file.name, lightboxCaption, { focusCv, fpX: parseFloat(fpPctX), fpY: parseFloat(fpPctY) }, hasAlpha);
+            // A streamed TIFF shows a reduced preview; the lightbox loads the original's detail as you zoom.
+            const tp = tiffPrev;
+            openLightbox(url, file.name, lightboxCaption, { focusCv, fpX: parseFloat(fpPctX), fpY: parseFloat(fpPctY) }, hasAlpha, true, tp && tp.scale > 1 ? { detail: { width: tp.width, height: tp.height, previewScale: tp.scale,
+                    decode: (x0, y0, x1, y1, s, onP, sig, onRows) => decodeTiffRegion(tp.strips, x0, y0, x1, y1, s, onP, sig, onRows) } } : null);
         });
         const imgWrap = el('div', { class: 'anr-preview-img-wrap' });
         if (hasAlpha)
@@ -4041,7 +4228,9 @@ export async function renderPhoto(file, resultsEl, opts = {}) {
     if (convertedFile) {
         const ext = fileExt(file.name).toUpperCase();
         const isPreview = convertedFile.name.includes('_preview');
-        const convLabel = isPreview ? 'embedded preview' : 'full resolution';
+        const convLabel = isPreview ? 'embedded preview'
+            : tiffPrev && tiffPrev.scale > 1 ? 'reduced to ' + img.naturalWidth + ' × ' + img.naturalHeight
+                : 'full resolution';
         tbl.appendChild(rowHelp('Converted', ext + ' → JPEG (' + convLabel + ')', 'The original format cannot be shown directly, so your browser converted a copy to JPEG on your device for previewing and analysis here. The original file is left untouched.'));
     }
     infoCard.appendChild(tbl);
@@ -4067,6 +4256,7 @@ export async function renderPhoto(file, resultsEl, opts = {}) {
     histCanvas.addEventListener('click', () => {
         openLightbox(histCanvas.toDataURL('image/png'), 'RGB Histogram', 'RGB Histogram', null, false, false);
     });
+    keyOpen(histCanvas, 'Open the histogram full-screen');
     histBlock.appendChild(histCanvas);
     renderHistogram(histCanvas, hist);
     resultsEl.appendChild(histBlock);
@@ -4391,14 +4581,29 @@ export async function renderPhoto(file, resultsEl, opts = {}) {
                 ghostBtn.textContent = 'Ghost sweep unavailable';
                 return;
             }
-            for (const g of ghosts) {
-                const url = g.canvas.toDataURL('image/png');
-                const im = el('img', { src: url, alt: 'ghost ' + g.quality, loading: 'lazy',
+            // The maps are read against each other, so the viewer steps through them all
+            // (arrows, ← / →, swipe) rather than opening one at a time.
+            const urls = ghosts.map((g) => g.canvas.toDataURL('image/png'));
+            const last = ghosts.length - 1;
+            const openGhost = (i) => openLightbox(urls[i], file.name, 'JPEG ghost - quality ' + ghosts[i].quality + '% - ' + file.name, null, false, false, {
+                pos: [i, ghosts.length],
+                onPrev: i > 0 ? () => openGhost(i - 1) : null,
+                onNext: i < last ? () => openGhost(i + 1) : null,
+                onFirst: () => openGhost(0),
+                onLast: () => openGhost(last),
+            });
+            ghosts.forEach((g, gi) => {
+                const url = urls[gi];
+                const im = el('img', { src: url, alt: 'ghost ' + g.quality, loading: 'lazy', tabindex: '0', role: 'button',
                     style: 'width:100%; height:auto; display:block; border:var(--bd-hairline); cursor:zoom-in;' });
-                im.addEventListener('click', () => openLightbox(url, file.name, 'JPEG ghost - quality ' + g.quality + '% - ' + file.name, null, false, false));
+                im.addEventListener('click', () => openGhost(gi));
+                im.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    openGhost(gi);
+                } });
                 ghostGrid.appendChild(el('div', {}, [im,
                     el('p', { class: 'anr-hint', style: 'margin:4px 0 0; text-align:center;' }, g.quality + '%')]));
-            }
+            });
             ghostBtn.remove();
         });
         fCard.appendChild(ghostBtn);
@@ -4423,6 +4628,7 @@ export async function renderPhoto(file, resultsEl, opts = {}) {
             elaStage.innerHTML = '';
             cv.style.cssText = 'max-width:100%; height:auto; display:block; cursor:zoom-in;';
             cv.addEventListener('click', () => openLightbox(cv.toDataURL('image/png'), file.name, 'Error-level analysis - ' + file.name, null, false, false));
+            keyOpen(cv, 'Open the error-level map full-screen');
             elaStage.appendChild(cv);
             const st = cv._elaStats;
             elaStatus.textContent = st
@@ -4607,10 +4813,12 @@ export async function renderPhoto(file, resultsEl, opts = {}) {
         // rather than in the middle of one.
         await yieldToMain();
         let advBytes = null;
-        try {
-            advBytes = new Uint8Array(await file.arrayBuffer());
-        }
-        catch (_) { }
+        // A multi-GB file (streamed TIFF) is never read whole: that would be one giant allocation.
+        if (file.size <= WALL_PARSE)
+            try {
+                advBytes = new Uint8Array(await file.arrayBuffer());
+            }
+            catch (_) { }
         if (renderSignal.aborted)
             return;
         if (advBytes)

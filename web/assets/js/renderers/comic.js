@@ -5,7 +5,7 @@
    are image files inside the archive; they're extracted on demand so a 200-page
    comic doesn't build hundreds of object URLs up front. CBZ is a ZIP, CBT a TAR,
    and CBR/CB7 go through the lazy libarchive (unrar/7z) WASM loader. */
-import { el, row, rowHelp, fmtBytes, errorCard, integrityCard, attachZoomPan, openOverlayBack, isLowMemoryDevice } from '../core/util.js';
+import { el, row, rowHelp, fmtBytes, errorCard, integrityCard, isLowMemoryDevice } from '../core/util.js';
 import { openZip } from './zip.js';
 import { openTar } from '../lib/stream-archive.js';
 import { DECOMP_ENTRY_MAX } from '../core/limits.js';
@@ -96,7 +96,7 @@ function revokeComicPageUrls(resultsEl) {
         }
     }
 }
-// The reader overlay is shared by every comic; each show() takes a number so a
+// The reader is the shared photo viewer; each openReader() takes a number so a
 // slow page that finishes decoding after a later one can't replace it.
 let comicShowSeq = 0;
 export async function renderComic(file, resultsEl, extOverride) {
@@ -169,85 +169,37 @@ export async function renderComic(file, resultsEl, extOverride) {
         tbl.appendChild(row(k, v));
     metaCard.appendChild(tbl);
     resultsEl.appendChild(metaCard);
-    // --- Lightbox reader (built lazily, reused) ---
-    function openReader(start) {
-        let overlay = document.getElementById('anr-comic-viewer');
-        if (!overlay) {
-            overlay = el('div', { id: 'anr-comic-viewer', class: 'lightbox' });
-            const closeBtn = el('button', { type: 'button', class: 'lightbox-close' }, 'Close');
-            const center = el('div', { class: 'lightbox-center' });
-            const imgWrap = el('div', { class: 'lightbox-img-wrap' });
-            const img = el('img', { alt: '', style: 'max-width:90vw;max-height:82vh;display:block;' });
-            imgWrap.appendChild(img);
-            const toolbar = el('div', { class: 'lightbox-toolbar' });
-            const meta = el('p', { class: 'lightbox-meta' });
-            center.appendChild(imgWrap);
-            center.appendChild(toolbar);
-            center.appendChild(meta);
-            overlay.appendChild(closeBtn);
-            overlay.appendChild(center);
-            overlay._zoom = attachZoomPan(imgWrap);
-            overlay._hide = () => { overlay.hidden = true; document.body.style.overflow = ''; overlay._backClose = null; };
-            const close = () => { if (overlay._backClose)
-                overlay._backClose();
-            else
-                overlay._hide(); };
-            closeBtn.addEventListener('click', close);
-            overlay.addEventListener('click', (e) => { if (e.target === overlay)
-                close(); });
-            document.addEventListener('keydown', (e) => {
-                if (overlay.hidden)
-                    return;
-                if (e.key === 'Escape')
-                    close();
-                else if (e.key === 'ArrowLeft' && overlay._prev)
-                    overlay._prev();
-                else if (e.key === 'ArrowRight' && overlay._next)
-                    overlay._next();
-            });
-            document.body.appendChild(overlay);
+    // --- Reader: the shared photo viewer, stepping through the pages ---
+    // Side arrows, swipe, ← / → / PageUp / PageDown / Home / End, a page counter,
+    // pinch and wheel zoom all come with it. The next page is unpacked and decoded
+    // while this one is read, so turning a page is instant.
+    const title = ci.Series ? ci.Series + (ci.Issue ? ' #' + ci.Issue : '') : file.name;
+    const last = pages.length - 1;
+    async function openReader(i) {
+        const seq = ++comicShowSeq;
+        const { openLightbox } = await import('./photo.js');
+        if (seq !== comicShowSeq)
+            return;
+        const nav = {
+            pos: [i, pages.length],
+            onPrev: i > 0 ? () => openReader(i - 1) : null,
+            onNext: i < last ? () => openReader(i + 1) : null,
+            onFirst: () => openReader(0),
+            onLast: () => openReader(last),
+        };
+        const open = (src) => openLightbox(src, 'Page ' + (i + 1), title, null, false, false, nav);
+        if (!urlCache.has(i))
+            open(''); // "Loading…" while a slow page unpacks
+        let url = 'data:,'; // an unreadable page: the viewer says it could not be displayed
+        try {
+            url = await pageUrl(i);
         }
-        const img = overlay.querySelector('.lightbox-img-wrap img');
-        const toolbar = overlay.querySelector('.lightbox-toolbar');
-        const meta = overlay.querySelector('.lightbox-meta');
-        toolbar.innerHTML = '';
-        let current = start;
-        async function show(i) {
-            const seq = ++comicShowSeq;
-            current = i;
-            if (overlay._zoom)
-                overlay._zoom.reset();
-            meta.textContent = 'Page ' + (i + 1) + ' / ' + pages.length;
-            prevBtn.style.visibility = i > 0 ? 'visible' : 'hidden';
-            nextBtn.style.visibility = i < pages.length - 1 ? 'visible' : 'hidden';
-            try {
-                const url = await pageUrl(i);
-                if (seq === comicShowSeq)
-                    img.src = url;
-            }
-            catch (_) {
-                if (seq === comicShowSeq)
-                    meta.textContent = 'Page ' + (i + 1) + ' - could not render';
-            }
-        }
-        const prevBtn = el('button', { type: 'button', class: 'lightbox-tool-btn' }, '← Prev');
-        prevBtn.addEventListener('click', (e) => { e.stopPropagation(); if (current > 0)
-            show(current - 1); });
-        const nextBtn = el('button', { type: 'button', class: 'lightbox-tool-btn' }, 'Next →');
-        nextBtn.addEventListener('click', (e) => { e.stopPropagation(); if (current < pages.length - 1)
-            show(current + 1); });
-        overlay._prev = () => { if (current > 0)
-            show(current - 1); };
-        overlay._next = () => { if (current < pages.length - 1)
-            show(current + 1); };
-        toolbar.appendChild(prevBtn);
-        toolbar.appendChild(nextBtn);
-        const wasHidden = overlay.hidden;
-        overlay.hidden = false;
-        document.body.style.overflow = 'hidden';
-        if (wasHidden)
-            overlay._backClose = openOverlayBack(overlay._hide);
-        show(start);
+        catch (_) { /* keep data:, */ }
+        if (seq !== comicShowSeq)
+            return;
+        open(url);
+        if (i < last)
+            pageUrl(i + 1).then((u) => { new Image().src = u; }, () => { });
     }
     // --- Page previews (thumbnail grid) ---
     const thumbCard = el('div', { class: 'anr-card' });
@@ -265,7 +217,11 @@ export async function renderComic(file, resultsEl, extOverride) {
     for (let i = 0; i < shown; i++) {
         const native = NATIVE_RE.test(pages[i].name);
         const cap = el('div', { style: 'font-family:var(--font-mono);font-size:10px;color:var(--muted);text-align:center;margin-top:4px;' }, 'Page ' + (i + 1));
-        const thumb = el('div', { style: 'width:120px;cursor:pointer;', title: 'Page ' + (i + 1) + ' - click to read' });
+        const thumb = el('div', { style: 'width:120px;cursor:pointer;', title: 'Page ' + (i + 1) + ' - click to read', tabindex: '0', role: 'button' });
+        thumb.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openReader(i);
+        } });
         // The box is a ghost sheet until its page decodes, so the grid shows page-shaped
         // placeholders from the start rather than a row of blank squares.
         const box = el('div', { class: 'anr-ghost-sheet', style: 'width:120px;height:170px;' });

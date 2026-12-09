@@ -41,17 +41,22 @@ trailing-data checks scan the file in pieces too.
   page has no embedded text (image-only/scanned), a note points at OCR
   instead.
 - **Page previews**: thumbnails for the first 4 pages (**Show next 3
-  pages**/**Show all** for the rest). Click a thumbnail to open a full-page
-  lightbox with **Prev**/**Next**, **Zoom** (double-click/double-tap, or the
-  toolbar button), and **High-res** (re-renders the current page at higher
-  resolution for sharper zoom, at a memory/speed cost) - plus a selectable
-  text layer overlaid on the canvas. Per-thumbnail hover actions (always
+  pages**/**Show all** for the rest). Click a thumbnail to open the page
+  viewer, with a selectable text layer over the page. The side arrows,
+  **←** / **→**, **PageUp** / **PageDown** and (unzoomed, on a phone) a
+  sideways swipe turn the page; **Home** / **End** jump to the first or last.
+  Zoom with the **- / % / +** control (the % button fits the page again),
+  Ctrl+wheel or a trackpad pinch, a two-finger pinch on a phone, **+** /
+  **-** / **0**, or a double-click / double-tap at a point; the zoom holds as
+  the pages turn. **High-res** re-renders the current page at higher
+  resolution for sharper zoom, at a memory/speed cost. Per-thumbnail hover actions (always
   visible on touch): **Analyse** (renders the page to an image and sends it
   through the full photo pipeline), **OCR** (Tesseract on that one page,
   shown in a popup overlay), **PNG** (downloads the page as an image).
 - **One long page**: **View as one long page** (under the thumbnails) opens
   every page stacked in a single scrolling column, with the current page
-  shown at the bottom. Pages are drawn as they scroll into view and dropped
+  counted top-left; **←** / **→**, **PageUp** / **PageDown** and **Home** /
+  **End** jump between pages. Pages are drawn as they scroll into view and dropped
   again once well past, so a long document stays light. **Save as PNG**
   writes the whole column as ONE tall image at **150**, **300** (default) or
   **600 dpi**; narrower pages are centred on white, and the PNG records its
@@ -77,12 +82,10 @@ btn: Show next 3 pages
 btn: Show all
 ```
 
-The full-page lightbox toolbar:
+The page viewer's toolbar (paging and zoom are on the side arrows and the
+zoom control):
 
 ```demo
-btn: Prev
-btn: Next
-btn: Zoom
 btn: High-res
 ```
 
@@ -186,8 +189,18 @@ substrate for `docx.js`, `odf.js`, `legacy-office.js`, and `textdoc.js`
 build their own page nodes and skip straight to `pagedPreviewCard`). Built
 in `paged.js`.
 
-**How to use it.** Same controls as PDF's thumbnail/lightbox pattern: **Show
+**How to use it.** Same controls as PDF's thumbnail pattern: **Show
 next N pages**/**Show all**, per-page **Copy**, and **Copy all text**.
+Clicking a page (or focusing it and pressing **Enter**) opens the reader: every
+page in one scrolling column, the way Google Drive's viewer works, with the
+page in view counted top-left. Scroll or swipe to read on (**Space** /
+**Shift+Space** scroll a screen, with no click needed first); the side arrows,
+**←** / **→** and **PageUp** / **PageDown** jump a page, **Home** / **End**
+go to either end. Zoom with the **- / % / +** control (the % button fits the
+page to the screen), Ctrl+wheel or a trackpad pinch, a two-finger pinch on a
+phone, **+** / **-** / **0**, or a double-click / double-tap at a point. A
+drag still selects text. Pages off screen are not drawn until they come near,
+so a long document scrolls as freely as a short one.
 
 ### Page preview placeholder
 
@@ -287,9 +300,11 @@ presentation order.
 **How to reach it.** Drop a `.pptx`/`.pptm`/`.ppsx`/`.ppsm`/`.potx`/`.potm`.
 Built in `pptx.js`.
 
-**How to use it.** Click a slide thumbnail to open it full-size in a
-lightbox (**×** to close); click an embedded image inside a slide to
-analyse it as a photo.
+**How to use it.** Click a slide thumbnail (or focus it and press **Enter**)
+to open it full-size; step through the deck like a slideshow with the
+**‹** / **›** buttons, **←** / **→**, **Home** / **End** or a sideways swipe,
+with the heading counting **Slide 3 / 12**. **×** or **Esc** closes. Click an
+embedded image inside a slide to analyse it as a photo.
 
 ### ODF (OpenDocument: ODT/ODS/ODP)
 

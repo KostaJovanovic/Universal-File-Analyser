@@ -14,7 +14,7 @@
    before/after of memory colours and a hue/luma test chart pushed through the
    LUT, and an interactive 3D scatter of the colour cube it defines. */
 
-import { el, row, rowHelp, h3help, fmtBytes, integrityCard, errorCard, attachZoomPan, openOverlayBack, wheelZoomToggle, type ElChild } from '../core/util.js';
+import { el, row, rowHelp, h3help, fmtBytes, integrityCard, errorCard, wheelZoomToggle, type ElChild } from '../core/util.js';
 import { hexByte } from '../core/binutil.js';
 
 const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
@@ -467,7 +467,7 @@ function itemUrl(it: PreviewItem) {
 function buildTryout(sample: Sampler) {
   const card = el('div', { class: 'anr-card' });
   const [h, help] = h3help('See the look',
-    'Your file is handled on your device - nothing is uploaded. A video is sampled at 8 equally spaced frames at full resolution. Click any frame to open it full-size, then step through with the arrows (or ← / → keys).');
+    'Your file is handled on your device - nothing is uploaded. A video is sampled at 8 equally spaced frames at full resolution. Click any frame to open it full-size, step through with the arrows (or ← / → keys, or a swipe), and switch between Original and Through LUT to compare the same spot.');
   card.appendChild(h); card.appendChild(help);
   card.appendChild(el('p', { class: 'anr-hint', style: 'margin:0 0 10px' },
     'This LUT applied to a sample photo, shown original next to graded. Drop in your own photo or video to replace it.'));
@@ -484,70 +484,26 @@ function buildTryout(sample: Sampler) {
   // graded version), shared by the thumbnails and the lightbox.
   let items: PreviewItem[] = [];
 
-  // --- Lightbox: chrome built ONCE PER PAGE, re-pointed at this render's items ---
-  // The overlay is looked up by id, the way the comic and document readers do it,
-  // rather than being a local of buildTryout(). As a per-render local it left one
-  // more #anr-lut-lightbox in document.body and one more permanent keydown listener
-  // behind for every LUT analysed, each closure pinning that render's whole set of
-  // original+graded preview bitmaps for the life of the page.
-  function openLightbox(start: number) {
-    let overlay = document.getElementById('anr-lut-lightbox')!;
-    if (!overlay) {
-      overlay = el('div', { id: 'anr-lut-lightbox', class: 'lightbox' });
-      const closeBtn = el('button', { type: 'button', class: 'lightbox-close' }, 'Close');
-      const center = el('div', { class: 'lightbox-center' });
-      const imgWrap = el('div', { class: 'lightbox-img-wrap' });
-      const img = el('img', { alt: '', style: 'max-width:92vw;max-height:82vh;display:block;' });
-      imgWrap.appendChild(img);
-      const toolbar = el('div', { class: 'lightbox-toolbar' });
-      const prevBtn = el('button', { type: 'button', class: 'lightbox-tool-btn anr-lut-prev' }, '← Prev');
-      const nextBtn = el('button', { type: 'button', class: 'lightbox-tool-btn anr-lut-next' }, 'Next →');
-      const meta = el('p', { class: 'lightbox-meta' });
-      toolbar.appendChild(prevBtn); toolbar.appendChild(nextBtn);
-      center.appendChild(imgWrap); center.appendChild(toolbar); center.appendChild(meta);
-      overlay.appendChild(closeBtn); overlay.appendChild(center);
-      overlay._zoom = attachZoomPan(imgWrap);
-      overlay._hide = () => { overlay.hidden = true; document.body.style.overflow = ''; overlay._backClose = null; };
-      const close = () => { if (overlay._backClose) overlay._backClose(); else overlay._hide(); };
-      // Every handler here routes through overlay._prev/_next, which the block
-      // below re-points on each open - so none of them capture a render's items.
-      prevBtn.addEventListener('click', (e) => { e.stopPropagation(); overlay._prev(); });
-      nextBtn.addEventListener('click', (e) => { e.stopPropagation(); overlay._next(); });
-      closeBtn.addEventListener('click', close);
-      overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
-      document.addEventListener('keydown', (e) => {
-        if (overlay.hidden) return;
-        if (e.key === 'Escape') close();
-        else if (e.key === 'ArrowLeft') overlay._prev();
-        else if (e.key === 'ArrowRight') overlay._next();
-      });
-      document.body.appendChild(overlay);
-    }
-
-    // Bind the shared chrome to THIS render's items. Re-done on every open, so a
-    // second LUT analysed on the same page drives the same overlay with its own
-    // frames instead of the first one's.
-    const img = overlay.querySelector<HTMLImageElement>('.lightbox-img-wrap img')!;
-    const meta = overlay.querySelector<HTMLElement>('.lightbox-meta')!;
-    const prevBtn = overlay.querySelector<HTMLElement>('.anr-lut-prev')!;
-    const nextBtn = overlay.querySelector<HTMLElement>('.anr-lut-next')!;
-    const show = (i: number) => {
-      overlay._i = i;
-      if (overlay._zoom) overlay._zoom.reset();
-      img.src = itemUrl(items[i]);
-      meta.textContent = items[i].caption + '  (' + (i + 1) + ' / ' + items.length + ')';
-      prevBtn.style.visibility = i > 0 ? 'visible' : 'hidden';
-      nextBtn.style.visibility = i < items.length - 1 ? 'visible' : 'hidden';
-    };
-    overlay._show = show;
-    overlay._prev = () => { if (overlay._i > 0) show(overlay._i - 1); };
-    overlay._next = () => { if (overlay._i < items.length - 1) show(overlay._i + 1); };
-
-    const wasHidden = overlay.hidden;
-    overlay.hidden = false;
-    document.body.style.overflow = 'hidden';
-    if (wasHidden) overlay._backClose = openOverlayBack(overlay._hide);
-    overlay._show(start);
+  // --- Viewer: the shared photo viewer. Items come in pairs (a frame's original,
+  // then the same frame through the LUT). The arrows, swipes and keys step from
+  // FRAME to frame keeping the side chosen; the Original / Through LUT buttons
+  // swap the side in place, keeping the zoom and position, so the grade can be
+  // compared at any spot - the before / after of every photo editor. ---
+  async function openLightbox(i: number, keepZoom = false) {
+    const { openLightbox: show } = await import('./photo.js');
+    const frame = i >> 1, graded = i & 1, nFrames = items.length >> 1, it = items[i];
+    show(itemUrl(it), it.caption, it.caption, null, false, false, {
+      pos: [frame, nFrames],
+      keepZoom,
+      onPrev: frame > 0 ? () => openLightbox(i - 2) : null,
+      onNext: frame < nFrames - 1 ? () => openLightbox(i + 2) : null,
+      onFirst: () => openLightbox(graded),
+      onLast: () => openLightbox((nFrames - 1) * 2 + graded),
+      actions: [
+        { label: 'Original', active: !graded, onClick: () => openLightbox(i - graded, true) },
+        { label: 'Through LUT', active: !!graded, onClick: () => openLightbox(i - graded + 1, true) },
+      ],
+    });
   }
 
   function renderGrid(frames: any[]) {
@@ -556,13 +512,18 @@ function buildTryout(sample: Sampler) {
     const multi = frames.length > 1;
     frames.forEach((f, fi: number) => {
       const graded = applyLut(f.img, sample);
-      const base = (multi ? 'Frame ' + (fi + 1) + '/' + frames.length + (f.t != null ? ' · ' + tcLabel(f.t) : '') + ' · ' : '');
+      // The viewer shows the frame number as its "3 / 8" counter, so only the time here.
+      const base = multi && f.t != null ? tcLabel(f.t) + ' · ' : '';
       const oIdx = items.length;
       items.push({ img: f.img, caption: base + 'Original' });
       items.push({ img: graded, caption: base + 'Through LUT' });
       const oThumb = thumb(f.img), gThumb = thumb(graded);
-      oThumb.addEventListener('click', () => openLightbox(oIdx));
-      gThumb.addEventListener('click', () => openLightbox(oIdx + 1));
+      [oThumb, gThumb].forEach((t, k) => {
+        t.tabIndex = 0;
+        t.setAttribute('role', 'button');
+        t.addEventListener('click', () => openLightbox(oIdx + k));
+        t.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openLightbox(oIdx + k); } });
+      });
       const pair = el('div', { class: 'anr-lut-pair' }, [
         el('div', { class: 'anr-lut-half' }, [oThumb, el('div', { class: 'anr-lut-cap' }, 'Original')]),
         el('div', { class: 'anr-lut-half' }, [gThumb, el('div', { class: 'anr-lut-cap' }, 'Through LUT')]),

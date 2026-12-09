@@ -1333,37 +1333,79 @@ export function roundFps(raw: number) {
 // .lightbox-img-wrap). A single CSS transform is applied to `wrap`, so whatever
 // it contains - an <img>, a <canvas>, the photo overlay layers - zooms and pans
 // as one. Wheel and pinch zoom toward the pointer/midpoint, drag pans once
-// zoomed, and double-click toggles a 2.5x view at the clicked point. Returns
-// { reset } so the caller can clear the zoom when the shown content changes
-// (next page, new image). Used by photo/video, pdf and comic lightboxes.
+// zoomed (clamped so the picture never leaves the stage), a mouse click or a
+// touch double-tap toggles between fit and actual pixels, and +/-/0/1 work from
+// the keyboard. When `wrap` sits in a .lightbox, a zoom control (- / % / +) is
+// added to it. opts.onSwipe('prev'|'next') and opts.onSwipeDown() make an
+// unzoomed drag a gallery swipe / swipe-to-close, the picture following the
+// finger. opts.onChange() runs after every zoom/pan change. Returns { reset } so the caller can clear the zoom when the shown
+// content changes (next page, new image). Used by the photo, comic and LUT lightboxes.
 export function attachZoomPan(wrap: HTMLDivElement, opts: any = {}) {
-  const MAX = opts.max || 8;
   let scale = 1, tx = 0, ty = 0;
-  const center = wrap.closest<HTMLElement>('.lightbox-center');
+  const stage = wrap.closest<HTMLElement>('.lightbox-center') || wrap.parentElement!;
+  const lb = wrap.closest<HTMLElement>('.lightbox');
 
-  function apply() {
-    wrap.style.transform = scale === 1 ? '' : `translate(${tx}px, ${ty}px) scale(${scale})`;
+  // Scale at which one image pixel is one CSS pixel (1 for an image shown at full size).
+  // data-native-width names the ORIGINAL's width when the shown picture is a reduced
+  // preview whose detail the viewer loads on demand (a streamed TIFF).
+  function nativeScale() {
+    const m = wrap.querySelector<HTMLImageElement | HTMLCanvasElement>('img, canvas');
+    const nw = Number(wrap.dataset.nativeWidth) || (m ? (m instanceof HTMLImageElement ? m.naturalWidth : m.width) : 0);
+    return nw && wrap.offsetWidth ? Math.max(1, nw / wrap.offsetWidth) : 1;
+  }
+  const maxScale = () => Math.max(opts.max || 8, nativeScale() * 4);
+
+  const pctBtn = el('button', { type: 'button', class: 'lightbox-zoom-pct', title: 'Switch between fit to screen and actual pixels (0 / 1)' }, '');
+  function apply(swipeX = 0, swipeY = 0) {
+    wrap.style.transform = scale === 1 && !swipeX && !swipeY ? '' : `translate(${tx + swipeX}px, ${ty + swipeY}px) scale(${scale})`;
+    wrap.style.opacity = swipeY ? String(Math.max(0.35, 1 - Math.abs(swipeY) / 400)) : '';
     wrap.style.cursor = scale > 1 ? 'grab' : 'zoom-in';
     wrap.style.touchAction = 'none';   // let us own pinch / drag gestures
-    // .lightbox-center clips with overflow:hidden; lift that while zoomed so the
-    // enlarged content can fill the screen instead of being cropped to its box.
-    if (center) center.style.overflow = scale > 1 ? 'visible' : '';
+    const pct = scale / nativeScale() * 100;
+    pctBtn.textContent = (pct < 10 ? pct.toFixed(1) : Math.round(pct)) + '%';
+    if (opts.onChange) opts.onChange();
+  }
+  // Ease the next transform change (buttons, click, keys, swipe snap-back); wheel,
+  // pinch and drag stay immediate so they track the hand.
+  let animT = 0;
+  function animate() {
+    wrap.classList.add('is-zoom-anim');
+    clearTimeout(animT);
+    animT = window.setTimeout(() => wrap.classList.remove('is-zoom-anim'), 260);
+  }
+  // Where the picture sits in the zoom STATE (scale, tx, ty) - which is where it
+  // will be once an eased change ends. Measuring the DOM instead reads a
+  // mid-animation box while is-zoom-anim runs, and every zoom anchored or detail
+  // window placed from that lands somewhere else. The resting centre is the
+  // drawn centre less the translation currently drawn (the transform scales
+  // about the centre, so only the translation moves it).
+  function targetRect() {
+    const r = wrap.getBoundingClientRect();
+    const t = getComputedStyle(wrap).transform;
+    const m = t && t !== 'none' ? new DOMMatrix(t) : null;
+    const cx = r.left + r.width / 2 - (m ? m.e : 0) + tx, cy = r.top + r.height / 2 - (m ? m.f : 0) + ty;
+    const w = wrap.offsetWidth * scale, h = wrap.offsetHeight * scale;
+    return { left: cx - w / 2, top: cy - h / 2, width: w, height: h, right: cx + w / 2, bottom: cy + h / 2 };
   }
   function clampPan() {
-    // Keep the scaled content overlapping the viewport so it can't be flung away.
-    const baseW = wrap.offsetWidth || 1, baseH = wrap.offsetHeight || 1;
-    const maxX = Math.max(0, (baseW * scale - window.innerWidth) / 2) + 40;
-    const maxY = Math.max(0, (baseH * scale - window.innerHeight) / 2) + 40;
+    // Larger than the stage: its edges may not come inside the stage's. Smaller: centred.
+    const sr = stage.getBoundingClientRect();
+    const maxX = Math.max(0, (wrap.offsetWidth * scale - sr.width) / 2);
+    const maxY = Math.max(0, (wrap.offsetHeight * scale - sr.height) / 2);
     tx = Math.max(-maxX, Math.min(maxX, tx));
     ty = Math.max(-maxY, Math.min(maxY, ty));
   }
   // Zoom to `ns`, keeping the content point under (clientX, clientY) fixed.
   // With the default transform-origin (centre), the translation correction is
   // tx += (cursor - centre) * (1 - ns/scale).
-  function zoomTo(ns: number, clientX: number, clientY: number) {
-    ns = Math.max(1, Math.min(MAX, ns));
+  function zoomTo(ns: number, clientX?: number, clientY?: number) {
+    ns = Math.max(1, Math.min(maxScale(), ns));
     if (ns === scale) return;
-    const rect = wrap.getBoundingClientRect();
+    const rect = targetRect();
+    if (clientX == null || clientY == null) {
+      const sr = stage.getBoundingClientRect();
+      clientX = sr.left + sr.width / 2; clientY = sr.top + sr.height / 2;
+    }
     const dx = clientX - (rect.left + rect.width / 2);
     const dy = clientY - (rect.top + rect.height / 2);
     tx += dx * (1 - ns / scale);
@@ -1373,32 +1415,58 @@ export function attachZoomPan(wrap: HTMLDivElement, opts: any = {}) {
     clampPan();
     apply();
   }
+  // Fit <-> actual pixels; an image already shown at full size goes to 2.5x instead.
+  function toggleZoom(x?: number, y?: number) {
+    animate();
+    const ns = nativeScale();
+    zoomTo(scale > 1.01 ? 1 : ns > 1.15 ? ns : 2.5, x, y);
+  }
 
   wrap.addEventListener('wheel', (e) => {
     e.preventDefault();
-    zoomTo(scale * Math.exp(-e.deltaY * 0.0015), e.clientX, e.clientY);
+    wrap.classList.remove('is-zoom-anim');   // the wheel tracks the hand: no easing
+    // A sideways component means a trackpad's two-finger scroll (a mouse wheel has
+    // none): that moves a zoomed picture around, as in every photo app. A pinch on
+    // the trackpad arrives as a wheel with ctrlKey and zooms below.
+    if (scale > 1 && !e.ctrlKey && e.deltaX) {
+      tx -= e.deltaX; ty -= e.deltaY;
+      clampPan(); apply();
+      return;
+    }
+    // About x1.28 a wheel notch: fit to actual pixels on a gigapixel TIFF (54x) in ~16 notches.
+    zoomTo(scale * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0025)), e.clientX, e.clientY);
   }, { passive: false });
 
-  const CLICK_ZOOM = opts.clickZoom || 2;   // modest zoom applied on a plain click / tap
-
   const pointers = new Map();
-  let pinchDist = 0, pinchScale = 1, lastX = 0, lastY = 0, dragging = false;
-  let downX = 0, downY = 0, suppressClick = false;
+  let pinchDist = 0, pinchScale = 1, lastX = 0, lastY = 0, dragging = false, swiping = false;
+  let downX = 0, downY = 0, suppressClick = false, touch = false, lastTap = 0, lastTapX = 0, lastTapY = 0;
+  const canSwipe = () => scale === 1 && (opts.onSwipe || opts.onSwipeDown);
   wrap.addEventListener('pointerdown', (e) => {
+    wrap.classList.remove('is-zoom-anim');   // drag and pinch track the hand: no easing
     wrap.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.size === 1) { downX = e.clientX; downY = e.clientY; suppressClick = false; }
+    if (pointers.size === 1) { downX = e.clientX; downY = e.clientY; suppressClick = false; touch = e.pointerType !== 'mouse'; }
     if (pointers.size === 2) {
       const p = [...pointers.values()];
       pinchDist = Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
       pinchScale = scale;
       dragging = false;
+      if (swiping) { swiping = false; apply(); }
       suppressClick = true;            // a pinch must not also toggle via click
     } else if (scale > 1) {
       dragging = true; lastX = e.clientX; lastY = e.clientY;
       wrap.style.cursor = 'grabbing';
+    } else if (canSwipe()) {
+      swiping = true;
     }
   });
+  // The swipe the current drag would make on release, or null.
+  function swipeOf(dx: number, dy: number) {
+    if (opts.onSwipe && Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy)) return dx < 0 ? 'next' : 'prev';
+    // Up or down both dismiss: a thumb on a tall phone reaches up more easily than down.
+    if (opts.onSwipeDown && Math.abs(dy) > 90 && Math.abs(dy) > Math.abs(dx)) return 'down';
+    return null;
+  }
   wrap.addEventListener('pointermove', (e) => {
     if (!pointers.has(e.pointerId)) return;
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1412,12 +1480,26 @@ export function attachZoomPan(wrap: HTMLDivElement, opts: any = {}) {
       tx += e.clientX - lastX; ty += e.clientY - lastY;
       lastX = e.clientX; lastY = e.clientY;
       clampPan(); apply();
+    } else if (swiping) {
+      const dx = e.clientX - downX, dy = e.clientY - downY;
+      const horiz = Math.abs(dx) > Math.abs(dy);
+      apply(horiz && opts.onSwipe ? dx : 0, !horiz && opts.onSwipeDown ? dy : 0);
     }
   });
   function endPointer(e: PointerEvent) {
     pointers.delete(e.pointerId);
     if (pointers.size < 2) pinchDist = 0;
-    if (pointers.size === 0) { dragging = false; if (scale > 1) wrap.style.cursor = 'grab'; }
+    if (pointers.size === 0) {
+      dragging = false;
+      if (scale > 1) wrap.style.cursor = 'grab';
+      if (swiping) {
+        swiping = false;
+        const s = e.type === 'pointerup' ? swipeOf(e.clientX - downX, e.clientY - downY) : null;
+        animate(); apply();
+        if (s === 'down') opts.onSwipeDown();
+        else if (s) opts.onSwipe(s);
+      }
+    }
   }
   wrap.addEventListener('pointerup', endPointer);
   wrap.addEventListener('pointercancel', endPointer);
@@ -1426,19 +1508,54 @@ export function attachZoomPan(wrap: HTMLDivElement, opts: any = {}) {
   // so the pointer gesture stays ours.
   wrap.addEventListener('dragstart', (e) => e.preventDefault());
 
-  // A plain click / tap toggles a modest zoom at the point; the next one restores
-  // the original size. A drag or pinch flags suppressClick so its trailing click
-  // is ignored. Using `click` (not dblclick) means the same gesture works on
-  // touch, where dblclick is unreliable under touch-action:none.
+  // Mouse: a click toggles fit / actual pixels at the point. Touch: a double-tap
+  // zooms (detected from click timing - dblclick is unreliable under
+  // touch-action:none), and a single tap, once no second one follows, hides or
+  // shows the controls so the picture gets the whole screen - the way phone photo
+  // apps behave. A drag or pinch flags suppressClick so its trailing click is ignored.
+  let tapT = 0;
   wrap.addEventListener('click', (e) => {
-    if (suppressClick) { suppressClick = false; return; }
     e.stopPropagation();
-    zoomTo(scale > 1 ? 1 : CLICK_ZOOM, e.clientX, e.clientY);
+    if (suppressClick) { suppressClick = false; return; }
+    if (!touch) { toggleZoom(e.clientX, e.clientY); return; }
+    const now = e.timeStamp;
+    clearTimeout(tapT);
+    if (now - lastTap < 320 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 40) {
+      lastTap = 0; toggleZoom(e.clientX, e.clientY);
+    } else {
+      lastTap = now; lastTapX = e.clientX; lastTapY = e.clientY;
+      if (lb) tapT = window.setTimeout(() => lb.classList.toggle('lightbox--bare'), 330);
+    }
   });
+  // A new picture loaded into the same wrap: refresh the % readout once it is laid out.
+  wrap.addEventListener('load', () => requestAnimationFrame(() => apply()), true);
 
-  function reset() { scale = 1; tx = 0; ty = 0; pointers.clear(); dragging = false; pinchDist = 0; suppressClick = false; apply(); }
+  if (lb) {
+    const zBtn = (label: string, title: string, fn: () => void) => {
+      const b = el('button', { type: 'button', class: 'lightbox-zoom-btn', title, 'aria-label': title }, label);
+      b.addEventListener('click', (e) => { e.stopPropagation(); fn(); });
+      return b;
+    };
+    pctBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleZoom(); });
+    lb.appendChild(el('div', { class: 'lightbox-zoom' }, [
+      zBtn('−', 'Zoom out (-)', () => { animate(); zoomTo(scale / 1.6); }),
+      pctBtn,
+      zBtn('+', 'Zoom in (+)', () => { animate(); zoomTo(scale * 1.6); }),
+    ]));
+    document.addEventListener('keydown', (e) => {
+      if (lb.hidden || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === '+' || e.key === '=') { animate(); zoomTo(scale * 1.6); }
+      else if (e.key === '-' || e.key === '_') { animate(); zoomTo(scale / 1.6); }
+      else if (e.key === '0') { animate(); zoomTo(1); }
+      else if (e.key === '1') { animate(); zoomTo(nativeScale()); }
+      else return;
+      e.preventDefault();
+    });
+  }
+
+  function reset() { scale = 1; tx = 0; ty = 0; pointers.clear(); dragging = false; swiping = false; pinchDist = 0; suppressClick = false; lastTap = 0; apply(); }
   reset();
-  return { reset };
+  return { reset, rect: targetRect, zoomed: () => scale > 1.01 };
 }
 
 // Scroll-zoom toggle button for viewers that zoom on a plain (unmodified) wheel
@@ -1568,17 +1685,63 @@ function _initBackButton() {
 
 export function openOverlayBack(hide: () => void) {
   _initBackButton();
-  var entry = { hide: hide };
+  // Hand focus back to whatever opened the overlay (a thumbnail, a button) once it
+  // closes, by any route - keyboard users land where they were, not at the top.
+  var opener = document.activeElement as HTMLElement | null;
+  var entry = { hide: function () {
+    hide();
+    if (opener && opener.isConnected && opener !== document.body) try { opener.focus({ preventScroll: true }); } catch (_) {}
+  } };
   _ovStack.push(entry);
   try { history.pushState({ anrOverlay: 1 }, ''); } catch (_) {}
   return function close() {
     var i = _ovStack.indexOf(entry);
     if (i === -1) return;                  // already closed (e.g. via Back)
     _ovStack.splice(i, 1);
-    try { hide(); } catch (_) {}
+    try { entry.hide(); } catch (_) {}
     _ovIgnorePop = true;
     try { history.back(); } catch (_) { _ovIgnorePop = false; }   // unwind our entry
   };
+}
+
+// Make a click-to-enlarge preview (an img, canvas or tile) reachable from the
+// keyboard: Tab lands on it and Enter / Space does what a click does.
+export function keyOpen<T extends HTMLElement>(node: T, label?: string): T {
+  node.tabIndex = 0;
+  node.setAttribute('role', 'button');
+  if (label) node.setAttribute('aria-label', label);
+  node.addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target === node) { e.preventDefault(); node.click(); }
+  });
+  return node;
+}
+
+// A full-screen viewer (.lightbox) has just opened: mark it a modal dialog for
+// screen readers and move focus onto its Close button, so Tab and Enter act inside
+// it rather than on the page hidden behind. One document listener keeps Tab inside
+// whichever lightbox is open; openOverlayBack returns focus on close.
+let _lbTrap = false;
+export function lightboxOpened(lb: HTMLElement, label?: string) {
+  lb.setAttribute('role', 'dialog');
+  lb.setAttribute('aria-modal', 'true');
+  if (label) lb.setAttribute('aria-label', label);
+  const close = lb.querySelector<HTMLElement>('.lightbox-close');
+  if (close) close.focus({ preventScroll: true });
+  if (_lbTrap) return;
+  _lbTrap = true;
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    const open = [...document.querySelectorAll<HTMLElement>('.lightbox:not([hidden])')].pop();
+    if (!open) return;
+    const items = [...open.querySelectorAll<HTMLElement>('button, a[href], input, select, [tabindex]:not([tabindex="-1"])')]
+      .filter((n) => !(n as HTMLButtonElement).disabled && n.offsetParent !== null);
+    if (!items.length) return;
+    const first = items[0], last = items[items.length - 1], at = document.activeElement as HTMLElement;
+    if (!open.contains(at) || (e.shiftKey ? at === first : at === last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
+  });
 }
 
 function _confirmExit(onYes: () => void, onNo: () => void) {

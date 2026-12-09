@@ -12,14 +12,14 @@
         rather than being split mid-block (good enough, and never loses text).
      2. pagedPreviewCard(pages, opts) - builds the "Page previews" card: the
         sheets shown at a readable size, revealed in batches (like the PDF
-        thumbnails), each clickable to open a dark lightbox that steps through
-        the pages full-size with prev/next and pinch/scroll zoom.
+        thumbnails), each clickable to open the reader (openDocLightbox):
+        every page in one scrolling column, with page jumps and pinch / wheel zoom.
 
    Callers that already have natural pages (one slide / one sheet each) build
    the .anr-page nodes themselves and skip straight to pagedPreviewCard.
    ============================================================================ */
 
-import { el, row, openOverlayBack } from '../core/util.js';
+import { el, row, openOverlayBack, lightboxOpened } from '../core/util.js';
 import { PAGED_PAGES_MAX, PAGED_TEXT_LINES_MAX } from '../core/limits.js';
 
 /** Layout knobs for paginateFlow / paginateText. `mono` is read by
@@ -45,17 +45,12 @@ export interface SkeletonOpts {
   count?: number;
 }
 
-/** The document lightbox overlay, plus the handles it hangs off itself so the
-    keyboard/toolbar wiring built once can be driven on every later open. */
+/** The document reader overlay, plus the handles it hangs off itself so the
+    wiring built once can be driven on every later open. */
 interface DocOverlay extends HTMLDivElement {
   _hide: () => void;
-  _close: () => void;
   _backClose: (() => void) | null;
-  _resetZoom: () => void;
-  _toggleZoom: (clientX: number, clientY: number) => void;
-  _prev?: () => void;
-  _next?: () => void;
-  _zoomBtn?: HTMLButtonElement;
+  _load: (pages: HTMLElement[], start: number, label: string) => void;
 }
 
 // A4 at ~96dpi is 794x1123; we trim to a slightly narrower sheet that reads
@@ -207,138 +202,200 @@ export function paginateText(text: unknown, opts: PaginateOpts = {}) {
   return paginateFlow(container, opts);
 }
 
-// Open (or reuse) the document page lightbox and show `pages[startIndex]`.
-// The amount a double-click / double-tap zooms the page in.
-const DOC_ZOOM = 2;
-
+// The document reader. Every page sits in one scrolling column, the way Google
+// Drive's and PDF.js's viewers work: scroll or swipe to read on, and the counter
+// follows the page in view. The side arrows, ← / → and PageUp / PageDown jump a
+// page; Home / End go to either end. Zoom with the - % + control, Ctrl+wheel or a
+// trackpad pinch, a two-finger pinch on a phone, the + / - / 0 keys, or a
+// double-click / double-tap at a point. A single drag still selects text. Built
+// once and reused; each open clones that document's pages in (the grid keeps its
+// own nodes).
 export function openDocLightbox(pages: HTMLElement[], startIndex: number, label?: string) {
-  // Cast straight to DocOverlay (not `| null`): the very next branch builds it
-  // when it is missing, so every later reference - including the ones inside the
-  // handlers below, where TypeScript cannot follow the narrowing - is non-null.
-  let overlay = document.getElementById('anr-doc-viewer') as DocOverlay;
-  if (!overlay) {
-    overlay = el('div', { id: 'anr-doc-viewer', class: 'lightbox anr-doc-lightbox' }) as DocOverlay;
-    const closeBtn = el('button', { type: 'button', class: 'lightbox-close' }, 'Close');
-    const center = el('div', { class: 'lightbox-center' });
-    const stage = el('div', { class: 'anr-doc-stage' });
-    const toolbar = el('div', { class: 'lightbox-toolbar' });
-    const meta = el('p', { class: 'lightbox-meta' });
-    center.appendChild(stage);
-    center.appendChild(toolbar);
-    center.appendChild(meta);
-    overlay.appendChild(closeBtn);
-    overlay.appendChild(center);
-    overlay._hide = function () { overlay.hidden = true; document.body.style.overflow = ''; overlay._backClose = null; };
-    function close() { if (overlay._backClose) overlay._backClose(); else overlay._hide(); }
-    overlay._close = close;
-    closeBtn.addEventListener('click', close);
-    // Backdrop click closes - but not when finishing a text selection on it.
-    overlay.addEventListener('click', (e) => {
-      if (e.target !== overlay) return;
-      const sel = window.getSelection && window.getSelection();
-      if (sel && String(sel).length) return;
-      close();
-    });
-    document.addEventListener('keydown', (e) => {
-      if (overlay.hidden) return;
-      if (e.key === 'Escape') close();
-      else if (e.key === 'ArrowLeft') overlay._prev && overlay._prev();
-      else if (e.key === 'ArrowRight') overlay._next && overlay._next();
-    });
-
-    // --- Zoom (double-click / double-tap), leaving single tap+drag for text
-    // selection. Uses the CSS `zoom` property so layout (and the scroll area)
-    // scales while text stays selectable; the stage scrolls to pan.
-    // Firefox lacks CSS `zoom` before v126, so fall back to `transform: scale()`
-    // with a top-left origin - it scales the sheet as a layer (text stays
-    // selectable, it just doesn't re-flow) and adds the same scaled overflow to
-    // the stage, so the pan math is unchanged. Supported browsers keep `zoom`. ---
-    const hasCssZoom = !!(window.CSS && CSS.supports && CSS.supports('zoom', '2'));
-    const applyScale = (sheet: HTMLElement | null, factor: number) => {
-      if (!sheet) return;
-      if (!factor || factor === 1) {
-        if (hasCssZoom) sheet.style.zoom = '';
-        else { sheet.style.transform = ''; sheet.style.transformOrigin = ''; }
-      } else if (hasCssZoom) {
-        sheet.style.zoom = String(factor);
-      } else {
-        sheet.style.transformOrigin = '0 0';
-        sheet.style.transform = `scale(${factor})`;
-      }
-    };
-    let zoomed = false;
-    overlay._resetZoom = () => { zoomed = false; applyScale(stage.firstElementChild as HTMLElement | null, 1); };
-    function toggleZoom(clientX: number, clientY: number) {
-      const sheet = stage.firstElementChild as HTMLElement | null;
-      if (!sheet) return;
-      zoomed = !zoomed;
-      if (!zoomed) { applyScale(sheet, 1); return; }
-      // Content point under the cursor (pre-zoom), so we can re-centre on it.
-      const rect = sheet.getBoundingClientRect();
-      const cx = (stage.scrollLeft + (clientX - rect.left));
-      const cy = (stage.scrollTop + (clientY - rect.top));
-      applyScale(sheet, DOC_ZOOM);
-      stage.scrollLeft = cx * DOC_ZOOM - stage.clientWidth / 2;
-      stage.scrollTop = cy * DOC_ZOOM - stage.clientHeight / 2;
-      overlay._zoomBtn && (overlay._zoomBtn.textContent = 'Reset zoom');
-    }
-    overlay._toggleZoom = toggleZoom;
-    stage.addEventListener('dblclick', (e) => { e.preventDefault(); toggleZoom(e.clientX, e.clientY); });
-    // Touch double-tap (mobile dblclick is unreliable).
-    let lastTap = 0, lastX = 0, lastY = 0;
-    stage.addEventListener('pointerup', (e) => {
-      if (e.pointerType !== 'touch') return;
-      const now = e.timeStamp;
-      if (now - lastTap < 320 && Math.abs(e.clientX - lastX) < 30 && Math.abs(e.clientY - lastY) < 30) {
-        const sel = window.getSelection && window.getSelection();
-        if (!(sel && String(sel).length)) toggleZoom(e.clientX, e.clientY);
-        lastTap = 0;
-      } else { lastTap = now; lastX = e.clientX; lastY = e.clientY; }
-    });
-
-    document.body.appendChild(overlay);
-  }
-
-  const stage = overlay.querySelector<HTMLElement>('.anr-doc-stage')!;
-  const toolbar = overlay.querySelector<HTMLElement>('.lightbox-toolbar')!;
-  const meta = overlay.querySelector<HTMLElement>('.lightbox-meta')!;
-  toolbar.innerHTML = '';
-
-  let current = startIndex;
-  function show(idx: number) {
-    current = Math.max(0, Math.min(pages.length - 1, idx));
-    overlay._resetZoom();
-    stage.innerHTML = '';
-    stage.scrollTop = 0; stage.scrollLeft = 0;
-    // Clone so the inline thumbnail keeps its node; lightbox content is static.
-    const sheet = pages[current].cloneNode(true) as HTMLElement;
-    sheet.classList.add('anr-page--lightbox');
-    stage.appendChild(sheet);
-    meta.textContent = (label || 'Page') + ' ' + (current + 1) + ' / ' + pages.length +
-      '  -  double-click to zoom';
-    prevBtn.style.visibility = current > 0 ? 'visible' : 'hidden';
-    nextBtn.style.visibility = current < pages.length - 1 ? 'visible' : 'hidden';
-    if (overlay._zoomBtn) overlay._zoomBtn.textContent = 'Zoom';
-  }
-
-  const prevBtn = el('button', { type: 'button', class: 'lightbox-tool-btn' }, '← Prev');
-  const nextBtn = el('button', { type: 'button', class: 'lightbox-tool-btn' }, 'Next →');
-  const zoomBtn = el('button', { type: 'button', class: 'lightbox-tool-btn' }, 'Zoom');
-  prevBtn.addEventListener('click', (e) => { e.stopPropagation(); show(current - 1); });
-  nextBtn.addEventListener('click', (e) => { e.stopPropagation(); show(current + 1); });
-  zoomBtn.addEventListener('click', (e) => { e.stopPropagation(); overlay._toggleZoom(window.innerWidth / 2, window.innerHeight / 2); });
-  overlay._zoomBtn = zoomBtn;
-  overlay._prev = () => show(current - 1);
-  overlay._next = () => show(current + 1);
-  toolbar.appendChild(prevBtn);
-  toolbar.appendChild(nextBtn);
-  toolbar.appendChild(zoomBtn);
-
+  const overlay = (document.getElementById('anr-doc-viewer') as DocOverlay | null) || buildDocViewer();
   const wasHidden = overlay.hidden;
-  overlay.hidden = false;
+  overlay.hidden = false;               // visible first: the fit is measured from the stage
   document.body.style.overflow = 'hidden';
-  if (wasHidden) overlay._backClose = openOverlayBack(overlay._hide);
-  show(startIndex);
+  overlay._load(pages, startIndex, label || 'Page');
+  if (wasHidden) {
+    overlay._backClose = openOverlayBack(overlay._hide);
+    lightboxOpened(overlay, 'Document viewer');
+    // Focus the pages, not Close: Space / Shift+Space then scroll a screen, as in
+    // every document reader, and keys work without a click first.
+    overlay.querySelector<HTMLElement>('.anr-doc-stage')!.focus({ preventScroll: true });
+  }
+}
+
+// Zoom steps for - / + (1 = the sheet at its own 760 px width).
+const DOC_ZOOMS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.25, 1.5, 2, 3, 4];
+
+function buildDocViewer() {
+  const overlay = el('div', { id: 'anr-doc-viewer', class: 'lightbox anr-doc-lightbox' }) as DocOverlay;
+  overlay.hidden = true;
+  const closeBtn = el('button', { type: 'button', class: 'lightbox-close', 'aria-label': 'Close' }, 'Close');
+  const prevBtn = el('button', { type: 'button', class: 'lightbox-nav lightbox-prev', 'aria-label': 'Previous page', title: 'Previous page (←)' }, '‹');
+  const nextBtn = el('button', { type: 'button', class: 'lightbox-nav lightbox-next', 'aria-label': 'Next page', title: 'Next page (→)' }, '›');
+  const meta = el('p', { class: 'lightbox-meta' });
+  const stage = el('div', { class: 'anr-doc-stage', tabindex: '-1' });
+  const col = el('div', { class: 'anr-doc-col' });
+  stage.appendChild(col);
+  const zBtn = (txt: string, title: string, fn: () => void) => {
+    const b = el('button', { type: 'button', class: 'lightbox-zoom-btn', title, 'aria-label': title }, txt);
+    b.addEventListener('click', (e) => { e.stopPropagation(); fn(); });
+    return b;
+  };
+  const pct = zBtn('', 'Fit the page to the screen (0)', () => setZoom(fit));
+  pct.className = 'lightbox-zoom-pct';
+  overlay.append(closeBtn, prevBtn, nextBtn, el('div', { class: 'lightbox-center' }, [stage]), meta,
+    el('div', { class: 'lightbox-zoom' }, [zBtn('−', 'Zoom out (-)', () => step(-1)), pct, zBtn('+', 'Zoom in (+)', () => step(1))]));
+
+  let sheets: HTMLElement[] = [], label = 'Page', zoom = 1, fit = 1;
+  // CSS `zoom` scales the layout, so the scroll area grows with it and text stays
+  // selectable. Firefox before 126 lacks it: there a top-left transform stands in,
+  // which adds the same scaled overflow to the stage.
+  const hasCssZoom = !!(window.CSS && CSS.supports && CSS.supports('zoom', '2'));
+  if (!hasCssZoom) { col.style.transformOrigin = '0 0'; col.style.margin = '0'; }
+  function applyZoom(z: number) {
+    zoom = Math.max(0.2, Math.min(5, z));
+    if (hasCssZoom) col.style.zoom = String(zoom); else col.style.transform = 'scale(' + zoom + ')';
+    pct.textContent = Math.round(zoom * 100) + '%';
+  }
+  // Zoom to z keeping the document point under (x, y) - the stage centre by default - in place.
+  function setZoom(z: number, x?: number, y?: number) {
+    const sr = stage.getBoundingClientRect();
+    const px = x ?? sr.left + sr.width / 2, py = y ?? sr.top + sr.height / 2;
+    const r0 = col.getBoundingClientRect();
+    const fx = (px - r0.left) / r0.width, fy = (py - r0.top) / r0.height;
+    applyZoom(z);
+    const r1 = col.getBoundingClientRect();
+    stage.scrollLeft += r1.left + fx * r1.width - px;
+    stage.scrollTop += r1.top + fy * r1.height - py;
+  }
+  function step(dir: number) {
+    const z = dir > 0 ? DOC_ZOOMS.find((v) => v > zoom * 1.01) : [...DOC_ZOOMS].reverse().find((v) => v < zoom * 0.99);
+    if (z) setZoom(z);
+  }
+  const toggleZoom = (x: number, y: number) => setZoom(zoom > fit * 1.2 ? fit : Math.max(fit * 2, 1), x, y);
+
+  // The page whose top has passed the upper third of the view (the last one once
+  // scrolled to the bottom, however short it is).
+  function current() {
+    if (!sheets.length) return 0;
+    if (stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 2) return sheets.length - 1;
+    const sr = stage.getBoundingClientRect(), line = sr.top + sr.height / 3;
+    let lo = 0, hi = sheets.length - 1;
+    while (lo < hi) {
+      const m = (lo + hi + 1) >> 1;
+      if (sheets[m].getBoundingClientRect().top <= line) lo = m; else hi = m - 1;
+    }
+    return lo;
+  }
+  function go(i: number) {
+    i = Math.max(0, Math.min(sheets.length - 1, i));
+    stage.scrollTop += sheets[i].getBoundingClientRect().top - stage.getBoundingClientRect().top - 12;
+    sync();
+  }
+  function sync() {
+    const i = current();
+    meta.replaceChildren(el('span', { class: 'lightbox-count' }, label + ' ' + (i + 1) + ' / ' + sheets.length));
+    prevBtn.hidden = i <= 0;
+    nextBtn.hidden = i >= sheets.length - 1;
+  }
+  let syncQueued = false;
+  stage.addEventListener('scroll', () => {
+    if (syncQueued) return;
+    syncQueued = true;
+    requestAnimationFrame(() => { syncQueued = false; sync(); });
+  }, { passive: true });
+
+  overlay._hide = () => { overlay.hidden = true; document.body.style.overflow = ''; overlay._backClose = null; col.replaceChildren(); sheets = []; };
+  const close = () => { if (overlay._backClose) overlay._backClose(); else overlay._hide(); };
+  closeBtn.addEventListener('click', close);
+  prevBtn.addEventListener('click', (e) => { e.stopPropagation(); go(current() - 1); });
+  nextBtn.addEventListener('click', (e) => { e.stopPropagation(); go(current() + 1); });
+  // A click on the backdrop beside the pages closes - but not one that ends a text selection.
+  overlay.addEventListener('click', (e) => {
+    if (e.target !== overlay && e.target !== stage) return;
+    const sel = window.getSelection && window.getSelection();
+    if (sel && String(sel).length) return;
+    close();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (overlay.hidden || e.ctrlKey || e.metaKey || e.altKey) return;
+    const k = e.key;
+    if (k === 'Escape') close();
+    else if (k === 'ArrowLeft' || k === 'PageUp') go(current() - 1);
+    else if (k === 'ArrowRight' || k === 'PageDown') go(current() + 1);
+    else if (k === 'Home') go(0);
+    else if (k === 'End') go(sheets.length - 1);
+    else if (k === 'ArrowUp' || k === 'ArrowDown') stage.scrollBy(0, k === 'ArrowUp' ? -60 : 60);
+    else if (k === '+' || k === '=') step(1);
+    else if (k === '-' || k === '_') step(-1);
+    else if (k === '0') setZoom(fit);
+    else return;
+    e.preventDefault();
+  });
+
+  // Ctrl+wheel, and a trackpad pinch (which arrives as one), zoom at the pointer.
+  stage.addEventListener('wheel', (e) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    setZoom(zoom * Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY);
+  }, { passive: false });
+  // Two-finger pinch on a touch screen. The stage's touch-action keeps the browser
+  // from zooming the whole page instead; one finger still scrolls natively.
+  let pinch0 = 0, pinchZ = 1, pinchRaf = 0;
+  const dist = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+  stage.addEventListener('touchstart', (e) => { if (e.touches.length === 2) { pinch0 = dist(e.touches); pinchZ = zoom; } }, { passive: true });
+  stage.addEventListener('touchmove', (e) => {
+    if (e.touches.length !== 2 || !pinch0) return;
+    if (e.cancelable) e.preventDefault();
+    const z = pinchZ * dist(e.touches) / pinch0;
+    const x = (e.touches[0].clientX + e.touches[1].clientX) / 2, y = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+    cancelAnimationFrame(pinchRaf);   // one relayout a frame, however fast the events come
+    pinchRaf = requestAnimationFrame(() => setZoom(z, x, y));
+  }, { passive: false });
+  stage.addEventListener('touchend', (e) => { if (e.touches.length < 2) pinch0 = 0; });
+  // Double-click / double-tap zooms in at the point, and back out to fit.
+  stage.addEventListener('dblclick', (e) => {
+    e.preventDefault();
+    const sel = window.getSelection && window.getSelection();
+    if (sel) sel.removeAllRanges();   // the double-click also selected a word
+    toggleZoom(e.clientX, e.clientY);
+  });
+  let lastTap = 0, lastX = 0, lastY = 0;
+  stage.addEventListener('pointerup', (e) => {
+    if (e.pointerType !== 'touch') return;
+    const now = e.timeStamp;
+    if (now - lastTap < 320 && Math.abs(e.clientX - lastX) < 30 && Math.abs(e.clientY - lastY) < 30) {
+      const sel = window.getSelection && window.getSelection();
+      if (!(sel && String(sel).length)) toggleZoom(e.clientX, e.clientY);
+      lastTap = 0;
+    } else { lastTap = now; lastX = e.clientX; lastY = e.clientY; }
+  });
+  // A resize or rotation changes what "fit" is; keep the reader at fit if it was.
+  window.addEventListener('resize', () => {
+    if (overlay.hidden) return;
+    const wasFit = Math.abs(zoom - fit) < 0.01;
+    fit = fitZoom();
+    if (wasFit) setZoom(fit);
+  });
+  function fitZoom() { return Math.min(1, Math.max(0.2, (stage.clientWidth - 24) / PAGE_W)); }
+
+  overlay._load = (pages, start, lbl) => {
+    label = lbl;
+    sheets = pages.map((p) => {
+      const s = p.cloneNode(true) as HTMLElement;
+      s.classList.add('anr-page--lightbox');
+      return s;
+    });
+    col.replaceChildren(...sheets);
+    fit = fitZoom();
+    applyZoom(fit);
+    stage.scrollLeft = 0;
+    go(start);
+  };
+  document.body.appendChild(overlay);
+  return overlay;
 }
 
 // Thumbnail width for the preview grid. On phones shrink it so at least two
@@ -424,9 +481,10 @@ export function pagedPreviewCard(pages: HTMLElement[], opts: PagedCardOpts = {})
   function addPage(i: number) {
     const inner = el('div', { class: 'anr-page-thumb-inner' });
     inner.appendChild(pages[i]);
-    const box = el('div', { class: 'anr-page-thumb', title: 'Click to view full size' });
+    const box = el('div', { class: 'anr-page-thumb', title: 'Click to read', tabindex: '0', role: 'button', 'aria-label': 'Read from ' + label.toLowerCase() + ' ' + (i + 1) });
     box.appendChild(inner);
     box.addEventListener('click', () => openDocLightbox(pages, i, label));
+    box.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDocLightbox(pages, i, label); } });
     const fig = el('figure', { class: 'anr-page-fig' });
     fig.appendChild(box);
     fig.appendChild(el('figcaption', { class: 'anr-page-cap' }, label + ' ' + (i + 1)));

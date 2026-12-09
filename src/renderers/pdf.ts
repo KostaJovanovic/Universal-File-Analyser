@@ -1,7 +1,7 @@
 /* Analyser - PDF module
    Lazy-loads pdf.js from CDN, extracts metadata, text, and page thumbnails. */
 
-import { el, row, rowHelp, fmtBytes, errorCard, integrityCard, openOverlayBack, timeAnomalies, timeAnomalyCard, downloadBlob, crc32Hex } from '../core/util.js';
+import { el, row, rowHelp, fmtBytes, errorCard, integrityCard, openOverlayBack, lightboxOpened, timeAnomalies, timeAnomalyCard, downloadBlob, crc32Hex } from '../core/util.js';
 import { renderPhoto, revealPhotoSection, pickOcrLanguage, ocrLangPath } from './photo.js';
 import { pagePreviewSkeleton } from './paged.js';
 import { SCAN_SMALL, PDF_RANGE_MIN, PDF_RANGE_HEAD, OCR_WORKERS, CANVAS_EDGE_MAX, PDF_LONG_MAX_PX, PDF_LONG_BAND_PX } from '../core/limits.js';
@@ -799,14 +799,22 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
     style: 'display: flex; flex-wrap: wrap; gap: 12px; justify-content: flex-start;'
   });
 
-  const PDF_ZOOM = 2;   // double-click / double-tap zoom factor in the viewer
+  // Zoom steps for - / +, as multiples of the page fitted to the screen.
+  const PDF_ZOOMS = [1, 1.5, 2, 3, 4, 6];
+  // The page viewer: one page at a time, drawn sharp with a selectable text layer.
+  // Side arrows, ← / → / PageUp / PageDown, Home / End and (unzoomed, on a phone) a
+  // sideways swipe turn the page; the - % + control, Ctrl+wheel or a trackpad
+  // pinch, a two-finger pinch, + / - / 0, or a double-click / double-tap zoom, and
+  // the zoom holds as the pages turn, as in any PDF reader.
   function openPageViewer(startPage: number) {
     let overlay = document.getElementById('anr-pdf-viewer')!;
     if (!overlay) {
       overlay = el('div', { id: 'anr-pdf-viewer', class: 'lightbox anr-doc-lightbox' });
-      const closeBtn = el('button', { type: 'button', class: 'lightbox-close' }, 'Close');
+      const closeBtn = el('button', { type: 'button', class: 'lightbox-close', 'aria-label': 'Close' }, 'Close');
+      const prevBtn = el('button', { type: 'button', class: 'lightbox-nav lightbox-prev', 'aria-label': 'Previous page', title: 'Previous page (←)' }, '‹');
+      const nextBtn = el('button', { type: 'button', class: 'lightbox-nav lightbox-next', 'aria-label': 'Next page', title: 'Next page (→)' }, '›');
       const center = el('div', { class: 'lightbox-center' });
-      const stage = el('div', { class: 'anr-doc-stage anr-pdf-stage' });
+      const stage = el('div', { class: 'anr-doc-stage anr-pdf-stage', tabindex: '-1' });
       const pagebox = el('div', { class: 'anr-pdf-pagebox' });
       const cv = el('canvas', {});
       const textLayer = el('div', { class: 'textLayer' });
@@ -819,69 +827,129 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
       center.appendChild(toolbar);
       center.appendChild(meta);
       overlay.appendChild(closeBtn);
+      overlay.appendChild(prevBtn);
+      overlay.appendChild(nextBtn);
       overlay.appendChild(center);
+      prevBtn.addEventListener('click', (e) => { e.stopPropagation(); overlay._prev(); });
+      nextBtn.addEventListener('click', (e) => { e.stopPropagation(); overlay._next(); });
       // Raw hide vs. user-close: close() also unwinds the Back-button history entry.
       overlay._hide = function () { overlay.hidden = true; document.body.style.overflow = ''; overlay._backClose = null; };
       function close() { if (overlay._backClose) overlay._backClose(); else overlay._hide(); }
       closeBtn.addEventListener('click', close);
       // Backdrop click closes - but not when finishing a text selection on it.
       overlay.addEventListener('click', (e) => {
-        if (e.target !== overlay) return;
+        if (e.target !== overlay && e.target !== stage) return;
         const sel = window.getSelection && window.getSelection();
         if (sel && String(sel).length) return;
         close();
       });
-      document.addEventListener('keydown', (e) => {
-        if (overlay.hidden) return;
-        if (e.key === 'Escape') close();
-        else if (e.key === 'ArrowLeft') overlay._prev && overlay._prev();
-        else if (e.key === 'ArrowRight') overlay._next && overlay._next();
-      });
-
-      // Zoom on double-click / double-tap (single tap+drag stays free for
-      // selecting text on the layer). CSS `zoom` scales canvas + text layer
-      // together while keeping selection live; the stage scrolls to pan.
-      // Firefox only supports CSS `zoom` from v126, so fall back to an equivalent
-      // `transform: scale()` with a top-left origin - it contributes the same
-      // scaled overflow to the stage's scroll area, so the pan/scroll math below
-      // is unchanged. Supported browsers keep the identical `zoom` path.
+      // Zoom: CSS `zoom` scales canvas + text layer together while keeping
+      // selection live; the stage scrolls to pan. Firefox only supports CSS `zoom`
+      // from v126, so fall back to an equivalent `transform: scale()` with a
+      // top-left origin - it contributes the same scaled overflow to the stage.
       const hasCssZoom = !!(window.CSS && CSS.supports && CSS.supports('zoom', '2'));
-      const applyScale = (factor: number) => {
-        if (!factor || factor === 1) {
-          if (hasCssZoom) pagebox.style.zoom = '';
-          else { pagebox.style.transform = ''; pagebox.style.transformOrigin = ''; }
-        } else if (hasCssZoom) {
-          pagebox.style.zoom = String(factor);
-        } else {
-          pagebox.style.transformOrigin = '0 0';
-          pagebox.style.transform = `scale(${factor})`;
-        }
+      const zBtn = (txt: string, title: string, fn: () => void) => {
+        const b = el('button', { type: 'button', class: 'lightbox-zoom-btn', title, 'aria-label': title }, txt);
+        b.addEventListener('click', (e) => { e.stopPropagation(); fn(); });
+        return b;
       };
-      let zoomed = false;
-      overlay._resetZoom = () => { zoomed = false; applyScale(1); overlay._trimHScroll && overlay._trimHScroll(); };
-      overlay._toggleZoom = (clientX: number, clientY: number) => {
-        zoomed = !zoomed;
-        if (!zoomed) { applyScale(1); overlay._trimHScroll && overlay._trimHScroll(); overlay._updatePanCursor && overlay._updatePanCursor(); return; }
-        // Zooming in can add real horizontal overflow, so re-enable the axis
-        // before positioning the scroll.
-        stage.style.overflowX = 'auto';
-        const rect = pagebox.getBoundingClientRect();
-        const cx = stage.scrollLeft + (clientX - rect.left);
-        const cy = stage.scrollTop + (clientY - rect.top);
-        applyScale(PDF_ZOOM);
-        stage.scrollLeft = cx * PDF_ZOOM - stage.clientWidth / 2;
-        stage.scrollTop = cy * PDF_ZOOM - stage.clientHeight / 2;
+      const pct = zBtn('', 'Fit the page to the screen (0)', () => setZoom(1));
+      pct.className = 'lightbox-zoom-pct';
+      overlay.appendChild(el('div', { class: 'lightbox-zoom' },
+        [zBtn('−', 'Zoom out (-)', () => stepZoom(-1)), pct, zBtn('+', 'Zoom in (+)', () => stepZoom(1))]));
+      let zoom = 1;
+      const applyZoom = (z: number) => {
+        zoom = Math.max(1, Math.min(PDF_ZOOMS[PDF_ZOOMS.length - 1], z));
+        if (hasCssZoom) pagebox.style.zoom = zoom === 1 ? '' : String(zoom);
+        else { pagebox.style.transformOrigin = '0 0'; pagebox.style.transform = zoom === 1 ? '' : `scale(${zoom})`; }
+        pct.textContent = Math.round(zoom * 100) + '%';
+        // Unzoomed, a sideways drag on a phone is a page turn rather than a pan.
+        stage.style.touchAction = zoom > 1 ? 'pan-x pan-y' : 'pan-y';
+        stage.style.overflowX = 'auto';   // _trimHScroll hides it again if nothing overflows
         overlay._trimHScroll && overlay._trimHScroll();
         overlay._updatePanCursor && overlay._updatePanCursor();
       };
-      stage.addEventListener('dblclick', (e) => { e.preventDefault(); overlay._toggleZoom(e.clientX, e.clientY); });
-      let lastTap = 0, lastX = 0, lastY = 0;
+      // Zoom to z keeping the page point under (x, y) - the stage centre by default - in place.
+      const setZoom = (z: number, x?: number, y?: number) => {
+        const sr = stage.getBoundingClientRect();
+        const px = x ?? sr.left + sr.width / 2, py = y ?? sr.top + sr.height / 2;
+        const r0 = pagebox.getBoundingClientRect();
+        const fx = (px - r0.left) / r0.width, fy = (py - r0.top) / r0.height;
+        applyZoom(z);
+        const r1 = pagebox.getBoundingClientRect();
+        stage.scrollLeft += r1.left + fx * r1.width - px;
+        stage.scrollTop += r1.top + fy * r1.height - py;
+      };
+      const stepZoom = (dir: number) => {
+        const z = dir > 0 ? PDF_ZOOMS.find((v) => v > zoom * 1.01) : [...PDF_ZOOMS].reverse().find((v) => v < zoom * 0.99);
+        if (z) setZoom(z);
+      };
+      overlay._resetZoom = () => applyZoom(1);
+      overlay._toggleZoom = (clientX: number, clientY: number) => setZoom(zoom > 1.01 ? 1 : 2, clientX, clientY);
+      stage.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        const sel = window.getSelection && window.getSelection();
+        if (sel) sel.removeAllRanges();   // the double-click also selected a word
+        overlay._toggleZoom(e.clientX, e.clientY);
+      });
+      // Ctrl+wheel, and a trackpad pinch (which arrives as one), zoom at the pointer.
+      stage.addEventListener('wheel', (e) => {
+        if (!e.ctrlKey && !e.metaKey) return;
+        e.preventDefault();
+        setZoom(zoom * Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY);
+      }, { passive: false });
+      // Two-finger pinch on a touch screen (the stage's touch-action keeps the
+      // browser from zooming the whole page instead).
+      let pinch0 = 0, pinchZ = 1, pinchRaf = 0;
+      const dist = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+      stage.addEventListener('touchstart', (e) => { if (e.touches.length === 2) { pinch0 = dist(e.touches); pinchZ = zoom; } }, { passive: true });
+      stage.addEventListener('touchmove', (e) => {
+        if (e.touches.length !== 2 || !pinch0) return;
+        if (e.cancelable) e.preventDefault();
+        const z = pinchZ * dist(e.touches) / pinch0;
+        const x = (e.touches[0].clientX + e.touches[1].clientX) / 2, y = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        cancelAnimationFrame(pinchRaf);
+        pinchRaf = requestAnimationFrame(() => setZoom(z, x, y));
+      }, { passive: false });
+      stage.addEventListener('touchend', (e) => { if (e.touches.length < 2) pinch0 = 0; });
+      document.addEventListener('keydown', (e) => {
+        if (overlay.hidden || e.ctrlKey || e.metaKey || e.altKey) return;
+        const k = e.key;
+        if (k === 'Escape') close();
+        else if (k === 'ArrowLeft' || k === 'PageUp') overlay._prev();
+        else if (k === 'ArrowRight' || k === 'PageDown') overlay._next();
+        else if (k === 'Home') overlay._show(1);
+        else if (k === 'End') overlay._show(Infinity);   // _show clamps to THIS document (the overlay outlives it)
+        else if (k === 'ArrowUp' || k === 'ArrowDown') stage.scrollBy(0, k === 'ArrowUp' ? -60 : 60);
+        else if (k === '+' || k === '=') stepZoom(1);
+        else if (k === '-' || k === '_') stepZoom(-1);
+        else if (k === '0') setZoom(1);
+        else return;
+        e.preventDefault();
+      });
+      // Touch: a double-tap zooms; unzoomed, a sideways swipe turns the page.
+      let lastTap = 0, lastX = 0, lastY = 0, downX = 0, downY = 0, touches = 0;
+      stage.addEventListener('pointerdown', (e) => {
+        if (e.pointerType !== 'touch') return;
+        if (++touches === 1) { downX = e.clientX; downY = e.clientY; }
+      });
+      stage.addEventListener('pointercancel', (e) => { if (e.pointerType === 'touch') touches = Math.max(0, touches - 1); });
       stage.addEventListener('pointerup', (e) => {
         if (e.pointerType !== 'touch') return;
+        const pinched = touches > 1;
+        touches = Math.max(0, touches - 1);
+        if (pinched) { lastTap = 0; return; }   // a finger lifting off the end of a pinch
+        const sel = window.getSelection && window.getSelection();
+        const selecting = !!(sel && String(sel).length);
+        const dx = e.clientX - downX, dy = e.clientY - downY;
+        if (zoom <= 1.01 && !selecting && Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+          lastTap = 0;
+          if (dx < 0) overlay._next(); else overlay._prev();
+          return;
+        }
         const now = e.timeStamp;
         if (now - lastTap < 320 && Math.abs(e.clientX - lastX) < 30 && Math.abs(e.clientY - lastY) < 30) {
-          const sel = window.getSelection && window.getSelection();
-          if (!(sel && String(sel).length)) overlay._toggleZoom(e.clientX, e.clientY);
+          if (!selecting) overlay._toggleZoom(e.clientX, e.clientY);
           lastTap = 0;
         } else { lastTap = now; lastX = e.clientX; lastY = e.clientY; }
       });
@@ -978,11 +1046,11 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
       if (viewerRenderTask) { try { viewerRenderTask.cancel(); } catch (_) { /* ignore */ } viewerRenderTask = null; }
       if (viewerTextTask) { try { viewerTextTask.cancel(); } catch (_) { /* ignore */ } viewerTextTask = null; }
       current = num;
-      if (!keepZoom) { overlay._resetZoom(); stage.scrollTop = 0; stage.scrollLeft = 0; }
-      meta.textContent = 'Page ' + num + ' / ' + pdf.numPages + (hiRes ? '  (hi-res)' : '') +
-        '  -  double-click to zoom';
-      prevBtn.style.visibility = num > 1 ? 'visible' : 'hidden';
-      nextBtn.style.visibility = num < pdf.numPages ? 'visible' : 'hidden';
+      // The zoom holds from page to page; a new page starts at its top.
+      if (!keepZoom) stage.scrollTop = 0;
+      meta.replaceChildren(el('span', { class: 'lightbox-count' }, 'Page ' + num + ' / ' + pdf.numPages));
+      overlay.querySelector<HTMLElement>('.lightbox-prev')!.hidden = num <= 1;
+      overlay.querySelector<HTMLElement>('.lightbox-next')!.hidden = num >= pdf.numPages;
       try {
         const pg = await pdf.getPage(num);
         if (seq !== viewerSeq) return;
@@ -1021,16 +1089,10 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
       } catch (_) {
         // A newer showPage() cancelled this one - not a failure.
         if (seq !== viewerSeq) return;
-        meta.textContent = 'Page ' + num + ' - could not render';
+        meta.textContent = 'Page ' + num + ' / ' + pdf.numPages + ' - this page could not be drawn';
       }
     }
 
-    const prevBtn = el('button', { type: 'button', class: 'lightbox-tool-btn' }, '← Prev');
-    prevBtn.addEventListener('click', (e) => { e.stopPropagation(); if (current > 1) showPage(current - 1); });
-    const nextBtn = el('button', { type: 'button', class: 'lightbox-tool-btn' }, 'Next →');
-    nextBtn.addEventListener('click', (e) => { e.stopPropagation(); if (current < pdf.numPages) showPage(current + 1); });
-    const zoomBtn = el('button', { type: 'button', class: 'lightbox-tool-btn' }, 'Zoom');
-    zoomBtn.addEventListener('click', (e) => { e.stopPropagation(); overlay._toggleZoom(window.innerWidth / 2, window.innerHeight / 2); });
     const hiResBtn = el('button', { type: 'button', class: 'lightbox-tool-btn is-active', title: 'Render this page at much higher resolution for sharper zooming (slower, more memory)' }, 'High-res');
     hiResBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
@@ -1044,15 +1106,19 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
     });
     overlay._prev = () => { if (current > 1) showPage(current - 1); };
     overlay._next = () => { if (current < pdf.numPages) showPage(current + 1); };
-    toolbar.appendChild(prevBtn);
-    toolbar.appendChild(nextBtn);
-    toolbar.appendChild(zoomBtn);
+    overlay._show = (n: number) => { n = Math.max(1, Math.min(pdf.numPages, n)); if (n !== current) showPage(n); };
     toolbar.appendChild(hiResBtn);
 
     const wasHidden = overlay.hidden;
     overlay.hidden = false;
     document.body.style.overflow = 'hidden';
-    if (wasHidden) overlay._backClose = openOverlayBack(overlay._hide);
+    if (wasHidden) {
+      overlay._resetZoom();
+      stage.scrollLeft = 0;
+      overlay._backClose = openOverlayBack(overlay._hide);
+      lightboxOpened(overlay, 'PDF page viewer');
+      stage.focus({ preventScroll: true });   // Space scrolls the page; keys work at once
+    }
     showPage(startPage);
   }
 
@@ -1077,7 +1143,7 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
     const overlay = el('div', { class: 'lightbox anr-doc-lightbox anr-pdf-long' });
     const closeBtn = el('button', { type: 'button', class: 'lightbox-close' }, 'Close');
     const center = el('div', { class: 'lightbox-center' });
-    const stage = el('div', { class: 'anr-doc-stage anr-pdf-long-stage' });
+    const stage = el('div', { class: 'anr-doc-stage anr-pdf-long-stage', tabindex: '-1' });
     const column = el('div', { class: 'anr-pdf-long-col' });
     const toolbar = el('div', { class: 'lightbox-toolbar' });
     const meta = el('p', { class: 'lightbox-meta' });
@@ -1161,7 +1227,7 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
     let metaQueued = false;
     function showPageMeta() {
       if (exporting || closed) return;
-      meta.textContent = 'Page ' + currentPage() + ' / ' + n + '  -  one long page';
+      meta.replaceChildren(el('span', { class: 'lightbox-count' }, 'Page ' + currentPage() + ' / ' + n), 'One long page');
     }
     stage.addEventListener('scroll', () => {
       if (metaQueued) return;
@@ -1254,7 +1320,21 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
       if (!closed) syncChips();
     })();
 
-    function onKey(e: KeyboardEvent) { if (e.key === 'Escape') backClose(); }
+    // Keys: Esc closes; ← / → / PageUp / PageDown a page, Home / End either end,
+    // ↑ / ↓ scroll (focus sits on Close, so the stage would not get them itself).
+    const goPage = (p: number) => { stage.scrollTop = slots[Math.max(0, Math.min(n - 1, p - 1))].box.offsetTop - 12; };
+    function onKey(e: KeyboardEvent) {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const k = e.key;
+      if (k === 'Escape') backClose();
+      else if (k === 'ArrowLeft' || k === 'PageUp') goPage(currentPage() - 1);
+      else if (k === 'ArrowRight' || k === 'PageDown') goPage(currentPage() + 1);
+      else if (k === 'Home') goPage(1);
+      else if (k === 'End') goPage(n);
+      else if (k === 'ArrowUp' || k === 'ArrowDown') stage.scrollBy(0, k === 'ArrowUp' ? -60 : 60);
+      else return;
+      e.preventDefault();
+    }
     function hide() {
       closed = true;
       if (exporting) exporting.cancel();
@@ -1273,6 +1353,8 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
     document.body.appendChild(overlay);
     overlay.hidden = false;
     document.body.style.overflow = 'hidden';
+    lightboxOpened(overlay, 'PDF as one long page');
+    stage.focus({ preventScroll: true });   // Space / Shift+Space scroll a screen
     showPageMeta();
   }
 
@@ -1340,6 +1422,10 @@ export async function renderPdf(file: File, resultsEl: HTMLElement, opts: any = 
       const ctx = canvas.getContext('2d');
       await page.render({ canvasContext: ctx, viewport: scaled }).promise;
       canvas.addEventListener('click', () => openPageViewer(pageNum));
+      canvas.tabIndex = 0;
+      canvas.setAttribute('role', 'button');
+      canvas.setAttribute('aria-label', 'Open page ' + pageNum);
+      canvas.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPageViewer(pageNum); } });
 
       // Hover actions: analyse the page as a photo, or OCR just this page.
       const actions = el('div', {

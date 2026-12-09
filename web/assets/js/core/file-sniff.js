@@ -54,6 +54,9 @@ export async function sniffFileType(file) {
         return { kind: 'photo', ext: 'bmp', label: 'BMP image' };
     if (m([0x49, 0x49, 0x2A, 0x00]) || m([0x4D, 0x4D, 0x00, 0x2A]))
         return { kind: 'photo', ext: 'tiff', label: 'TIFF image' };
+    // BigTIFF (magic 43, for files past 4 GB): the full 8-byte header - offset size 8, reserved 0.
+    if (m([0x49, 0x49, 0x2B, 0x00, 0x08, 0x00, 0x00, 0x00]) || m([0x4D, 0x4D, 0x00, 0x2B, 0x00, 0x08, 0x00, 0x00]))
+        return { kind: 'photo', ext: 'tiff', label: 'BigTIFF image' };
     if (m([0x38, 0x42, 0x50, 0x53]))
         return { kind: 'proprietary', ext: 'psd', label: 'Photoshop PSD' };
     if (a(0, 4) === 'RIFF') {

@@ -19,7 +19,7 @@
    Styling is .anr-carve-* in analyser.css; the thumbnails are bare, with their
    Analyse / Download actions overlaid on hover (see /test for the demo). */
 
-import { el, downloadBlob, type Drawable} from '../core/util.js';
+import { el, keyOpen, downloadBlob, type Drawable} from '../core/util.js';
 import { decodeJpegPartial, detectCorruptCut } from './jpeg-salvage.js';
 import { CARVE_THUMB_EDGE } from '../core/limits.js';
 
@@ -29,18 +29,40 @@ const THUMB_MAX = CARVE_THUMB_EDGE;
 // Only one lightbox image is open at a time, so only one URL is kept alive.
 let lbUrl: string|null = null;
 
-// Open a carve full-size in the shared photo lightbox. photo.js is imported at
+// Per decoded thumbnail: whether it was drawn by the salvage decoder, and its
+// Analyse action - what the lightbox needs to show it and offer the same buttons.
+const carveInfo = new WeakMap<HTMLElement, { salvaged: boolean; onAnalyse?: () => void }>();
+
+// Open a carve full-size in the shared photo lightbox, stepping through the rest
+// of its gallery (the arrows, ← / →, a swipe, with a "3 / 12" counter) and
+// offering the cell's Analyse / Download there too. photo.js is imported at
 // click time, not up front: unknown.js is the fallback for files we can't
 // identify and must not pull in the (large) photo module just to list carves.
-function openCarve(file: File, salvaged: boolean) {
+function openCarve(thumb: HTMLElement) {
+  const file: File = thumb._carveFile, info = carveInfo.get(thumb) || { salvaged: false };
+  // Only the cells that decoded: one still showing "no preview" has nothing to open.
+  const grid = thumb.closest('.anr-carve-grid');
+  const list = grid ? [...grid.querySelectorAll<HTMLElement>('.anr-carve-thumb:not(.is-plain)')] : [thumb];
+  const i = Math.max(0, list.indexOf(thumb)), n = list.length;
   const prev = lbUrl;
   const open = (url: string) => {
     lbUrl = url;
-    import('./photo.js').then(({ openLightbox }) => {
-      openLightbox(url, 'Carved image', file.name, null, false, false, { checker: true });
+    import('./photo.js').then(({ openLightbox, closeLightbox }) => {
+      const actions = [{ label: 'Download', onClick: () => downloadCarve(file) }];
+      if (info.onAnalyse) actions.unshift({ label: 'Analyse', onClick: () => { closeLightbox(); info.onAnalyse!(); } });
+      openLightbox(url, 'Carved image', file.name, null, false, false, {
+        checker: true,
+        pos: [i, n],
+        onPrev: i > 0 ? () => openCarve(list[i - 1]) : null,
+        onNext: i < n - 1 ? () => openCarve(list[i + 1]) : null,
+        onFirst: () => openCarve(list[0]),
+        onLast: () => openCarve(list[n - 1]),
+        actions,
+      });
       if (prev) URL.revokeObjectURL(prev);
     }).catch(() => { if (prev) URL.revokeObjectURL(prev); });
   };
+  const salvaged = info.salvaged;
   if (!salvaged) { open(URL.createObjectURL(file)); return; }
   // A carve the browser couldn't decode was shown from the salvage decoder; the
   // lightbox needs that recovered raster rather than the raw File, which would
@@ -104,7 +126,9 @@ function decodeThumb(thumb: HTMLElement) {
     if (placeholder) placeholder.replaceWith(cv); else thumb.prepend(cv);
     thumb.classList.remove('is-plain');
     thumb.title = partial ? 'Click to view full size (recovered data is incomplete)' : 'Click to view full size';
-    thumb.addEventListener('click', () => openCarve(file, salvaged));
+    carveInfo.get(thumb)!.salvaged = salvaged;
+    thumb.addEventListener('click', () => openCarve(thumb));
+    keyOpen(thumb, 'Open this image full-screen');
   };
   const fail = () => { if (placeholder) placeholder.textContent = (thumb._carveFmt || 'DATA') + ' · no preview'; };
   return new Promise<void>((done) => {
@@ -213,6 +237,7 @@ export function createCarveGallery() {
       el('span', { class: 'anr-hint', style: 'margin:0;' }, fmt));
     thumb._carveFile = file;
     thumb._carveFmt = fmt;
+    carveInfo.set(thumb, { salvaged: false, onAnalyse });
 
     // The buttons sit inside the thumbnail, which is itself a lightbox trigger -
     // so each one has to stop its click from also opening the lightbox.

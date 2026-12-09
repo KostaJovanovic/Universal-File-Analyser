@@ -306,6 +306,22 @@ export const LSB_PLANE_MAX_PX = byTier({ high: 24e6, mid: 16e6, low: 8e6 });
 // hundred MB on top of libraw's own buffer and past a phone's canvas-area limit,
 // so beyond this pixel count the frame is sampled down to fit. Scaled by tier.
 export const RAW_DEMOSAIC_MAX_PX = byTier({ high: 64e6, mid: 36e6, low: 16e6 });
+// Streamed TIFF decode (tiff.ts): a TIFF read strip by strip off disk is box-averaged
+// down to at most this many pixels, so a multi-gigapixel print file still opens.
+// The preview is one canvas, so a phone stays under iOS Safari's canvas AREA limit
+// (16.7 Mpx - past it the canvas silently draws nothing); an iPhone reports no RAM
+// and would otherwise land in `mid`.
+export const TIFF_PREVIEW_MAX_PX = isLowMemoryDevice() ? 12e6 : byTier({ high: 36e6, mid: 24e6, low: 12e6 });
+// Workers decoding TIFF strips at once (also capped at the core count less one).
+// Each holds one strip's bytes plus a row, ~35 MB on a typical print file. `mid`
+// is also where every desktop browser that reports no RAM lands (Firefox, Safari),
+// so it stays generous - CPU, not memory, is what this spends. A phone gets two.
+export const TIFF_DECODE_WORKERS = isLowMemoryDevice() ? 2 : byTier({ high: 8, mid: 6, low: 2 });
+// A strip up to this size is read whole on the main thread (in file order, so a
+// spinning disk streams) and handed to a worker; a bigger one - an uncompressed
+// TIFF stored as one giant strip - goes by reference and the worker streams it.
+// At most one strip per worker is held at once.
+export const TIFF_STRIP_READ_MAX = isLowMemoryDevice() ? 16 * MB : 64 * MB;
 // SubIFD (0x014A) entries followed per IFD when hunting a RAW's embedded JPEGs.
 // Real files carry 1-4; the count field is attacker-controlled up to 2^32-1.
 export const RAW_SUBIFD_MAX = 16;

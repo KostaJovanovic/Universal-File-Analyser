@@ -13,7 +13,7 @@
    same way a floppy does. When the image holds no FAT filesystem we can read
    (an ISO, ext4, NTFS, DMG, firmware blob, ...) it degrades to the normal
    identification card, with the partition table shown when present. */
-import { el, row, rowHelp, h3help, fmtBytes, errorCard, integrityCard, isUnreadableError, cloudFileWarning, downloadBlob } from '../core/util.js';
+import { el, row, rowHelp, h3help, fmtBytes, errorCard, integrityCard, isUnreadableError, cloudFileWarning, downloadBlob, keyOpen } from '../core/util.js';
 import { hexByte } from '../core/binutil.js';
 import { renderHandleTree } from './archive.js';
 import { carveImages, repairJpeg, ensureJpegHuffman } from './photo-recover.js';
@@ -441,12 +441,15 @@ function showCarveInLightbox(pos, n, c, f, file, vol, url) {
     const prevUrl = _carveLbUrl;
     _carveLbUrl = url;
     const dims = (c.width && c.height) ? c.width + ' × ' + c.height : '';
-    const meta = (pos + 1) + ' / ' + n + '  ·  ' + f.name + (dims ? '  ·  ' + dims : '')
+    const meta = f.name + (dims ? '  ·  ' + dims : '')
         + '  ·  ' + fmtBytes(f.size) + (c._thumb ? '  · embedded thumbnail (full image overwritten)' : c._corrupt ? '  · top strip real, rest corrupt' : c._salvaged ? '  · recovered (partial)' : c.recovered ? '  · reassembled' : c.complete ? '' : '  · partial');
     import('./photo.js').then(({ openLightbox, closeLightbox }) => {
         const nav = {
             onPrev: () => openCarveLightboxAt(pos - 1),
             onNext: () => openCarveLightboxAt(pos + 1),
+            onFirst: () => openCarveLightboxAt(0),
+            onLast: () => openCarveLightboxAt(n - 1),
+            pos: [pos, n],
             checker: true,
             rawOrientation: true, // show the stored raster, not the EXIF-rotated view
             actions: [
@@ -607,6 +610,7 @@ function carveCell(file, c, idx, io, vol) {
     // an invisible transparent frame (renderCarveThumb sets the flag on decode).
     thumb.addEventListener('click', () => { if (!c.undecodable)
         openCarveLightboxAt(idx); });
+    keyOpen(thumb, 'Open carved image ' + (idx + 1) + ' full-screen');
     const an = el('button', { type: 'button', class: 'anr-carve-btn' }, 'Analyse');
     an.addEventListener('click', (e) => { e.stopPropagation(); analyseCarve(file, c, idx, vol); });
     const dl = el('button', { type: 'button', class: 'anr-carve-btn' }, 'Download');
