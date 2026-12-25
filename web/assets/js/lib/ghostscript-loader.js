@@ -26,6 +26,7 @@ let _wasmBytesPromise = null; // Promise<ArrayBuffer> for gs.wasm
 function loadFactory() {
     if (!_gsFactoryPromise) {
         _gsFactoryPromise = import(new URL('gs.mjs', GS_BASE).href).then((m) => m.default || m);
+        _gsFactoryPromise.catch(() => { _gsFactoryPromise = null; }); // a failed load may be retried
     }
     return _gsFactoryPromise;
 }
@@ -36,6 +37,7 @@ function loadWasmBytes() {
                 throw new Error('gs.wasm fetch failed: ' + r.status);
             return r.arrayBuffer();
         });
+        _wasmBytesPromise.catch(() => { _wasmBytesPromise = null; });
     }
     return _wasmBytesPromise;
 }
@@ -179,7 +181,7 @@ async function runGsInWorker(input, inName, outName, args) {
 export async function renderPostScript(bytes, ext) {
     try {
         const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-        if (!u8 || !u8.length)
+        if (!u8.length)
             return null;
         // Size wall: the whole document is copied into the wasm heap and interpreted.
         if (u8.length > GS_INPUT_MAX)
@@ -210,11 +212,8 @@ export async function renderPostScript(bytes, ext) {
             if (!mod || typeof mod.callMain !== 'function' || !mod.FS)
                 return null;
             mod.FS.writeFile(inName, u8);
-            const rc = mod.callMain(args);
-            if (rc !== 0 && rc !== undefined && rc !== null) {
-                // Non-zero exit: gs failed. Still try to read output in case a partial
-                // page was written, but if there's nothing, bail.
-            }
+            // The exit code is ignored: a failed run may still have written the page.
+            mod.callMain(args);
             try {
                 out = mod.FS.readFile(outName);
             }

@@ -58,10 +58,10 @@ function pauseSynced() {
             }
             catch (_) { }
 }
-// Register a <video> as a standalone exclusive preview. Returns an unregister fn.
+// Register a <video> as a standalone exclusive preview.
 export function registerExclusiveVideo(video) {
     if (!video || loners.has(video))
-        return () => { };
+        return;
     loners.add(video);
     const onPlay = () => {
         // Starting the preview stops everything else - the synced group (whose natural
@@ -77,7 +77,6 @@ export function registerExclusiveVideo(video) {
     const onGone = () => { loners.delete(video); video.removeEventListener('play', onPlay); };
     video.addEventListener('play', onPlay);
     video.addEventListener('emptied', onGone);
-    return onGone;
 }
 // --- decode only what is on screen ------------------------------------------
 // Every synced player is an INDEPENDENT decoder of the same clip. Propagating a
@@ -235,10 +234,10 @@ function pushTime(target, t) {
     }
 }
 // Register a <video> so it stays in sync with every other registered player.
-// Returns an unregister function. Safe to call more than once per element.
+// Safe to call more than once per element.
 export function registerSyncedVideo(video) {
     if (!video || players.has(video))
-        return () => { };
+        return;
     live(); // prune stale entries from previous analyses
     players.add(video);
     watch(video); // track whether it is on screen (see above)
@@ -305,7 +304,5 @@ export function registerSyncedVideo(video) {
         shadow(video.currentTime, false); });
     video.addEventListener('emptied', () => { unwatch(video); players.delete(video); if (audioOwner === video)
         audioOwner = null; });
-    return () => { unwatch(video); players.delete(video); if (audioOwner === video)
-        audioOwner = null; };
 }
 //# sourceMappingURL=video-sync.js.map

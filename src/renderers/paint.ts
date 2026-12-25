@@ -7,10 +7,10 @@
    - Procreate       -> QuickLook/Thumbnail.png (a capped preview), with the
      real per-layer artwork stored as private chunked data we can't recompose.
    So we show the embedded preview - a faithful look at the image - alongside
-   whatever canvas metadata the package carries. GIMP .xcf is NOT a ZIP and has
-   no embedded preview, so it stays identification-only. */
+   whatever canvas metadata the package carries. */
 
-import { el, row, rowHelp, fmtBytes, integrityCard, errorCard, blobImg } from '../core/util.js';
+import { el, row, rowHelp, fmtBytes, integrityCard, errorCard } from '../core/util.js';
+import { previewCard } from './embedded-images.js';
 import { openZip, type ZipHandle } from './zip.js';
 import { parsePlist } from '../lib/plist.js';
 
@@ -33,25 +33,9 @@ function parseKraMain(text: string) {
     height: xmlAttr(img, 'height'),
     colorspace: xmlAttr(img, 'colorspacename'),
     xres: xmlAttr(img, 'x-res'),
-    name: xmlAttr(img, 'name'),
     kritaVersion: xmlAttr(text.match(/<DOC\b[^>]*>/i) ? text.match(/<DOC\b[^>]*>/i)![0] : '', 'kritaVersion'),
     layers,
   };
-}
-
-// Append the embedded preview image as a card with an "analyse this image" hop.
-function appendPreview(resultsEl: HTMLElement, bytes: BlobPart, ext: string, heading: string) {
-  const mime = 'image/' + (ext === 'jpg' ? 'jpeg' : ext);
-  const blob = new Blob([bytes], { type: mime });
-  const pcard = el('div', { class: 'anr-card' });
-  pcard.appendChild(el('h3', {}, heading || 'Preview'));
-  pcard.appendChild(blobImg(blob, { alt: 'Artwork preview', class: 'anr-iwork-preview' }));
-  const analyse = el('button', { type: 'button', class: 'anr-btn' }, 'Analyse this image');
-  analyse.addEventListener('click', () => {
-    if (window._anrHandleFile) window._anrHandleFile(new File([bytes], 'preview.' + ext, { type: mime }), { nested: true });
-  });
-  pcard.appendChild(analyse);
-  resultsEl.insertBefore(pcard, resultsEl.firstChild);
 }
 
 async function renderKra(file: File, zip: any, resultsEl: HTMLElement) {
@@ -80,7 +64,7 @@ async function renderKra(file: File, zip: any, resultsEl: HTMLElement) {
   const png = zip.entries.find((e: any) => /(^|\/)mergedimage\.png$/i.test(e.name)) || zip.entries.find((e: any) => /(^|\/)preview\.png$/i.test(e.name));
   if (png) {
     const bytes = await zip.bytes(png.name).catch(() => null);
-    if (bytes) { appendPreview(resultsEl, bytes, 'png', /merged/i.test(png.name) ? 'Merged image' : 'Preview'); return; }
+    if (bytes) { resultsEl.prepend(previewCard(bytes, 'image/png', /merged/i.test(png.name) ? 'Merged image' : 'Preview', 'preview.png')); return; }
   }
   resultsEl.appendChild(el('div', { class: 'anr-info' }, 'This .kra has no embedded merged-image preview, so only its metadata is shown.'));
   resultsEl.appendChild(integrityCard(file));
@@ -123,7 +107,7 @@ async function renderProcreate(file: File, zip: ZipHandle, resultsEl: HTMLElemen
   const thumb = largestMatch(zip, /thumbnail[^/]*\.png$/i) || largestMatch(zip, /\.png$/i);
   if (thumb) {
     const bytes = await zip.bytes(thumb.name).catch(() => null);
-    if (bytes) { appendPreview(resultsEl, bytes as Uint8Array<ArrayBuffer>, 'png', 'Preview'); return; }
+    if (bytes) { resultsEl.prepend(previewCard(bytes as Uint8Array<ArrayBuffer>, 'image/png', 'Preview', 'preview.png')); return; }
   }
   resultsEl.appendChild(el('div', { class: 'anr-info' }, 'This Procreate file has no embedded thumbnail, so only its metadata is shown.'));
   resultsEl.appendChild(integrityCard(file));
@@ -165,7 +149,7 @@ async function renderPdn(file: File, resultsEl: HTMLElement) {
 
   const m = xml.match(/<thumb\s+png="([^"]*)"/i);
   if (m) {
-    try { appendPreview(resultsEl, b64ToBytes(m[1]), 'png', 'Preview'); return; } catch (_) {}
+    try { resultsEl.prepend(previewCard(b64ToBytes(m[1]), 'image/png', 'Preview', 'preview.png')); return; } catch (_) {}
   }
   resultsEl.appendChild(el('div', { class: 'anr-info' }, 'This .pdn has no embedded preview, so only its metadata is shown.'));
   resultsEl.appendChild(integrityCard(file));

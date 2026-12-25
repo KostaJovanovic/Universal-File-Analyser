@@ -165,7 +165,6 @@ declare global {
     Tesseract?: any;     // vendor/tesseract/tesseract.min.js
     XLSX?: any;          // vendor/sheetjs/xlsx.full.min.js
     agPsd?: any;         // vendor/ag-psd/bundle.js
-    bodymovin?: any;     // vendor/lottie/lottie.min.js (alias of lottie)
     exifr?: any;         // vendor/exifr.umd.js
     fzstd?: any;         // vendor/fzstd.js
     heic2any?: any;      // vendor/heic2any.min.js
@@ -254,13 +253,12 @@ declare global {
     _collapsedRects?: any;
     _confirmBound?: any;
     _corrupt?: any;
-    _cta?: any;
     _elaStats?: any;
     _extNavWired?: any;
     _fileRects?: any;
     _fmtRandWired?: any;
     _fmtWired?: any;
-    _gate?: any;
+    _reset?: any;
     _headerRects?: any;
     _hide?: any;
     _hideT?: any;
@@ -286,7 +284,6 @@ declare global {
     _thumb?: any;
     _tldrBound?: any;
     _toggleZoom?: any;
-    _totals?: any;
     _trimHScroll?: any;
     _updatePanCursor?: any;
     _value?: any;

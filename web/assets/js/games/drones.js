@@ -34,7 +34,7 @@ export function droneFire(d, ang) {
         return 0.1;
     }
     if (d.weapon === 'sniper') {
-        spawnBulletAt(d.x, d.y, ang, 1080 * S, Infinity, true, 1);
+        spawnBulletAt(d.x, d.y, ang, 1080 * S, 3, true, 1);
         return 0.5;
     }
     if (d.weapon === 'homing') {

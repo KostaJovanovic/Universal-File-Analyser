@@ -28,9 +28,9 @@
    There is no public spec; this was reverse-engineered from real .drp files. */
 
 import { el, row, rowHelp, h3help, fmtBytes, integrityCard, loadScript, escHtml as esc, type ElChild } from '../core/util.js';
-import { TIMELINE_TICKS_MAX } from '../core/limits.js';
+import { TIMELINE_TICKS_MAX, DECOMP_ENTRY_MAX } from '../core/limits.js';
+import { readZipDirectory, readZipEntryAt, type ZipDirEntry } from './zip.js';
 
-const MAX_ENTRY = 64 * 1024 * 1024;        // cap any single inflated XML we hold
 const STD_FPS = [23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60];
 
 const num = (s: string) => { const n = Number(s); return isFinite(n) ? n : 0; };
@@ -62,47 +62,10 @@ function hexDouble(h: string) {
   return isFinite(v) ? v : 0;
 }
 
-// ---- ZIP reading (central directory + raw-deflate, all browser-native) ----
-async function readZip(file: File) {
-  const size = file.size;
-  const tailLen = Math.min(size, 65557);
-  const tail = new DataView(await file.slice(size - tailLen).arrayBuffer());
-  let eocd = -1;
-  for (let i = tail.byteLength - 22; i >= 0; i--) { if (tail.getUint32(i, true) === 0x06054b50) { eocd = i; break; } }
-  if (eocd < 0) throw new Error('not a ZIP archive');
-  const count = tail.getUint16(eocd + 10, true);
-  const cdOff = tail.getUint32(eocd + 16, true);
-  const cd = new DataView(await file.slice(cdOff).arrayBuffer());
-  const td = new TextDecoder();
-  const entries = [];
-  let p = 0;
-  for (let n = 0; n < count && p + 46 <= cd.byteLength; n++) {
-    if (cd.getUint32(p, true) !== 0x02014b50) break;
-    const method = cd.getUint16(p + 10, true);
-    const compSize = cd.getUint32(p + 20, true);
-    const uncompSize = cd.getUint32(p + 24, true);
-    const nameLen = cd.getUint16(p + 28, true);
-    const extraLen = cd.getUint16(p + 30, true);
-    const commLen = cd.getUint16(p + 32, true);
-    const lho = cd.getUint32(p + 42, true);
-    const name = td.decode(new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nameLen));
-    entries.push({ name, method, compSize, uncompSize, lho });
-    p += 46 + nameLen + extraLen + commLen;
-  }
-  return entries;
-}
-
-async function readEntryText(file: File, e: any) {
-  if (e.uncompSize > MAX_ENTRY) throw new Error('entry too large');
-  const lh = new DataView(await file.slice(e.lho, e.lho + 30).arrayBuffer());
-  if (lh.getUint32(0, true) !== 0x04034b50) throw new Error('bad local header');
-  const nameLen = lh.getUint16(26, true), extraLen = lh.getUint16(28, true);
-  const ds = e.lho + 30 + nameLen + extraLen;
-  const comp = file.slice(ds, ds + e.compSize);
-  if (e.method === 0) return await comp.text();                 // stored
-  if (typeof DecompressionStream === 'undefined') throw new Error('DecompressionStream unavailable');
-  const stream = comp.stream().pipeThrough(new DecompressionStream('deflate-raw'));
-  return await new Response(stream).text();
+async function readEntryText(file: File, e: ZipDirEntry) {
+  const bytes = await readZipEntryAt(file, e, DECOMP_ENTRY_MAX);
+  if (!bytes) throw new Error('entry unreadable or too large');
+  return new TextDecoder().decode(bytes);
 }
 
 // ---- colour-grade node graph (per-version "Body") ----------------------------
@@ -179,14 +142,12 @@ function decodeGrade(hex: string) {
   return { nodes, luts: [...luts], effects: [...effects] };
 }
 
-// Pull the active grade's Body hex (+ version name / corrected flag) from a clip.
-function clipGrade(clipEl: Element) {
+// Pull the active grade's Body hex from a clip.
+function gradeHex(clipEl: Element) {
   const vers = clipEl.getElementsByTagName('ListMgt__LmVersion');
   for (const v of vers) {
     const body = txt(v, 'Body');
-    if (body && body.length > 16 && /^[0-9a-f]+$/i.test(body)) {
-      return { ver: txt(v, 'Name') || '', corrected: txt(v, 'HasCorrection') === 'true', bodyHex: body };
-    }
+    if (body && body.length > 16 && /^[0-9a-f]+$/i.test(body)) return body;
   }
   return null;
 }
@@ -204,7 +165,7 @@ function parseTimeline(xml: string) {
   const container = doc && doc.getElementsByTagName('Sm2SequenceContainer')[0];
   if (!container) return null;
 
-  const paths = new Set(), names = new Set();
+  const paths = new Set();
   let seqId = '';
 
   function buildTracks(vecTag: string, kind: string) {
@@ -226,10 +187,9 @@ function parseTimeline(xml: string) {
         const fps = hexDouble(txt(clipEl, 'MediaFrameRate'));
         // A video-track clip with no source file is a title / generator / transition.
         const gen = kind === 'video' && !path;
-        const grade = kind === 'video' ? clipGrade(clipEl) : null;
+        const grade = kind === 'video' ? gradeHex(clipEl) : null;
         clips.push({ name, start, dur, path, inPt: isFinite(inPt) ? inPt : null, fps, gen, grade });
         if (path) paths.add(path);
-        names.add(basename(path) || name);
       }
       out.push({ kind, clips });
     }
@@ -266,7 +226,7 @@ function parseTimeline(xml: string) {
     // A NaN or infinite span (a corrupt clip position) would poison the zoom
     // maths; it reads as an empty timeline instead.
     seqId, tracks, fps, startFrame, durFrames: isFinite(endFrame - startFrame) ? Math.max(0, endFrame - startFrame) : 0,
-    clipCount: allClips.length, paths: [...paths], names: [...names],
+    clipCount: allClips.length, paths: [...paths],
   };
 }
 
@@ -421,6 +381,8 @@ function buildTimelineCard(tl: any, title: string) {
   let dragging = false, startX = 0, startScroll = 0;
   scroller.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'touch') return;
+    // A press on the native scrollbar scrolls; panning would steal the drag.
+    if (scroller.offsetHeight > scroller.clientHeight && e.clientY - scroller.getBoundingClientRect().top >= scroller.clientHeight) return;
     dragging = true; startX = e.clientX; startScroll = scroller.scrollLeft;
     scroller.style.cursor = 'grabbing';
     try { scroller.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
@@ -460,8 +422,8 @@ export async function renderDavinci(file: File, resultsEl: HTMLElement) {
   resultsEl.innerHTML = '';
   resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading "${file.name}"…`));
 
-  let entries;
-  try { entries = await readZip(file); } catch (e) {
+  const entries = (await readZipDirectory(file).catch(() => null))?.entries;
+  if (!entries) {
     resultsEl.innerHTML = '';
     const { renderProprietary } = await import('./proprietary.js');
     return renderProprietary(file, resultsEl);
@@ -499,7 +461,7 @@ export async function renderDavinci(file: File, resultsEl: HTMLElement) {
   if (gradedClips.length) {
     try {
       if (!(window.fzstd && window.fzstd.decompress)) await loadScript('assets/vendor/fzstd.js');
-      for (const c of gradedClips) { const g = decodeGrade(c.grade.bodyHex); if (g) c.gradeInfo = g; }
+      for (const c of gradedClips) { const g = decodeGrade(c.grade); if (g) c.gradeInfo = g; }
     } catch (_) { /* fzstd unavailable - skip grades */ }
   }
 
@@ -592,12 +554,12 @@ export async function renderDavinci(file: File, resultsEl: HTMLElement) {
     const total = mediaPool.reduce((s, b) => s + b.clips.length, 0);
     card.appendChild(el('h3', {}, 'Media pool (' + total + ' clips)'));
     for (const bin of mediaPool) {
-      if (!bin.clips.length && !bin.timelines.length) continue;
       card.appendChild(el('p', { style: 'margin:10px 0 2px;font-weight:600;font-size:13px' },
         `${bin.name}  (${bin.clips.length})`));
       const ul = el('ul', { style: 'margin:0;padding-left:18px;font-size:13px;word-break:break-word;' });
-      [...bin.timelines.map((t: any) => '◫ ' + t.name), ...bin.clips.map((c: any) => c.name)].slice(0, 120)
-        .forEach((n) => ul.appendChild(el('li', {}, n)));
+      const items = [...bin.timelines.map((t: any) => '◫ ' + t.name), ...bin.clips.map((c: any) => c.name)];
+      items.slice(0, 120).forEach((n) => ul.appendChild(el('li', {}, n)));
+      if (items.length > 120) ul.appendChild(el('li', { class: 'anr-hint' }, '… and ' + (items.length - 120) + ' more'));
       card.appendChild(ul);
     }
     resultsEl.appendChild(card);

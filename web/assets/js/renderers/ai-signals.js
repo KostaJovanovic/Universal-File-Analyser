@@ -17,14 +17,14 @@
 
    Deliberately overlaps with the C2PA card only to *corroborate*; the provenance
    detail itself lives there. */
-import { el, row, rowHelp, wireInfoToggle } from '../core/util.js';
+import { el, row, rowHelp, h3help } from '../core/util.js';
 import { ascii, utf8, findBytes, inflate } from '../core/binutil.js';
-import { readC2pa, DIGITAL_SOURCE_AI, AI_WORDING } from './c2pa.js';
+import { DIGITAL_SOURCE_AI, AI_WORDING } from './c2pa.js';
 import { C2PA_SCAN_EDGE, PNG_TEXT_INFLATE_MAX } from '../core/limits.js';
 // Generator tool names. Word-ish boundaries keep "dalle" out of unrelated words.
-// The newer hosted models (Gemini/"Nano Banana", Sora, Grok, ...) live in
+// The newer hosted models (Gemini/"Nano Banana", Imagen, Sora, Grok, ...) live in
 // AI_WORDING next to the C2PA reader, which needs the same list.
-const AI_TOOLS = /(stable\s?diffusion|automatic1111|comfyui|invoke\s?ai|fooocus|midjourney|dall[\s.·-]?e\b|adobe\s?firefly|\bfirefly\b|novel\s?ai|craiyon|stability\s?ai|dreamstudio|dream\s?studio|leonardo\.?ai|playground\s?ai|nightcafe|starryai|\bwombo\b|imagen\b|ideogram|recraft|\bkrea\b|flux\.1|\bsdxl\b|bing\s?image\s?creator|deep\s?dream|disco\s?diffusion|kandinsky|latent\s?diffusion|gigapixel\s?ai)/i;
+const AI_TOOLS = /(stable\s?diffusion|automatic1111|comfyui|invoke\s?ai|fooocus|midjourney|dall[\s.·-]?e\b|adobe\s?firefly|\bfirefly\b|novel\s?ai|craiyon|stability\s?ai|dreamstudio|dream\s?studio|leonardo\.?ai|playground\s?ai|nightcafe|starryai|\bwombo\b|ideogram|recraft|\bkrea\b|flux\.1|\bsdxl\b|bing\s?image\s?creator|deep\s?dream|disco\s?diffusion|kandinsky|latent\s?diffusion|gigapixel\s?ai)/i;
 // Either list is a "a generative tool is named here" hit.
 const AI_NAMED = new RegExp(AI_TOOLS.source + '|' + AI_WORDING.source, 'i');
 // The IPTC newscode URL that carries the Digital Source Type, as bytes - the
@@ -35,8 +35,6 @@ const SD_PARAMS = /(^|\n)\s*Steps:\s*\d+|Negative prompt:|Sampler:\s*\S|CFG scal
 // Local per-row help for the jargon labels (kept off the shared LABEL_HELP map).
 const DST_HELP = 'A standard metadata tag that records how an image was made. A value like ‘trainedAlgorithmicMedia’ is the agreed marker for fully AI-generated content.';
 const CC_AI_HELP = 'Content Credentials (C2PA) is a signed "made by / edited by" history some AI and editing tools attach to a file. Here it names an AI tool or AI source; the full record is in the C2PA card above.';
-// Fields that legitimately mention a tool as normal usage (avoid over-flagging a
-// plain camera "Software" note); we still scan them but flag only on AI matches.
 function pushUnique(list, sig) {
     if (!list.some((s) => s.label === sig.label && s.detail === sig.detail))
         list.push(sig);
@@ -103,13 +101,13 @@ async function pngTextChunks(b) {
     return out;
 }
 // ---------- raw XMP packet from the bytes ----------
-function extractXmp(b) {
+export function extractXmp(b) {
     const open = findBytes(b, [0x3C, 0x78, 0x3A, 0x78, 0x6D, 0x70, 0x6D, 0x65, 0x74, 0x61]); // "<x:xmpmeta"
     if (open < 0)
         return null;
     const closeSig = [0x3C, 0x2F, 0x78, 0x3A, 0x78, 0x6D, 0x70, 0x6D, 0x65, 0x74, 0x61, 0x3E]; // "</x:xmpmeta>"
     const close = findBytes(b, closeSig, open);
-    return utf8(b.subarray(open, close < 0 ? Math.min(b.length, open + 65536) : close + closeSig.length));
+    return utf8(b.subarray(open, close < 0 ? Math.min(b.length, open + 200000) : close + closeSig.length));
 }
 // ---------- the bytes to scan ----------
 // A still is read whole. A video would blow the heap, so anything larger is read
@@ -127,7 +125,7 @@ async function readForSignals(file) {
     return out;
 }
 // ---------- collect all signals ----------
-export async function collectAiSignals(file, exif, preManifests) {
+async function collectAiSignals(file, exif, manifests) {
     const b = await readForSignals(file);
     const signals = [];
     // 1) EXIF / XMP fields the parser already surfaced.
@@ -136,23 +134,23 @@ export async function collectAiSignals(file, exif, preManifests) {
             if (typeof v !== 'string' || !v)
                 continue;
             if (DIGITAL_SOURCE_AI.test(v))
-                pushUnique(signals, { label: 'Digital Source Type (' + k + ')', detail: v + '  - a standard "AI-generated" marker', strong: true, dst: true, help: DST_HELP });
+                pushUnique(signals, { label: 'Digital Source Type (' + k + ')', detail: v + '  - a standard "AI-generated" marker', dst: true, help: DST_HELP });
             else if (SD_PARAMS.test(v)) {
                 const sd = sdSummary(v);
-                pushUnique(signals, { label: 'Generation parameters (' + k + ')', detail: sd.params || v.slice(0, 200), prompt: sd.prompt, strong: true });
+                pushUnique(signals, { label: 'Generation parameters (' + k + ')', detail: sd.params || v.slice(0, 200), prompt: sd.prompt });
             }
             else if (AI_NAMED.test(v))
-                pushUnique(signals, { label: 'Generator tool in metadata (' + k + ')', detail: v, strong: true });
+                pushUnique(signals, { label: 'Generator tool in metadata (' + k + ')', detail: v });
         }
     }
     // 2) Raw XMP packet (covers fields exifr may not expose, e.g. GenAI extensions).
     const xmp = extractXmp(b);
     if (xmp) {
         if (DIGITAL_SOURCE_AI.test(xmp))
-            pushUnique(signals, { label: 'Digital Source Type (XMP)', detail: (xmp.match(DIGITAL_SOURCE_AI) || [])[0] + '  - a standard "AI-generated" marker', strong: true, dst: true, help: DST_HELP });
+            pushUnique(signals, { label: 'Digital Source Type (XMP)', detail: (xmp.match(DIGITAL_SOURCE_AI) || [])[0] + '  - a standard "AI-generated" marker', dst: true, help: DST_HELP });
         const tool = xmp.match(AI_NAMED);
         if (tool)
-            pushUnique(signals, { label: 'Generator tool named in XMP', detail: tool[0], strong: true });
+            pushUnique(signals, { label: 'Generator tool named in XMP', detail: tool[0] });
     }
     // 3) PNG text chunks (Stable Diffusion / ComfyUI / InvokeAI / NovelAI).
     if (b[0] === 0x89 && b[1] === 0x50) {
@@ -161,37 +159,33 @@ export async function collectAiSignals(file, exif, preManifests) {
             const text = c.text || '';
             if (/^parameters$/i.test(kw) && SD_PARAMS.test(text)) {
                 const sd = sdSummary(text);
-                pushUnique(signals, { label: 'Stable Diffusion / AUTOMATIC1111 parameters (PNG "parameters")', detail: sd.params || 'present', prompt: sd.prompt, strong: true });
+                pushUnique(signals, { label: 'Stable Diffusion / AUTOMATIC1111 parameters (PNG "parameters")', detail: sd.params || 'present', prompt: sd.prompt });
             }
             else if (/^(prompt|workflow)$/i.test(kw) && /class_type|nodes|"inputs"/.test(text)) {
-                pushUnique(signals, { label: 'ComfyUI workflow embedded (PNG "' + kw + '")', detail: 'a ComfyUI node graph is stored in the file', strong: true });
+                pushUnique(signals, { label: 'ComfyUI workflow embedded (PNG "' + kw + '")', detail: 'a ComfyUI node graph is stored in the file' });
             }
             else if (/^sd-metadata$/i.test(kw)) {
-                pushUnique(signals, { label: 'InvokeAI metadata (PNG "sd-metadata")', detail: 'present', strong: true });
+                pushUnique(signals, { label: 'InvokeAI metadata (PNG "sd-metadata")', detail: 'present' });
             }
             else if (SD_PARAMS.test(text)) {
                 const sd = sdSummary(text);
-                pushUnique(signals, { label: 'Generation parameters (PNG "' + kw + '")', detail: sd.params || 'present', prompt: sd.prompt, strong: true });
+                pushUnique(signals, { label: 'Generation parameters (PNG "' + kw + '")', detail: sd.params || 'present', prompt: sd.prompt });
             }
             else if (AI_NAMED.test(text) || AI_NAMED.test(kw)) {
-                pushUnique(signals, { label: 'Generator tool in PNG "' + kw + '"', detail: (text.match(AI_NAMED) || [text])[0], strong: true });
+                pushUnique(signals, { label: 'Generator tool in PNG "' + kw + '"', detail: (text.match(AI_NAMED) || [text])[0] });
             }
         }
     }
     // 4) Cross-reference C2PA Content Credentials (corroboration only).
-    try {
-        const manifests = preManifests !== undefined ? preManifests : await readC2pa(file);
-        for (const m of manifests || []) {
-            // Lead with the standard newscode when the manifest carries one; the prose
-            // wording of another action is the weaker of the two tells.
-            const lead = m.ai && (m.ai.find((s) => DIGITAL_SOURCE_AI.test(s)) || m.ai[0]);
-            if (lead)
-                pushUnique(signals, { label: 'Content Credentials declare an AI source', detail: lead + '  - see the C2PA card above', strong: true, c2pa: true, dst: true, help: CC_AI_HELP });
-            else if (m.generator && AI_NAMED.test(m.generator))
-                pushUnique(signals, { label: 'Content Credentials generator is an AI tool', detail: m.generator, strong: true, c2pa: true, help: CC_AI_HELP });
-        }
+    for (const m of manifests || []) {
+        // Lead with the standard newscode when the manifest carries one; the prose
+        // wording of another action is the weaker of the two tells.
+        const lead = m.ai.find((s) => DIGITAL_SOURCE_AI.test(s)) || m.ai[0];
+        if (lead)
+            pushUnique(signals, { label: 'Content Credentials declare an AI source', detail: lead + '  - see the C2PA card above', dst: true, help: CC_AI_HELP });
+        else if (m.generator && AI_NAMED.test(m.generator))
+            pushUnique(signals, { label: 'Content Credentials generator is an AI tool', detail: m.generator, help: CC_AI_HELP });
     }
-    catch (_) { /* no C2PA - fine */ }
     // 5) Last resort: the Digital Source Type newscode straight out of the bytes.
     // Covers a C2PA manifest in a container this build doesn't unpack (WebP, AVIF,
     // MP4) and any writer whose labels we don't recognise. Skipped when a parsed
@@ -202,7 +196,7 @@ export async function collectAiSignals(file, exif, preManifests) {
             const after = at + DST_URL_BYTES.length;
             const code = (utf8(b.subarray(after, after + 64)).match(/^[A-Za-z]+/) || [''])[0];
             if (DIGITAL_SOURCE_AI.test(code))
-                pushUnique(signals, { label: 'Digital Source Type (embedded metadata)', detail: code + '  - a standard "AI-generated" marker', strong: true, dst: true, help: DST_HELP });
+                pushUnique(signals, { label: 'Digital Source Type (embedded metadata)', detail: code + '  - a standard "AI-generated" marker', dst: true, help: DST_HELP });
         }
     }
     return signals;
@@ -217,16 +211,11 @@ export async function buildAiSignalsCard(file, exif, manifests) {
     catch (_) {
         return null;
     }
-    if (!signals || !signals.length)
+    if (!signals.length)
         return null;
     const card = el('div', { class: 'anr-card' });
-    const head = el('div', { style: 'display:flex; align-items:center; gap:6px;' });
-    head.appendChild(el('h3', { style: 'margin:0;' }, 'AI-generation signals'));
-    const infoBtn = el('button', { type: 'button', class: 'anr-info-btn', title: 'Info' }, '[?]');
-    const help = el('div', { class: 'anr-info-panel is-hidden', html: AI_HELP });
-    wireInfoToggle(infoBtn, help);
-    head.appendChild(infoBtn);
-    card.appendChild(head);
+    const [h, help] = h3help('AI-generation signals', AI_HELP);
+    card.appendChild(h);
     card.appendChild(help);
     const tbl = el('table', { class: 'anr-readout' });
     for (const s of signals)

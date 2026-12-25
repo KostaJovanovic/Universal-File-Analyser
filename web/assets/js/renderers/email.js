@@ -12,8 +12,24 @@
    way the MHTML viewer sanitises saved web pages.
    ============================================================================ */
 import { el, row, buildReadout, fmtBytes, rowHelp, integrityCard, errorCard } from '../core/util.js';
-import { HASH_FILE_MAX, MBOX_SCAN_CHUNK } from '../core/limits.js';
-import { sanitizeHtml as sanitizeHtmlShared } from '../core/sanitize.js';
+import { MBOX_SCAN_CHUNK } from '../core/limits.js';
+// The HTML rules, shared with the MHTML, EPUB and SVG viewers: no scripts, styles,
+// network or handlers survive.
+import { sanitizeHtml } from '../core/sanitize.js';
+// ---------- bytes ----------
+// A message is held as a "byte string" - one character for each byte - because each
+// part names its own charset, which can only be applied to the bytes as they were.
+async function byteText(blob) {
+    let b = new Uint8Array(await blob.arrayBuffer());
+    // Saved as UTF-16 (it starts with a byte-order mark): no part's charset describes that.
+    if ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff))
+        b = new TextEncoder().encode(new TextDecoder(b[0] === 0xff ? 'utf-16le' : 'utf-16be').decode(b));
+    const out = [];
+    for (let i = 0; i < b.length; i += 0x8000)
+        out.push(String.fromCharCode.apply(null, b.subarray(i, i + 0x8000)));
+    return out.join('');
+}
+const bytesOf = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
 // ---------- header parsing ----------
 function splitHeaderBody(text) {
     const i = text.search(/\r?\n\r?\n/);
@@ -23,8 +39,8 @@ function splitHeaderBody(text) {
     return { head: text.slice(0, i), body: text.slice(i + m[0].length) };
 }
 function parseHeaders(head) {
-    const map = {}; // lowercased name -> array of values
-    const lines = head.replace(/\r\n/g, '\n').split('\n');
+    const map = Object.create(null); // lowercased name -> array of values
+    const lines = decodeCharset(bytesOf(head), '').replace(/\r\n/g, '\n').split('\n');
     let cur = null;
     for (const ln of lines) {
         if (/^[ \t]/.test(ln) && cur) {
@@ -38,7 +54,7 @@ function parseHeaders(head) {
         cur = { v: ln.slice(c + 1).trim() };
         (map[name] || (map[name] = [])).push(cur);
     }
-    const out = {};
+    const out = Object.create(null);
     for (const k in map)
         out[k] = map[k].map((x) => x.v);
     return out;
@@ -47,13 +63,20 @@ const h1 = (hdrs, name) => (hdrs[name] && hdrs[name][0]) || '';
 // Decode bytes in the charset a header or part declares. TextDecoder knows the
 // WHATWG label set (windows-1251, koi8-r, shift_jis, gb2312, iso-2022-jp, ...),
 // so Cyrillic or Japanese mail no longer comes out as Latin-1 mojibake. An
-// unknown label falls back to UTF-8; no label at all keeps the old Latin-1
-// reading, since bare bytes in a part with no charset are rarely UTF-8.
+// unknown label falls back to UTF-8. With no label, or one that says plain ASCII
+// (which has no accented letters to get wrong), bytes that are valid UTF-8 are read
+// as that and anything else as Latin-1.
 function decodeCharset(bytes, charset) {
     // RFC 2231 lets an encoded word carry a language after '*' (utf-8*en).
     const label = (charset || '').trim().replace(/^["']|["']$/g, '').replace(/\*.*$/, '');
-    if (!label)
-        return new TextDecoder('iso-8859-1').decode(bytes);
+    if (!label || /^us-ascii$/i.test(label)) {
+        try {
+            return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        }
+        catch (_) {
+            return new TextDecoder('iso-8859-1').decode(bytes);
+        }
+    }
     let dec;
     try {
         dec = new TextDecoder(label);
@@ -67,34 +90,43 @@ function decodeCharset(bytes, charset) {
 function decodeWords(s) {
     if (!s || s.indexOf('=?') < 0)
         return s || '';
-    return s.replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (m, cs, enc, data) => {
+    // White space between two encoded words is not part of the text.
+    return s.replace(/(\?=)\s+(?==\?)/g, '$1').replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (m, cs, enc, data) => {
         try {
-            let bytes;
-            if (enc.toUpperCase() === 'B') {
-                const bin = atob(data.replace(/\s+/g, ''));
-                bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
-            }
-            else {
-                const q = data.replace(/_/g, ' ').replace(/=([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
-                bytes = Uint8Array.from(q, (ch) => ch.charCodeAt(0));
-            }
-            return decodeCharset(bytes, cs);
+            return decodeCharset(bytesOf(enc.toUpperCase() === 'B' ? atob(data.replace(/\s+/g, ''))
+                : data.replace(/_/g, ' ').replace(/=([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))), cs);
         }
         catch (_) {
             return m;
         }
-    }).replace(/\?=\s+=\?/g, '');
+    });
 }
 function paramOf(headerVal, key) {
+    // RFC 2231: key*=charset'lang'percent-encoded, or the value split over key*0=,
+    // key*1= ... where a trailing * marks the pieces that are percent-encoded.
+    const parts = [...(headerVal || '').matchAll(new RegExp('(?:^|[;\\s])' + key + '\\*(?:(\\d+)(\\*)?)?\\s*=\\s*(?:"([^"]*)"|([^;\\s]*))', 'gi'))]
+        .sort((a, b) => +(a[1] || 0) - +(b[1] || 0));
+    if (parts.length) {
+        const isEnc = (p) => p[1] === undefined || !!p[2];
+        let charset = '';
+        const s = parts.map((p, i) => {
+            const v = p[3] ?? p[4];
+            if (!isEnc(p))
+                return v;
+            const q = i ? null : /^([^']*)'[^']*'(.*)$/.exec(v);
+            if (q)
+                charset = q[1];
+            return (q ? q[2] : v).replace(/%([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+        }).join('');
+        return parts.some(isEnc) ? decodeCharset(bytesOf(s), charset) : s;
+    }
     const re = new RegExp(key + '\\s*=\\s*"?([^";]+)"?', 'i');
     const m = re.exec(headerVal || '');
     return m ? m[1].trim() : '';
 }
-// Quoted-printable to bytes. The message was read as UTF-8 text, so a literal
-// non-ASCII character is re-encoded to its UTF-8 bytes (not truncated to its low
-// byte), and each =XX escape becomes the single byte it names.
+// Quoted-printable to bytes: each =XX escape becomes the single byte it names.
 function qpBytes(body) {
-    const raw = new TextEncoder().encode(body.replace(/=\r?\n/g, ''));
+    const raw = bytesOf(body.replace(/=\r?\n/g, ''));
     const out = new Uint8Array(raw.length);
     const hex = (b) => (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102);
     let n = 0;
@@ -110,28 +142,15 @@ function qpBytes(body) {
 }
 function decodeBody(body, encoding, charset) {
     const enc = (encoding || '').toLowerCase();
-    let bytes;
+    if (enc.includes('quoted-printable'))
+        return decodeCharset(qpBytes(body), charset);
     if (enc.includes('base64')) {
         try {
-            const bin = atob(body.replace(/\s+/g, ''));
-            bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+            body = atob(body.replace(/\s+/g, ''));
         }
-        catch (_) {
-            return body;
-        }
+        catch (_) { /* damaged: shown as it is */ }
     }
-    else if (enc.includes('quoted-printable')) {
-        bytes = qpBytes(body);
-    }
-    else {
-        return body;
-    }
-    try {
-        return decodeCharset(bytes, charset);
-    }
-    catch (_) {
-        return body;
-    }
+    return decodeCharset(bytesOf(body), charset);
 }
 // Walk the MIME tree. Returns { html, text, attachments:[{name,type,size}] }.
 function walkMime(head, body, acc, depth = 0) {
@@ -174,17 +193,13 @@ function walkMime(head, body, acc, depth = 0) {
             acc.text = decoded;
     }
 }
-// Sanitise an HTML body for inert display (no scripts/styles/network/handlers).
-// The rules live in core/sanitize.js, shared with the MHTML, EPUB and SVG viewers.
-function sanitizeHtml(html) {
-    return sanitizeHtmlShared(html, { className: 'anr-email-html' });
-}
 function authVerdict(hdrs) {
     const blob = ((hdrs['authentication-results'] || []).join(' ') + ' ' +
         (hdrs['received-spf'] || []).join(' ')).toLowerCase();
     const find = (re) => { const m = re.exec(blob); return m ? m[1] : null; };
+    const received = /^\w+/.exec(h1(hdrs, 'received-spf').toLowerCase()); // "pass (google.com: domain of ...)"
     return {
-        spf: find(/spf=(\w+)/) || (blob.includes('received-spf') ? null : null),
+        spf: find(/spf=(\w+)/) || (received && received[0]),
         dkim: find(/dkim=(\w+)/),
         dmarc: find(/dmarc=(\w+)/),
         has: blob.trim().length > 0,
@@ -200,7 +215,7 @@ function messageCard(text, title) {
     }
     catch (_) { }
     if (!acc.html && !acc.text)
-        acc.text = body; // not MIME / single part
+        acc.text = decodeCharset(bytesOf(body), ''); // not MIME / single part
     const card = el('div', { class: 'anr-card' });
     card.appendChild(el('h3', {}, title || 'Message'));
     const rows = [
@@ -233,7 +248,7 @@ function messageCard(text, title) {
     }
     card.appendChild(el('h4', { class: 'anr-subhead' }, 'Message body'));
     if (acc.html) {
-        card.appendChild(sanitizeHtml(acc.html));
+        card.appendChild(sanitizeHtml(acc.html, { className: 'anr-email-html' }));
     }
     else {
         const pre = el('pre', { class: 'anr-pagetext' });
@@ -248,7 +263,7 @@ export async function renderEml(file, container) {
     container.innerHTML = '';
     container.appendChild(el('div', { class: 'anr-info' }, 'Reading message...'));
     try {
-        let text = await file.text();
+        let text = await byteText(file);
         // .emlx: first line is a byte count; a plist trailer follows the message.
         if (/\.emlx$/i.test(file.name)) {
             const nl = text.indexOf('\n');
@@ -262,8 +277,7 @@ export async function renderEml(file, container) {
         info.appendChild(buildReadout([['File', file.name], ['Size', fmtBytes(file.size)]]));
         container.appendChild(info);
         container.insertBefore(messageCard(text), container.firstChild);
-        if (file.size <= HASH_FILE_MAX)
-            container.appendChild(integrityCard(file));
+        container.appendChild(integrityCard(file));
     }
     catch (e) {
         container.innerHTML = '';
@@ -299,7 +313,7 @@ async function mboxRanges(file, onProgress) {
 // One message's text: its separator line dropped, and the line break that led
 // into the next separator trimmed (what the old whole-text split removed).
 async function mboxMessage(file, [a, b]) {
-    let t = await file.slice(a, b).text();
+    let t = await byteText(file.slice(a, b));
     if (t.startsWith('From ')) {
         const nl = t.indexOf('\n');
         t = nl < 0 ? '' : t.slice(nl + 1);
@@ -353,8 +367,7 @@ export async function renderMbox(file, container) {
         }
         moreBtn.addEventListener('click', () => { reveal(shown + BATCH); });
         await reveal(Math.min(chunks.length, BATCH));
-        if (file.size <= HASH_FILE_MAX)
-            container.appendChild(integrityCard(file));
+        container.appendChild(integrityCard(file));
     }
     catch (e) {
         container.innerHTML = '';

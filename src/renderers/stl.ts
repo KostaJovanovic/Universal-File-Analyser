@@ -13,19 +13,17 @@ import { WALL_PARSE } from '../core/limits.js';
 function parseStlGeometry(buf: ArrayBuffer) {
   const bytes = new Uint8Array(buf);
   const headStr = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(512, bytes.length)));
-  // Binary STL is 84 + 50*n bytes. ASCII starts with "solid" but so can binary,
-  // so disambiguate by the exact expected byte length.
-  let isAscii = false;
-  if (headStr.trimStart().startsWith('solid')) {
-    if (bytes.length >= 84) {
-      const view0 = new DataView(buf);
-      const n = view0.getUint32(80, true);
-      if (84 + n * 50 !== bytes.length) isAscii = true;
-    } else isAscii = true;
+  // Binary STL is 84 + 50*n bytes. ASCII starts with "solid" but so can binary, so
+  // disambiguate by the exact expected byte length. A binary file that starts with
+  // "solid" and is cut short, or has bytes after the last triangle, fails that test
+  // too: it holds none of the ASCII keywords, so it goes on to the binary parser.
+  if (headStr.trimStart().startsWith('solid')
+    && !(bytes.length >= 84 && 84 + new DataView(buf).getUint32(80, true) * 50 === bytes.length)) {
+    const text = new TextDecoder('latin1').decode(bytes);
+    const geo = parseAsciiStl(text);
+    if (geo || /facet|endsolid/i.test(text)) return geo;
   }
-  return isAscii ? parseAsciiStl(headStr.length < bytes.length
-    ? new TextDecoder('latin1').decode(bytes) : headStr)
-    : parseBinaryStl(buf);
+  return parseBinaryStl(buf);
 }
 
 /** A parsed mesh. makeResult() fills the geometry; the per-format parsers add
@@ -49,6 +47,8 @@ export interface MeshGeometry {
    *  1 per input triangle that was kept. Per-triangle attributes built from the
    *  original index list go through alignToKept() so they stay in step. */
   triKept?: Uint8Array;
+  /** The triangle count a cut-off binary STL declares, when it holds fewer. */
+  declared?: number;
 }
 
 /** Drop the entries of a per-triangle attribute buffer (colours, UVs) that
@@ -82,20 +82,14 @@ export interface MeshPart {
 export interface MeshIntegrity {
   tooLarge: boolean;
   triN: number;
-  weldedVerts?: number;
-  edgeCount?: number;
-  faces?: number;
   boundaryEdges?: number;
   nonManifoldEdges?: number;
   degenerate?: number;
   duplicate?: number;
-  dupCheck?: boolean;
   flipped?: number;
   holes?: number;
-  isClosed?: boolean;
   isManifold?: boolean;
   isWatertight?: boolean;
-  consistent?: boolean;
   euler?: number;
 }
 
@@ -137,8 +131,12 @@ export function makeResult(format: string, posArr: ArrayLike<number>, normArr: A
 function parseBinaryStl(buf: ArrayBuffer) {
   if (buf.byteLength < 84) return null;
   const view = new DataView(buf);
-  const count = view.getUint32(80, true);
-  if (84 + count * 50 > buf.byteLength) return null;
+  const declared = view.getUint32(80, true);
+  const whole = Math.floor((buf.byteLength - 84) / 50);
+  // A cut-off file still holds whole triangles. A count far beyond the file's size
+  // means these are not STL bytes at all.
+  if (declared > whole * 1000) return null;
+  const count = Math.min(declared, whole);
   const pos = new Float32Array(count * 9);
   const nrm = new Float32Array(count * 9);
   let o = 84, pi = 0;
@@ -155,13 +153,15 @@ function parseBinaryStl(buf: ArrayBuffer) {
     o += 2; // attribute byte count
   }
   fixNormals(pos, nrm);
-  return makeResult('STL (binary)', pos, nrm);
+  const geo = makeResult('STL (binary)', pos, nrm);
+  if (declared > count) geo.declared = declared;
+  return geo;
 }
 
 function parseAsciiStl(text: string) {
   const pos: number[] = [], nrm: number[] = [];
   const re = /facet\s+normal\s+([^\n]+)[\s\S]*?outer\s+loop([\s\S]*?)endloop/gi;
-  const numRe = /(-?\d+\.?\d*(?:[eE][-+]?\d+)?)/g;
+  const numRe = /[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g;
   let m;
   while ((m = re.exec(text))) {
     const nParts = (m[1].match(numRe) || []).map(Number);
@@ -180,7 +180,7 @@ function parseAsciiStl(text: string) {
 }
 
 // Recompute any zero/degenerate facet normals from the triangle winding.
-function fixNormals(pos: FloatBuf, nrm: FloatBuf) {
+export function fixNormals(pos: FloatBuf, nrm: FloatBuf) {
   for (let i = 0; i < pos.length; i += 9) {
     if (nrm[i] || nrm[i + 1] || nrm[i + 2]) continue;
     const ax = pos[i], ay = pos[i + 1], az = pos[i + 2];
@@ -229,7 +229,6 @@ export interface StlViewer {
   state: any;
   resize: () => void;
   setSpin: (v: boolean) => void;
-  snapshot: () => string | null;
   dispose: () => void;
   onSpinChange: (cb: (spin: boolean) => void) => void;
   start: () => void;
@@ -306,12 +305,11 @@ function buildViewer(geo: MeshGeometry, opts: any = {}): StlViewer {
   const vsrc = `attribute vec3 aPos; attribute vec3 aNormal; attribute vec3 aBary;
     attribute vec3 aColor; attribute vec2 aUV;
     uniform mat4 uProj, uView, uModel;
-    varying vec3 vN; varying vec3 vNe; varying vec3 vP; varying vec3 vBary; varying vec3 vCol; varying vec2 vUV; varying vec3 vO;
-    void main(){ vec4 w = uModel*vec4(aPos,1.0); vec4 vp = uView*w;
-      gl_Position = uProj*vp; vN = mat3(uModel)*aNormal; vNe = mat3(uView*uModel)*aNormal; vP = vp.xyz; vBary = aBary; vCol = aColor; vUV = aUV; vO = aPos; }`;
+    varying vec3 vN; varying vec3 vBary; varying vec3 vCol; varying vec2 vUV; varying vec3 vO;
+    void main(){ gl_Position = uProj*uView*uModel*vec4(aPos,1.0); vN = mat3(uModel)*aNormal; vBary = aBary; vCol = aColor; vUV = aUV; vO = aPos; }`;
   const fsrc = `${deriv ? '#extension GL_OES_standard_derivatives : enable\n' : ''}precision mediump float;
-    varying vec3 vN; varying vec3 vNe; varying vec3 vP; varying vec3 vBary; varying vec3 vCol; varying vec2 vUV; varying vec3 vO;
-    uniform vec3 uColor; uniform float uWire; uniform float uHasVCol; uniform float uHasTex; uniform sampler2D uTex; uniform float uReal;
+    varying vec3 vN; varying vec3 vBary; varying vec3 vCol; varying vec2 vUV; varying vec3 vO;
+    uniform vec3 uColor; uniform float uWire; uniform float uHasVCol; uniform float uHasTex; uniform sampler2D uTex;
     uniform vec4 uClip;
     void main(){
       // Cutaway (a saved view's cross-section): drop the side the plane faces.
@@ -322,21 +320,10 @@ function buildViewer(geo: MeshGeometry, opts: any = {}): StlViewer {
       vec3 base = uColor;
       if(uHasVCol > 0.5) base = vCol;
       if(uHasTex > 0.5) base = texture2D(uTex, vUV).rgb;
-      vec3 c;
-      if(uReal > 0.5){
-        // Realistic view: OrcaSlicer-style two fixed (eye-space) lights, Blinn-Phong
-        // with a soft specular for a moulded, lit-from-above look.
-        vec3 N = normalize(vNe); vec3 V = normalize(-vP);
-        vec3 LT = vec3(-0.4574957,0.4574957,0.7624929), LF = vec3(0.6985074,0.1397015,0.6985074);
-        float diff = 0.25 + max(dot(N,LT),0.0)*0.55 + max(dot(N,LF),0.0)*0.22;
-        float spec = 0.22*pow(max(dot(N,normalize(LT+V)),0.0),32.0) + 0.07*pow(max(dot(N,normalize(LF+V)),0.0),16.0);
-        c = clamp(base*diff + vec3(spec), 0.0, 1.0);
-      } else {
-        vec3 N = normalize(vN); vec3 L = normalize(vec3(0.35,0.6,0.8));
-        float d = max(dot(N,L),0.0); float b = max(dot(-N,L),0.0);
-        float lit = max(d, b*0.55);
-        c = base*(0.28+0.72*lit);
-      }
+      vec3 N = normalize(vN); vec3 L = normalize(vec3(0.35,0.6,0.8));
+      float d = max(dot(N,L),0.0); float b = max(dot(-N,L),0.0);
+      float lit = max(d, b*0.55);
+      vec3 c = base*(0.28+0.72*lit);
       if(uWire > 0.5){
         ${deriv
           ? 'vec3 w = fwidth(vBary); vec3 a = smoothstep(vec3(0.0), w*1.3, vBary); float e = min(min(a.x,a.y),a.z);'
@@ -422,13 +409,12 @@ function buildViewer(geo: MeshGeometry, opts: any = {}): StlViewer {
   const uHasVCol = gl.getUniformLocation(prog, 'uHasVCol');
   const uHasTex = gl.getUniformLocation(prog, 'uHasTex');
   const uTex = gl.getUniformLocation(prog, 'uTex');
-  const uReal = gl.getUniformLocation(prog, 'uReal');
   const uClip = gl.getUniformLocation(prog, 'uClip');
   gl.enable(gl.DEPTH_TEST);
 
   // roll: only a saved view sets it (one stored with the camera on its side);
   // clip: [nx, ny, nz, d] in the centred, scaled coordinates aPos carries, or null.
-  const state = { yaw: 0.6, pitch: 0.5, roll: 0, dist: 2.6, panX: 0, panY: 0, color: [0.55, 0.62, 0.95], spin: true, ortho: false, wire: false, real: false, bg: [0, 0, 0], msaa, ssaa: true, upZ: zUp, clip: null as number[] | null };
+  const state = { yaw: 0.6, pitch: 0.5, roll: 0, dist: 2.6, panX: 0, panY: 0, color: [0.55, 0.62, 0.95], spin: true, ortho: false, wire: false, bg: [0, 0, 0], msaa, ssaa: true, upZ: zUp, clip: null as number[] | null };
   let dirty = true;
   let disposed = false;
   // Spin can be turned off two ways - the button, or simply interacting with the
@@ -473,7 +459,6 @@ function buildViewer(geo: MeshGeometry, opts: any = {}): StlViewer {
     gl.uniformMatrix4fv(uModel, false, model);
     gl.uniform3fv(uColor, state.color);
     gl.uniform1f(uWire, state.wire ? 1 : 0);
-    gl.uniform1f(uReal, state.real ? 1 : 0);
     gl.uniform1f(uHasVCol, hasVCol ? 1 : 0);
     if (tex) {
       gl.activeTexture(gl.TEXTURE0);
@@ -595,11 +580,6 @@ function buildViewer(geo: MeshGeometry, opts: any = {}): StlViewer {
   // Bottom-right camera stack: zoom pad on top, scroll-zoom toggle, fullscreen.
   wrap.appendChild(el('div', { class: 'anr-cam' }, [zoomPad, wheelZoomBtn, camFsBtn]));
 
-  // Render one off-axis isometric frame, framed so the model's bounding sphere
-  // fills ~96% of the narrower field of view (2% margins), and read it back as a PNG
-  // data URL. Used by the data export (the canvas exposes it as _anrSnapshot).
-  // Saves and restores the live view state, so the interactive preview is
-  // unaffected beyond a single redraw.
   // Camera distance that fits the bounding sphere to 96% of the narrower field of
   // view (so both the width and height keep a 2% margin). The orthographic
   // half-height is dist x tan(22.5 deg), so the same distance frames it too.
@@ -610,6 +590,11 @@ function buildViewer(geo: MeshGeometry, opts: any = {}): StlViewer {
     const theta = Math.atan(0.96 * Math.tan(halfFov));
     return boundR / Math.sin(theta);
   }
+  // Render one off-axis isometric frame, framed so the model's bounding sphere
+  // fills ~96% of the narrower field of view (2% margins), and read it back as a PNG
+  // data URL. Used by the data export (the canvas exposes it as _anrSnapshot).
+  // Saves and restores the live view state, so the interactive preview is
+  // unaffected beyond a single redraw.
   function snapshot() {
     const saved = { yaw: state.yaw, pitch: state.pitch, roll: state.roll, dist: state.dist, spin: state.spin, ortho: state.ortho, panX: state.panX, panY: state.panY, clip: state.clip };
     state.spin = false; state.ortho = false; state.roll = 0; state.clip = null;
@@ -667,7 +652,7 @@ function buildViewer(geo: MeshGeometry, opts: any = {}): StlViewer {
   }
 
   const api: StlViewer = {
-    wrap, ok: true, state, resize, setSpin, snapshot, dispose, setView,
+    wrap, ok: true, state, resize, setSpin, dispose, setView,
     onSpinChange: (cb) => spinListeners.push(cb),
     start: () => { resize(); requestAnimationFrame(loop); },
     markDirty: () => { dirty = true; },
@@ -702,7 +687,7 @@ export function buildViewerCard(geo: MeshGeometry, title = '3D model', opts: any
     // `viewer` by binding, so they keep working after the swap.
     function applyMSAA(on: boolean) {
       const s = viewer.state;
-      const keep = { yaw: s.yaw, pitch: s.pitch, roll: s.roll, dist: s.dist, panX: s.panX, panY: s.panY, color: s.color, spin: s.spin, ortho: s.ortho, wire: s.wire, real: s.real, bg: s.bg, ssaa: s.ssaa, upZ: s.upZ, clip: s.clip };
+      const keep = { yaw: s.yaw, pitch: s.pitch, roll: s.roll, dist: s.dist, panX: s.panX, panY: s.panY, color: s.color, spin: s.spin, ortho: s.ortho, wire: s.wire, bg: s.bg, ssaa: s.ssaa, upZ: s.upZ, clip: s.clip };
       const next = buildViewer(geo, { antialias: on, zUp: opts.zUp });
       if (!next.ok) return;                        // keep the working viewer if rebuild fails
       const old = viewer; viewer = next;
@@ -725,7 +710,6 @@ export function buildViewerCard(geo: MeshGeometry, title = '3D model', opts: any
       btn.addEventListener('click', () => { set(!get()); sync(); });
       qPanel.appendChild(btn);
     };
-    // aaBtn('Realistic view', () => viewer.state.real, (v) => { viewer.state.real = v; viewer.markDirty(); });
     aaBtn('Hardware MSAA', () => viewer.state.msaa, (v) => applyMSAA(v));
     aaBtn('Supersampling', () => viewer.state.ssaa, (v) => { viewer.state.ssaa = v; viewer.resize(); viewer.markDirty(); });
     qBtn.addEventListener('click', (e) => { e.stopPropagation(); qPanel.classList.toggle('is-hidden'); });
@@ -806,7 +790,7 @@ export function buildViewerCard(geo: MeshGeometry, title = '3D model', opts: any
     // The colour picker sets the single uniform colour; hide it when the model
     // carries its own per-vertex colours or a texture (they override it anyway).
     if (!(geo.colors || geo.textureImage)) controls.appendChild(colorInput);
-    controls.appendChild(el('span', { class: 'anr-hint', style: 'font-size:12px;margin-left:auto;' }, 'drag to orbit · scroll to zoom'));
+    controls.appendChild(el('span', { class: 'anr-hint', style: 'font-size:12px;margin-left:auto;' }, 'drag to orbit'));
     viewCard.appendChild(controls);
     // Cameras the file stores by name (a 3D PDF's views, as Acrobat lists them).
     const views: SavedView[] = opts.views || [];
@@ -879,8 +863,9 @@ export function buildGeoFromIndexed(verts: ArrayLike<number>, tris: ArrayLike<nu
   return geo;
 }
 
-// A geometry-stats card (triangles, bounding box, area, volume, hash).
-export function geoStatsCard(geo: MeshGeometry, file: File, format: string, unit?: string) {
+// A geometry-stats card (triangles, bounding box, area, volume). `extra` rows go
+// under the triangle count.
+export function geoStatsCard(geo: Pick<MeshGeometry, 'count' | 'bbox' | 'area' | 'volume'>, file: File, format: string, unit?: string, extra: Node[] = []) {
   const u = unit || 'units';
   const card = el('div', { class: 'anr-card' });
   card.appendChild(el('h3', {}, 'Geometry'));
@@ -888,7 +873,8 @@ export function geoStatsCard(geo: MeshGeometry, file: File, format: string, unit
   tbl.appendChild(row('Format', format));
   tbl.appendChild(row('File', file.name));
   tbl.appendChild(row('Size', fmtBytes(file.size)));
-  tbl.appendChild(rowHelp('Triangles', geo.count.toLocaleString(), 'How many tiny triangles the model is built from. STL shapes are made up entirely of flat triangular patches.'));
+  tbl.appendChild(rowHelp('Triangles', geo.count.toLocaleString(), 'How many flat triangles make up the model’s surface.'));
+  for (const r of extra) tbl.appendChild(r);
   const dx = geo.bbox.max[0] - geo.bbox.min[0];
   const dy = geo.bbox.max[1] - geo.bbox.min[1];
   const dz = geo.bbox.max[2] - geo.bbox.min[2];
@@ -976,9 +962,8 @@ export function analyzeMeshIntegrity(positions: ArrayLike<number>, step: number)
   // smaller mesh to keep memory bounded; the edge/manifold checks always run up
   // to BODY_SPLIT_CAP. The triple is one number while V^3 stays exact in a
   // double (V below ~208k), and a string beyond that.
-  const dupCheck = triN <= 300000;
   const numericTri = V * V * V < Number.MAX_SAFE_INTEGER;
-  const seenTri = dupCheck ? new Set<string | number>() : null;
+  const seenTri = triN <= 300000 ? new Set<string | number>() : null;
   let degenerate = 0, duplicate = 0;
   for (let t = 0; t < triN; t++) {
     const a = wid[t * 3], b = wid[t * 3 + 1], c = wid[t * 3 + 2];
@@ -996,7 +981,6 @@ export function analyzeMeshIntegrity(positions: ArrayLike<number>, step: number)
 
   // Tally edge classes and collect boundary edges for hole-loop counting.
   let boundaryEdges = 0, nonManifoldEdges = 0, flipped = 0;
-  const edgeCount = edges.size;
   const boundaryKeys: number[] = [];
   for (const [key, e] of edges) {
     if (e[0] === 1) { boundaryEdges++; boundaryKeys.push(key); }
@@ -1023,16 +1007,12 @@ export function analyzeMeshIntegrity(positions: ArrayLike<number>, step: number)
   }
 
   const faces = triN - degenerate;
-  const isClosed = faces > 0 && boundaryEdges === 0;
   const isManifold = nonManifoldEdges === 0;
-  const isWatertight = isClosed && isManifold;
-  const consistent = flipped === 0;
-  const euler = V - edgeCount + faces;   // V - E + F
-
   return {
-    tooLarge: false, triN, weldedVerts: V, edgeCount, faces,
-    boundaryEdges, nonManifoldEdges, degenerate, duplicate, dupCheck, flipped, holes,
-    isClosed, isManifold, isWatertight, consistent, euler,
+    tooLarge: false, triN,
+    boundaryEdges, nonManifoldEdges, degenerate, duplicate, flipped, holes,
+    isManifold, isWatertight: faces > 0 && boundaryEdges === 0 && isManifold,
+    euler: V - edges.size + faces,   // V - E + F
   };
 }
 
@@ -1040,12 +1020,10 @@ export function analyzeMeshIntegrity(positions: ArrayLike<number>, step: number)
 // row per detected fault and a plain-language note. A compact verdict badge in the
 // heading (.anr-mesh-verdict) reads "Watertight" in neutral ink for a clean solid,
 // or "Faults found" in accent when any irregularity is present - a native readout
-// card, not the forensic .anr-sig-flag alert. `opts.span` overrides the weld
-// tolerance basis (defaults to the geometry's bbox span). Shown by every 3D
-// renderer beneath the geometry stats.
-export function meshIntegrityCard(geo: MeshGeometry, opts: any = {}) {
-  const span = (opts.span || geoSpan(geo));
-  const a = analyzeMeshIntegrity(geo.positions, span * 1e-6);
+// card, not the forensic .anr-sig-flag alert. Shown by every 3D renderer beneath
+// the geometry stats.
+export function meshIntegrityCard(geo: MeshGeometry) {
+  const a = analyzeMeshIntegrity(geo.positions, geoSpan(geo) * 1e-6);
   const card = el('div', { class: 'anr-card anr-mesh-card' });
   const heading = el('h3', {}, 'Mesh integrity');
   card.appendChild(heading);
@@ -1313,21 +1291,11 @@ export async function renderStreamedMesh(file: File, resultsEl: HTMLElement, kin
   resultsEl.appendChild(viewCard);
   startViewer(viewer);
 
-  const statsCard = el('div', { class: 'anr-card' });
-  statsCard.appendChild(el('h3', {}, 'Geometry'));
-  const tbl = el('table', { class: 'anr-readout' });
-  tbl.appendChild(row('Format', r.format));
-  tbl.appendChild(row('File', file.name));
-  tbl.appendChild(row('Size', fmtBytes(file.size)));
-  tbl.appendChild(rowHelp('Triangles', stats.count.toLocaleString(), 'How many triangles make up the model, counted across the whole file.'));
-  if (r.vertices != null) tbl.appendChild(row('Vertices', r.vertices.toLocaleString()));
-  tbl.appendChild(rowHelp('Preview', geo.count.toLocaleString() + ' triangles', 'The model is too large to draw whole, so the view shows a simplified copy: every corner is snapped to a ' + r.grid + '-cell grid across the model, and triangles that collapse or repeat are dropped. The figures in this table come from the full model, not the copy.'));
-  const dx = stats.max[0] - stats.min[0], dy = stats.max[1] - stats.min[1], dz = stats.max[2] - stats.min[2];
-  tbl.appendChild(rowHelp('Bounding box', `${dx.toFixed(2)} × ${dy.toFixed(2)} × ${dz.toFixed(2)} (units)`, 'The size of the smallest upright box the whole model fits inside, as width × depth × height, in the file’s own units.'));
-  tbl.appendChild(rowHelp('Surface area', stats.area.toFixed(2) + ' units²', 'The total area of the model’s outer surface, added up from every triangle, in the model’s own units squared.'));
-  tbl.appendChild(rowHelp('Volume', Math.abs(stats.vol).toFixed(2) + ' units³ (if watertight)', 'How much space the model encloses, in the model’s units cubed. This only makes sense if the model is fully sealed with no holes or gaps (watertight).'));
-  statsCard.appendChild(tbl);
-  resultsEl.appendChild(statsCard);
+  const extra = [rowHelp('Preview', geo.count.toLocaleString() + ' triangles', 'The model is too large to draw whole, so the view shows a simplified copy: every corner is snapped to a ' + r.grid + '-cell grid across the model, and triangles that collapse or repeat are dropped. The figures in this table come from the full model, not the copy.')];
+  if (r.vertices != null) extra.unshift(row('Vertices', r.vertices.toLocaleString()));
+  resultsEl.appendChild(geoStatsCard(
+    { count: stats.count, bbox: { min: stats.min, max: stats.max }, area: stats.area, volume: Math.abs(stats.vol) },
+    file, r.format, 'units', extra));
   resultsEl.appendChild(el('div', { class: 'anr-info' },
     'This model is larger than ' + fmtBytes(WALL_PARSE) + ', so it was read in pieces rather than held in memory whole. The counts and measurements cover every triangle; splitting into separate bodies and the mesh integrity checks need the whole mesh at once, so they are not run.'));
 }
@@ -1357,6 +1325,10 @@ export async function renderStl(file: File, resultsEl: HTMLElement) {
     return;
   }
 
+  const cutOff = geo.declared
+    ? el('div', { class: 'anr-info' }, `This file is cut short: it says it holds ${geo.declared.toLocaleString()} triangles, but only ${geo.count.toLocaleString()} are there. Everything shown comes from those.`)
+    : null;
+
   // ---- Multi-body: a single STL often holds several disconnected solids. Split
   // into connected components and, when there's more than one, offer a per-body
   // viewer (like 3MF parts) instead of only the merged mesh.
@@ -1364,7 +1336,7 @@ export async function renderStl(file: File, resultsEl: HTMLElement) {
   if (bodies.length > 1) {
     const parts = bodyParts(geo, bodies, (g) => geoFromTriSubset(geo!.positions, geo!.normals, g, geo!.format));
     renderPartsViewer(file, resultsEl, {
-      parts, format: geo.format, unitLabel: 'units', partsTitle: 'Bodies', zUp: true,
+      metaCard: cutOff, parts, format: geo.format, unitLabel: 'units', partsTitle: 'Bodies', zUp: true,
       partsHint: `This STL contains ${bodies.length} separate bodies. Pick one to view on its own, or see them all together.`,
     });
     return;
@@ -1376,22 +1348,10 @@ export async function renderStl(file: File, resultsEl: HTMLElement) {
   startViewer(viewer);
 
   // ---- Geometry stats ----
-  const statsCard = el('div', { class: 'anr-card' });
-  statsCard.appendChild(el('h3', {}, 'Geometry'));
-  const tbl = el('table', { class: 'anr-readout' });
-  tbl.appendChild(row('Format', geo.format));
-  tbl.appendChild(row('File', file.name));
-  tbl.appendChild(row('Size', fmtBytes(file.size)));
-  tbl.appendChild(rowHelp('Triangles', geo.count.toLocaleString(), 'How many triangles make up the model. STL files describe every surface entirely as triangles.'));
-  tbl.appendChild(rowHelp('Vertices', (geo.count * 3).toLocaleString() + ' (non-indexed)', 'The total corner points, counted as three per triangle. STL lists each triangle’s corners separately, so a corner shared by several triangles is stored again each time rather than just once.'));
-  const dx = geo.bbox.max[0] - geo.bbox.min[0];
-  const dy = geo.bbox.max[1] - geo.bbox.min[1];
-  const dz = geo.bbox.max[2] - geo.bbox.min[2];
-  tbl.appendChild(rowHelp('Bounding box', `${dx.toFixed(2)} × ${dy.toFixed(2)} × ${dz.toFixed(2)} (units)`, 'The size of the smallest upright box the whole model fits inside, as width × depth × height. STL files carry no units, so these numbers are in whatever unit the file assumes (often millimetres).'));
-  tbl.appendChild(rowHelp('Surface area', geo.area.toFixed(2) + ' units²', 'The total area of the model’s outer surface, added up from all its triangles, in the model’s own units squared.'));
-  tbl.appendChild(rowHelp('Volume', geo.volume.toFixed(2) + ' units³ (if watertight)', 'How much space the model encloses inside, in the model’s units cubed. This only makes sense if the model is fully sealed with no holes or gaps (watertight).'));
-  statsCard.appendChild(tbl);
-  resultsEl.appendChild(statsCard);
+  if (cutOff) resultsEl.appendChild(cutOff);
+  resultsEl.appendChild(geoStatsCard(geo, file, geo.format, 'units', [
+    rowHelp('Vertices', (geo.count * 3).toLocaleString() + ' (non-indexed)', 'The total corner points, counted as three per triangle. STL lists each triangle’s corners separately, so a corner shared by several triangles is stored again each time rather than just once.'),
+  ]));
 
   // ---- Mesh integrity (non-manifold / open / degenerate faults) ----
   resultsEl.appendChild(meshIntegrityCard(geo));

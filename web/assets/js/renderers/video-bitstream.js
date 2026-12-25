@@ -126,7 +126,7 @@ function findAnnexBNals(buf, hevc, max = 256) {
     return nals;
 }
 // ---------- H.265 / HEVC sequence parameter set ----------
-// profile_tier_level(): 2+1+5 profile bits, 32 compatibility flags, 44 bits of
+// profile_tier_level(): 2+1+5 profile bits, 32 compatibility flags, 48 bits of
 // source/constraint flags, then general_level_idc, then the optional per-sub-layer
 // records. Consumes exactly what the syntax defines so the reader stays aligned
 // for everything that follows.
@@ -137,7 +137,7 @@ function profileTierLevel(br, maxSubLayersMinus1) {
     br.skip(32); // general_profile_compatibility_flag[32]
     const progressive = br.bit(); // general_progressive_source_flag
     const interlaced = br.bit(); // general_interlaced_source_flag
-    br.skip(42); // non-packed / frame-only + reserved constraint flags
+    br.skip(46); // non-packed / frame-only + 44 reserved constraint bits
     const levelIdc = br.bits(8);
     const subProfile = [], subLevel = [];
     for (let i = 0; i < maxSubLayersMinus1; i++) {
@@ -178,13 +178,11 @@ function skipScalingListData(br) {
 }
 // st_ref_pic_set(): the reason a naive SPS parser desynchronises before the VUI.
 // Returns NumDeltaPocs for this set, which the next inter-predicted set needs.
-function stRefPicSet(br, idx, numSets, numDeltaPocs) {
+function stRefPicSet(br, idx, numDeltaPocs) {
     let interPred = 0;
     if (idx !== 0)
         interPred = br.bit();
     if (interPred) {
-        if (idx === numSets)
-            br.ue(); // delta_idx_minus1
         br.bit(); // delta_rps_sign
         br.ue(); // abs_delta_rps_minus1
         const refIdx = idx - 1; // delta_idx_minus1 is 0 inside an SPS
@@ -226,8 +224,6 @@ function hevcVui(br, out) {
             out.sarWidth = br.bits(16);
             out.sarHeight = br.bits(16);
         }
-        else
-            out.aspectRatioIdc = idc;
     }
     if (br.bit())
         br.bit(); // overscan_info / overscan_appropriate
@@ -336,7 +332,7 @@ export function parseHevcSps(rbsp) {
         return essentials;
     const numDeltaPocs = [];
     for (let i = 0; i < numSets; i++) {
-        numDeltaPocs[i] = stRefPicSet(br, i, numSets, numDeltaPocs);
+        numDeltaPocs[i] = stRefPicSet(br, i, numDeltaPocs);
         if (br.overrun)
             return essentials;
     }
@@ -379,8 +375,6 @@ function avcVui(br, out) {
             out.sarWidth = br.bits(16);
             out.sarHeight = br.bits(16);
         }
-        else
-            out.aspectRatioIdc = idc;
     }
     if (br.bit())
         br.bit(); // overscan
@@ -669,7 +663,7 @@ const MKV_SUBTITLE_CODECS = {
     'S_KATE': 'Kate', 'S_IMAGE/BMP': 'BMP subtitles'
 };
 const EBML = {
-    SEGMENT: 0x18538067, SEEKHEAD: 0x114D9B74, INFO: 0x1549A966, TRACKS: 0x1654AE6B,
+    SEGMENT: 0x18538067, INFO: 0x1549A966, TRACKS: 0x1654AE6B,
     TIMECODE_SCALE: 0x2AD7B1, DURATION: 0x4489, MUXING_APP: 0x4D80, WRITING_APP: 0x5741,
     DATE_UTC: 0x4461, TITLE: 0x7BA9,
     TRACK_ENTRY: 0xAE, TRACK_NUMBER: 0xD7, TRACK_TYPE: 0x83, FLAG_DEFAULT: 0x88,
@@ -679,7 +673,7 @@ const EBML = {
     DISPLAY_HEIGHT: 0x54BA, COLOUR: 0x55B0, MATRIX_COEFFS: 0x55B1, BITS_PER_CHANNEL: 0x55B2,
     RANGE: 0x55B9, TRANSFER: 0x55BA, PRIMARIES: 0x55BB, MAX_CLL: 0x55BC, MAX_FALL: 0x55BD,
     MASTERING: 0x55D0,
-    AUDIO: 0xE1, SAMPLING_FREQ: 0xB5, OUT_SAMPLING_FREQ: 0x78B5, CHANNELS: 0x9F, BIT_DEPTH: 0x6264
+    AUDIO: 0xE1, SAMPLING_FREQ: 0xB5, CHANNELS: 0x9F, BIT_DEPTH: 0x6264
 };
 // EBML numbers are variable-length with a leading marker bit. `id` keeps the
 // marker (element ids are conventionally written that way); `size` strips it.
@@ -813,11 +807,9 @@ function parseMkvTrackEntry(b, start, end) {
                                     case EBML.MASTERING:
                                         t.mdcv = true;
                                         break;
-                                    default: break;
                                 }
                             });
                             break;
-                        default: break;
                     }
                 });
                 break;
@@ -833,11 +825,9 @@ function parseMkvTrackEntry(b, start, end) {
                         case EBML.BIT_DEPTH:
                             t.audioBitDepth = uintOf(b, as, ae);
                             break;
-                        default: break;
                     }
                 });
                 break;
-            default: break;
         }
     });
     return t;
@@ -927,7 +917,6 @@ export async function parseMatroskaTracks(file) {
                             out.dateUtc = new Date(Date.UTC(2001, 0, 1) + ns / 1e6);
                         break;
                     }
-                    default: break;
                 }
             });
             infoDone = true;

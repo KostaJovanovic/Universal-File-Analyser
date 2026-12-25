@@ -371,8 +371,8 @@ single plain-YAML importer record.
 `.preset`/`.mask`/`.playable`/`.lighting`/`.giparams`/`.meta`. Built in
 `unity.js`.
 
-**Notes / limits.** Files over 48MB are not processed (identification
-only, per the module's `MAX_BYTES` cap).
+**Notes / limits.** Only the first 64 MB of a file is read (`SCAN_MED` in
+`limits.js`).
 
 ### AutoCAD DWG viewer
 

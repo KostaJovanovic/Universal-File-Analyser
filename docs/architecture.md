@@ -52,11 +52,9 @@ const lazy = (p, name) => (...args) => import(p).then((m) => m[name](...args));
 Every entry in `ROUTES` wraps its renderer's exported function in `lazy(...)`,
 so the renderer module (and everything it imports - WASM loaders, vendored
 libraries) is only fetched the first time a file of that kind is analysed. The
-three heaviest domains - photo, audio, video - additionally have their dropzone
-initialisation code (`initPhoto`/`initAudio`/`initVideo`) pulled in via
-`import()` inside `boot()` (`web/assets/js/core/app.js:1060-1076`) rather than
-imported at module load, keeping them out of the page's critical module graph
-entirely until first use. Once fetched, a module is served from the browser
+three heaviest domains - photo, audio, video - are no exception: the home page
+wires its drop zone itself, and the audio module is also fetched by the first
+click on Record or Live. Once fetched, a module is served from the browser
 cache (or the service worker's precache) on subsequent uses, including
 offline.
 
@@ -94,13 +92,13 @@ The caps are grouped by kind:
 - **Decompression ceilings** (`DECOMP_OUTPUT_MAX`, `DECOMP_DICT_MAX`,
   `DECOMP_ENTRY_MAX`) - bomb protection against attacker-controlled expansion.
   **Flat, never tiered.**
-- **Scan windows** (`SCAN_SMALL`/`MED`/`LARGE`/`XL`) - how many leading bytes a
+- **Scan windows** (`SCAN_SMALL`/`MED`/`LARGE`) - how many leading bytes a
   first-N-byte text/entropy/carve scan reads.
 - **Animation** (`ANIM_PIXEL_BUDGET`) - total decoded-RGBA budget for animated
   GIF/WebP (frame-count cap on the eager path; retained cache-window size on a
   lazy frame-source). Tier-scaled.
-- **Preview/enumeration caps** (`ROW_PREVIEW`, `LIST_ENTRIES_MAX`,
-  `PREVIEW_EDGE`, `CONVERT_TIMEOUT_MS`).
+- **Preview/enumeration caps** (`LIST_ENTRIES_MAX`, `PREVIEW_EDGE`,
+  `CONVERT_TIMEOUT_MS`).
 
 `limits.js` is a statically-imported `core/*.js` module, so it is listed in
 `sw.js` `SHELL` for offline precache like every other core module.

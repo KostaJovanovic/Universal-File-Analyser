@@ -13,7 +13,7 @@ let _sqlPromise = null;
 export async function getSQL() {
     if (_sqlPromise)
         return _sqlPromise;
-    _sqlPromise = (async () => {
+    const p = _sqlPromise = (async () => {
         try {
             if (!window.initSqlJs)
                 await loadScript('assets/vendor/sqljs/sql-wasm.js');
@@ -28,7 +28,9 @@ export async function getSQL() {
             return null;
         }
     })();
-    return _sqlPromise;
+    p.then((SQL) => { if (!SQL)
+        _sqlPromise = null; }); // a failed load may be retried
+    return p;
 }
 // Open a File as a SQLite database. Returns the opened db (caller must call
 // db.close() when done) or null on any failure.

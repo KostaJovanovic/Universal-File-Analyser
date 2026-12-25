@@ -17,27 +17,35 @@
    GameObjects - effectively a lightweight scene inspector. Everything is read
    on-device; nothing is uploaded. */
 import { SCAN_MED } from '../core/limits.js';
-import { el, row, rowHelp, fmtBytes, integrityCard, errorCard, escHtml as esc } from '../core/util.js';
-const MAX_BYTES = SCAN_MED;
-// Split a Unity-YAML text into its object documents.
+import { el, row, rowHelp, fileExt, fmtBytes, integrityCard, errorCard } from '../core/util.js';
+// Split a Unity-YAML text into its object documents. The id after & can be negative.
 function splitDocs(text) {
-    const re = /^--- !u!(\d+) &(\d+)(?: stripped)?[^\n]*$/gm;
+    const re = /^--- !u!\d+ &-?\d+(?: stripped)?[^\n]*$/gm;
     const heads = [];
     let m;
     while ((m = re.exec(text)))
-        heads.push({ classId: +m[1], fileId: m[2], at: m.index, end: re.lastIndex });
+        heads.push({ at: m.index, end: re.lastIndex });
     const docs = [];
     for (let i = 0; i < heads.length; i++) {
         const h = heads[i];
         const body = text.slice(h.end, i + 1 < heads.length ? heads[i + 1].at : text.length);
         const className = (body.match(/^\s*([A-Za-z_][\w]*):/m) || [])[1] || 'Object';
-        docs.push({ classId: h.classId, fileId: h.fileId, className, body });
+        docs.push({ className, body });
     }
     return docs;
 }
 // First `key: value` in a block (value trimmed, quotes/comments left as-is).
 const field = (body, key) => { const m = body.match(new RegExp('^\\s*' + key + ':\\s*(.*)$', 'm')); return m ? m[1].trim() : ''; };
-function parseUnity(text, ext, name) {
+// How many curves a clip's `key:` list holds: the "- curve:" items between that key
+// and the next one at its level. Null when the clip has no such list.
+function curveCount(body, key) {
+    const m = new RegExp('^ *' + key + ':.*\n', 'm').exec(body);
+    if (!m)
+        return null;
+    const rest = body.slice(m.index + m[0].length), end = rest.search(/^ {0,2}\w+:/m);
+    return String(((end < 0 ? rest : rest.slice(0, end)).match(/^ *- curve:/gm) || []).length);
+}
+function parseUnity(text, ext) {
     // .meta: a single importer record, not a multi-doc object stream.
     if (ext === 'meta' || (/^fileFormatVersion:/m.test(text) && !/^--- !u!/m.test(text))) {
         const importer = (text.match(/^([A-Za-z]\w*Importer):/m) || [])[1] || (text.match(/^\s{0,2}([A-Za-z]\w+):\s*$/m) || [])[1] || '';
@@ -93,7 +101,7 @@ function typeDetail(primary, docs) {
             add('Sample rate', field(b, 'm_SampleRate') + ' fps');
             add('Legacy', field(b, 'm_Legacy') === '1' ? 'yes' : 'no');
             add('Position curves', (b.match(/m_PositionCurves:\s*\n((?:\s+- .*\n)*)/) ? 'present' : '0'));
-            add('Sprite (PPtr) curves', ((b.match(/- curve:/g) || []).length || 0) || (/m_PPtrCurves:\s*\[\]/.test(b) ? 0 : ''));
+            add('Sprite (PPtr) curves', curveCount(b, 'm_PPtrCurves'));
             add('Events', (b.match(/m_Events:\s*\n((?:\s+- .*\n)*)/) ? 'present' : '0'));
             break;
         case 'AnimatorController': {
@@ -137,20 +145,20 @@ export async function renderUnity(file, resultsEl) {
     resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading "${file.name}"…`));
     let text;
     try {
-        text = await file.slice(0, MAX_BYTES).text();
+        text = await file.slice(0, SCAN_MED).text();
     }
     catch (e) {
         resultsEl.innerHTML = '';
         resultsEl.appendChild(errorCard('Could not read this file: ' + (e && e.message)));
         return;
     }
-    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    const ext = fileExt(file.name);
     // Not Unity YAML we recognise - hand off to the generic identifier.
     if (!/^%YAML|^--- !u!|^fileFormatVersion:/m.test(text)) {
         const { renderProprietary } = await import('./proprietary.js');
         return renderProprietary(file, resultsEl);
     }
-    const data = parseUnity(text, ext, file.name);
+    const data = parseUnity(text, ext);
     resultsEl.innerHTML = '';
     // ===== .meta importer record =====
     if (data.kind === 'meta') {
@@ -264,7 +272,7 @@ function unityFormatName(ext, label) {
         mat: 'Unity material (.mat)', physicsmaterial2d: 'Unity 2D physics material (.physicsMaterial2D)',
         physicmaterial: 'Unity physics material (.physicMaterial)', overridecontroller: 'Unity Animator Override Controller',
         spriteatlas: 'Unity sprite atlas (.spriteatlas)', cubemap: 'Unity cubemap (.cubemap)',
-        lighting: 'Unity lighting settings', renderTexture: 'Unity render texture',
+        lighting: 'Unity lighting settings', rendertexture: 'Unity render texture',
     };
     return map[ext] || ('Unity ' + label.toLowerCase());
 }

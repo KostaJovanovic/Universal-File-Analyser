@@ -49,9 +49,9 @@ function pauseSynced() {
   for (const v of live()) if (!v.paused) try { v.pause(); } catch (_) {}
 }
 
-// Register a <video> as a standalone exclusive preview. Returns an unregister fn.
+// Register a <video> as a standalone exclusive preview.
 export function registerExclusiveVideo(video: HTMLMediaElement) {
-  if (!video || loners.has(video)) return () => {};
+  if (!video || loners.has(video)) return;
   loners.add(video);
   const onPlay = () => {
     // Starting the preview stops everything else - the synced group (whose natural
@@ -62,7 +62,6 @@ export function registerExclusiveVideo(video: HTMLMediaElement) {
   const onGone = () => { loners.delete(video); video.removeEventListener('play', onPlay); };
   video.addEventListener('play', onPlay);
   video.addEventListener('emptied', onGone);
-  return onGone;
 }
 
 // --- decode only what is on screen ------------------------------------------
@@ -181,9 +180,9 @@ function pushTime(target: HTMLMediaElement, t: number) {
 }
 
 // Register a <video> so it stays in sync with every other registered player.
-// Returns an unregister function. Safe to call more than once per element.
+// Safe to call more than once per element.
 export function registerSyncedVideo(video: HTMLMediaElement) {
-  if (!video || players.has(video)) return () => {};
+  if (!video || players.has(video)) return;
   live();                       // prune stale entries from previous analyses
   players.add(video);
   watch(video);                 // track whether it is on screen (see above)
@@ -223,6 +222,4 @@ export function registerSyncedVideo(video: HTMLMediaElement) {
   video.addEventListener('timeupdate', () => { if (audioOwner === video && !video.paused) shadow(video.currentTime, true); });
   video.addEventListener('ended', () => { if (audioOwner === video) shadow(video.currentTime, false); });
   video.addEventListener('emptied', () => { unwatch(video); players.delete(video); if (audioOwner === video) audioOwner = null; });
-
-  return () => { unwatch(video); players.delete(video); if (audioOwner === video) audioOwner = null; };
 }

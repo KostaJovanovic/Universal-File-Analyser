@@ -3,7 +3,7 @@
    time span, and plots the geometry on a Leaflet/OpenStreetMap map (lazy-loaded,
    same as the photo GPS map). */
 
-import { el, row, rowHelp, h3help, errorCard, fmtBytes, loadCss, loadScript } from '../core/util.js';
+import { el, row, rowHelp, h3help, errorCard, fileExt, fmtBytes, loadCss, loadScript } from '../core/util.js';
 import { GEO_HEAT_POINTS, GEO_PACE_RUNS } from '../core/limits.js';
 
 const LEAFLET_CSS = 'assets/vendor/leaflet/leaflet.css';
@@ -22,7 +22,8 @@ function fmtDist(m: number) {
 }
 function fmtDuration(sec: number) {
   if (!isFinite(sec) || sec <= 0) return '-';
-  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.round(sec % 60);
+  sec = Math.round(sec);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
   return h > 0 ? h + 'h ' + m + 'm' : (m > 0 ? m + 'm ' + s + 's' : s + 's');
 }
 
@@ -326,7 +327,7 @@ function parseGpx(xml: Document) {
       if (eNode) ele(g, eVal);
       const tNode = pt.querySelector('time'); const tMs = tNode ? Date.parse(tNode.textContent!) : NaN;
       if (tNode) tstamp(g, tNode.textContent!);
-      detail.push({ lat, lon, ele: eVal, time: isNaN(tMs) ? NaN : tMs,
+      detail.push({ lat, lon, ele: eVal, time: tMs,
         hr: extVal(pt, 'hr'), cad: extVal(pt, 'cad'), temp: extVal(pt, 'atemp') });
     }
     if (detail.length) g.tracks.push(detail);
@@ -444,7 +445,7 @@ export async function renderGeo(file: File, resultsEl: HTMLElement) {
   try { text = await file.text(); }
   catch (e) { resultsEl.appendChild(errorCard('Could not read this file.')); return; }
 
-  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const ext = fileExt(file.name);
   let format, g;
   try {
     if (ext === 'geojson' || (/^\s*[{[]/.test(text) && ext !== 'gpx' && ext !== 'kml')) {
@@ -500,7 +501,7 @@ export async function renderGeo(file: File, resultsEl: HTMLElement) {
   // ---- Track stats (ascent/descent, moving time/pace, sensors) ----
   let ts = null;
   try {
-    if (g.tracks && g.tracks.length) {
+    if (g.tracks.length) {
       ts = trackStats(g.tracks);
       if (ts.ascent >= 1 || ts.descent >= 1) {
         tbl.appendChild(rowHelp('Total ascent', Math.round(ts.ascent) + ' m',
@@ -514,9 +515,8 @@ export async function renderGeo(file: File, resultsEl: HTMLElement) {
           const speed = (ts.movingDist / 1000) / (ts.movingTime / 3600);   // km/h
           tbl.appendChild(row('Average speed', speed.toFixed(1) + ' km/h'));
           if (speed > 0) {
-            const paceSec = (ts.movingTime / 60) / (ts.movingDist / 1000);   // min/km
-            const pm = Math.floor(paceSec), psec = Math.round((paceSec - pm) * 60);
-            tbl.appendChild(row('Average pace', pm + ':' + String(psec).padStart(2, '0') + ' /km'));
+            const pace = Math.round(ts.movingTime / (ts.movingDist / 1000));   // seconds per km
+            tbl.appendChild(row('Average pace', Math.floor(pace / 60) + ':' + String(pace % 60).padStart(2, '0') + ' /km'));
           }
         }
       }
@@ -546,7 +546,7 @@ export async function renderGeo(file: File, resultsEl: HTMLElement) {
 
   // ---- GeoJSON / KML properties card ----
   try {
-    if (g.features && g.features.length) {
+    if (g.features.length) {
       const propCard = el('div', { class: 'anr-card' });
       const [ph, phelp] = h3help('Properties', 'The extra labels and values attached to each map feature in the file (stored as feature.properties in GeoJSON, or ExtendedData in KML). For just a few features, each is listed on its own; for many, Analyser shows the full set of label names and how often each is used.');
       propCard.appendChild(ph); propCard.appendChild(phelp);
@@ -554,14 +554,14 @@ export async function renderGeo(file: File, resultsEl: HTMLElement) {
       if (g.features.length <= 20) {
         // Name each feature; fall back to a compact key=value preview of props.
         g.features.forEach((f, i) => {
-          const keys = Object.keys(f.props || {});
+          const keys = Object.keys(f.props);
           const preview = keys.slice(0, 4).map((k) => k + '=' + String(f.props[k])).join(', ');
           ptbl.appendChild(row(f.name || ('Feature ' + (i + 1)), keys.length ? preview + (keys.length > 4 ? ' …' : '') : '-'));
         });
       } else {
         // Union of keys + count of features carrying each.
-        const counts: Record<string, number> = {};
-        g.features.forEach((f) => Object.keys(f.props || {}).forEach((k) => { counts[k] = (counts[k] || 0) + 1; }));
+        const counts: Record<string, number> = Object.create(null);   // a label may be "constructor"
+        g.features.forEach((f) => Object.keys(f.props).forEach((k) => { counts[k] = (counts[k] || 0) + 1; }));
         ptbl.appendChild(rowHelp('Features', g.features.length.toLocaleString(), 'In GeoJSON, a feature is one item on the map - a single shape (a point, line or area) together with the labels and values attached to it. This is how many the file holds.'));
         Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 40)
           .forEach(([k, v]) => ptbl.appendChild(row(k, v.toLocaleString() + ' features')));

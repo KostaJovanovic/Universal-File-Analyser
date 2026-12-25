@@ -1286,11 +1286,10 @@ if (!app.requestSingleInstanceLock()) {
       }
 
       if (r.proxy) {
-        // API_ORIGIN in src/core/util.ts is '' (same origin), and the Worker
-        // sets no CORS headers - so a renderer fetch straight to the site would
-        // fail. Forwarding from here sidesteps CORS entirely and leaves
-        // util.ts, history.ts, stats-page.ts, leaderboard.ts and the Worker
-        // untouched.
+        // The app calls /api/* on its own origin, and the Worker sets no CORS
+        // headers - so a renderer fetch straight to the site would fail.
+        // Forwarding from here sidesteps CORS entirely and leaves history.ts,
+        // stats-page.ts, leaderboard.ts and the Worker untouched.
         // Only what the stats API reads is forwarded: the content type (the
         // Worker requires JSON) and a fixed user agent. Cookies, the page's
         // origin and anything else a page could set stay here, and the body is

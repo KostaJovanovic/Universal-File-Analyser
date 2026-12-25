@@ -11,32 +11,30 @@
      survived, so a truncated PNG yields its top rows instead of nothing.
    - Carving: scan a blob / wrong-extension file / disk fragment for embedded image
      signatures (JPEG, PNG, GIF, WebP, BMP) and pull each one out.
-   - RAW / HEIF detection routes to the existing preview-extraction / ISOBMFF paths.
+   - HEIF / AVIF: clamp the media-data box a truncated file overruns, so a tolerant
+     decoder still opens the tiles that survived.
 
-   Pure helpers (no DOM): they take a Uint8Array, or a reader(start,end) ->
-   Promise<Uint8Array> for the carve, so the same code runs under a Node test
-   harness exactly as video-recover.js does. */
+   Pure helpers (no DOM): they take a Uint8Array. */
 
 import { SALVAGE_MAX_PIXELS } from '../core/limits.js';
+import { matchMagic, findBytes, inflate } from '../core/binutil.js';
+import { STD_HUFFMAN } from './jpeg-salvage.js';
 
 // ---------------------------------------------------------------- format sniff
 
 const PNG_SIG = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
-function eq(bytes: ArrayLike<number>, off: number, sig: ArrayLike<number>) {
-  for (let i = 0; i < sig.length; i++) if (bytes[off + i] !== sig[i]) return false;
-  return true;
-}
 function u16be(b: Uint8Array, p: number) { return (b[p] << 8) | b[p + 1]; }
 function u32be(b: Uint8Array, p: number) { return ((b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]) >>> 0; }
 function u32le(b: Uint8Array, p: number) { return (b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)) >>> 0; }
+// Not binutil's ascii(): this one keeps NULs, which 'Exif\0\0' needs.
 function ascii(b: Uint8Array, p: number, n: number) { let s = ''; for (let i = 0; i < n; i++) s += String.fromCharCode(b[p + i]); return s; }
 
 // Identify the image format from a header sample. Returns a short tag or null.
 export function sniffImageFormat(bytes: Uint8Array|null) {
   if (!bytes || bytes.length < 12) return null;
   if (bytes[0] === 0xFF && bytes[1] === 0xD8) return 'jpeg';
-  if (eq(bytes, 0, PNG_SIG)) return 'png';
+  if (matchMagic(bytes, PNG_SIG)) return 'png';
   if (ascii(bytes, 0, 3) === 'GIF') return 'gif';
   if (ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 4) === 'WEBP') return 'webp';
   if (bytes[0] === 0x42 && bytes[1] === 0x4D) return 'bmp';
@@ -70,7 +68,7 @@ export function scanJpeg(bytes: Uint8Array, start = 0) {
   if (start + 2 > n || bytes[start] !== 0xFF || bytes[start + 1] !== 0xD8) return null;
   // eoiAt is only set once the end-of-image marker is actually found.
   const out: { [k: string]: any; eoiAt?: number } =
-    { soi: start, segments: [], sof: null, dqt: 0, dht: 0, dri: null, sosAt: -1, scanStart: -1, scanEnd: n, hasEOI: false, progressive: false, truncated: false };
+    { soi: start, segments: [], sof: null, dqt: 0, dht: 0, sosAt: -1, scanStart: -1, scanEnd: n, hasEOI: false, progressive: false, truncated: false };
   let p = start + 2;
   while (p + 1 < n) {
     if (bytes[p] !== 0xFF) { out.truncated = true; break; }       // lost marker sync
@@ -98,7 +96,6 @@ export function scanJpeg(bytes: Uint8Array, start = 0) {
       }
     } else if (marker === 0xDB) out.dqt++;
     else if (marker === 0xC4) out.dht++;
-    else if (marker === 0xDD) out.dri = u16be(bytes, segStart + 2);
     out.segments.push({ marker, off: p - 2, len: len + 2 });
     out.headerEnd = segEnd;
 
@@ -129,19 +126,17 @@ export function scanJpeg(bytes: Uint8Array, start = 0) {
 // mis-typed file), and append the EOI a truncated file lacks. Returns the repaired
 // bytes, the actions taken, and flags describing what's still wrong (a damaged
 // header that needs a reference photo's tables). Does not re-encode pixels.
-export function repairJpeg(bytes: Uint8Array, opts: any = {}) {
+export function repairJpeg(bytes: Uint8Array) {
   const actions: string[] = [];
   let soi = (bytes[0] === 0xFF && bytes[1] === 0xD8) ? 0 : -1;
-  if (soi < 0) { soi = findBytesIn(bytes, [0xFF, 0xD8, 0xFF], 0); if (soi >= 0) actions.push('Dropped ' + soi + ' junk byte(s) before the JPEG start'); }
+  if (soi < 0) { soi = findBytes(bytes, [0xFF, 0xD8, 0xFF]); if (soi >= 0) actions.push('Dropped ' + soi + ' junk byte(s) before the JPEG start'); }
   if (soi < 0) return { data: null, actions, ok: false, reason: 'no JPEG start marker (FFD8) found' };
 
   let data = soi > 0 ? bytes.subarray(soi) : bytes;
   const scan = scanJpeg(data, 0);
   const info = scan ? {
-    width: scan.sof && scan.sof.width, height: scan.sof && scan.sof.height,
-    components: scan.sof && scan.sof.components, progressive: scan.progressive,
+    progressive: scan.progressive,
     hasDQT: scan.dqt > 0, hasDHT: scan.dht > 0, hasSOF: !!scan.sof, hasSOS: scan.sosAt >= 0,
-    restartInterval: scan.dri, truncated: scan.truncated, hasEOI: scan.hasEOI,
   } : null;
 
   // Trim anything past a real EOI (trailing junk from carving); otherwise append one.
@@ -170,7 +165,7 @@ export function repairJpeg(bytes: Uint8Array, opts: any = {}) {
 
   const needsHeader = !info || !info.hasDQT || !hasDHT || !info.hasSOF;
   return {
-    data: data.slice ? data.slice() : data, actions, ok: !!(info && info.hasSOS),
+    data: data.slice(), actions, ok: !!(info && info.hasSOS),
     info, needsReference: needsHeader && !!(info && info.hasSOS),
     reason: (info && info.hasSOS) ? null : 'no scan (SOS) data to recover',
   };
@@ -191,7 +186,7 @@ function isEssentialHeaderMarker(m: number) {
 // rebuilt. Returns the raw segment bytes (with their FFxx markers) in canonical
 // order, or null.
 export function extractJpegTables(bytes: Uint8Array) {
-  const scan = scanJpeg(bytes, bytes[0] === 0xFF ? 0 : Math.max(0, findBytesIn(bytes, [0xFF, 0xD8, 0xFF], 0)));
+  const scan = scanJpeg(bytes, bytes[0] === 0xFF ? 0 : Math.max(0, findBytes(bytes, [0xFF, 0xD8, 0xFF])));
   if (!scan || !scan.sof) return null;
   const wanted = [];
   for (const s of scan.segments) {
@@ -206,7 +201,7 @@ export function extractJpegTables(bytes: Uint8Array) {
 // scan data. Used when the header is corrupt but the entropy-coded scan survives.
 // Produces SOI + reference header segments + broken SOS-onward (+ EOI).
 export function spliceJpegHeader(brokenBytes: Uint8Array, refTables: { segments: Uint8Array[] }) {
-  const scan = scanJpeg(brokenBytes, brokenBytes[0] === 0xFF ? 0 : Math.max(0, findBytesIn(brokenBytes, [0xFF, 0xD8], 0)));
+  const scan = scanJpeg(brokenBytes, brokenBytes[0] === 0xFF ? 0 : Math.max(0, findBytes(brokenBytes, [0xFF, 0xD8])));
   if (!scan || scan.sosAt < 0) return null;     // need a locatable scan
   const sosOnward = brokenBytes.subarray(scan.sosAt, scan.hasEOI && scan.eoiAt != null ? scan.eoiAt + 2 : brokenBytes.length);
   const parts: Uint8Array[] = [new Uint8Array([0xFF, 0xD8])];
@@ -230,7 +225,7 @@ export function looksLikeHeaderlessJpegScan(bytes: Uint8Array) {
   const n = bytes.length;
   if (n < 4096) return false;
   if (bytes[0] === 0xFF && bytes[1] === 0xD8) return false;   // has an SOI - normal repair path
-  if (findBytesIn(bytes, [0xFF, 0xD8, 0xFF], 0) >= 0) return false;   // a real header exists somewhere
+  if (findBytes(bytes, [0xFF, 0xD8, 0xFF]) >= 0) return false;  // a real header exists somewhere
   let ff = 0, esc = 0;
   for (let i = 0; i < n - 1; i++) {
     if (bytes[i] !== 0xFF) continue;
@@ -250,7 +245,7 @@ export function looksLikeHeaderlessJpegScan(bytes: Uint8Array) {
 // the lost header's DQT/DHT/SOF/SOS (same camera, resolution and mode); how much
 // of the picture is intact depends on how much scan data was lost with the header.
 export function rebuildHeaderlessJpeg(scanBytes: Uint8Array, refBytes: Uint8Array) {
-  const soi = (refBytes[0] === 0xFF && refBytes[1] === 0xD8) ? 0 : findBytesIn(refBytes, [0xFF, 0xD8, 0xFF], 0);
+  const soi = (refBytes[0] === 0xFF && refBytes[1] === 0xD8) ? 0 : findBytes(refBytes, [0xFF, 0xD8, 0xFF]);
   if (soi < 0) return null;
   const rs = scanJpeg(refBytes, soi);
   if (!rs || rs.sosAt < 0 || rs.scanStart < 0) return null;
@@ -281,21 +276,10 @@ export function rebuildHeaderlessJpeg(scanBytes: Uint8Array, refBytes: Uint8Arra
 // quantisation table, a frame header and an entropy scan but NO Huffman table - so
 // no browser can decode it and it renders blank. Re-inserting these fixed tables
 // makes such a frame decode again. Built once, as four DHT segments.
-const STD_HUFFMAN_TABLES = (() => {
-  const seg = (tcth: number, counts: number[], values: number[]) => {
-    const len = 3 + counts.length + values.length;          // Tc/Th + 16 counts + values
-    return [0xFF, 0xC4, (len >> 8) & 0xFF, len & 0xFF, tcth, ...counts, ...values];
-  };
-  const DC_VALUES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-  const AC_LUMA = [1,2,3,0,4,17,5,18,33,49,65,6,19,81,97,7,34,113,20,50,129,145,161,8,35,66,177,193,21,82,209,240,36,51,98,114,130,9,10,22,23,24,25,26,37,38,39,40,41,42,52,53,54,55,56,57,58,67,68,69,70,71,72,73,74,83,84,85,86,87,88,89,90,99,100,101,102,103,104,105,106,115,116,117,118,119,120,121,122,131,132,133,134,135,136,137,138,146,147,148,149,150,151,152,153,154,162,163,164,165,166,167,168,169,170,178,179,180,181,182,183,184,185,186,194,195,196,197,198,199,200,201,202,210,211,212,213,214,215,216,217,218,225,226,227,228,229,230,231,232,233,234,241,242,243,244,245,246,247,248,249,250];
-  const AC_CHROMA = [0,1,2,3,17,4,5,33,49,6,18,65,81,7,97,113,19,34,50,129,8,20,66,145,161,177,193,9,35,51,82,240,21,98,114,209,10,22,36,52,225,37,241,23,24,25,26,38,39,40,41,42,53,54,55,56,57,58,67,68,69,70,71,72,73,74,83,84,85,86,87,88,89,90,99,100,101,102,103,104,105,106,115,116,117,118,119,120,121,122,130,131,132,133,134,135,136,137,138,146,147,148,149,150,151,152,153,154,162,163,164,165,166,167,168,169,170,178,179,180,181,182,183,184,185,186,194,195,196,197,198,199,200,201,202,210,211,212,213,214,215,216,217,218,226,227,228,229,230,231,232,233,234,242,243,244,245,246,247,248,249,250];
-  return new Uint8Array([
-    ...seg(0x00, [0,1,5,1,1,1,1,1,1,0,0,0,0,0,0,0], DC_VALUES),         // DC luma
-    ...seg(0x01, [0,3,1,1,1,1,1,1,1,1,1,0,0,0,0,0], DC_VALUES),         // DC chroma
-    ...seg(0x10, [0,2,1,3,3,2,4,3,5,5,4,4,0,0,1,0x7d], AC_LUMA),        // AC luma
-    ...seg(0x11, [0,2,1,2,4,4,3,4,7,5,4,4,0,1,2,0x77], AC_CHROMA),      // AC chroma
-  ]);
-})();
+const STD_HUFFMAN_TABLES = new Uint8Array(STD_HUFFMAN.flatMap(({ tcth, counts, values }) => {
+  const len = 3 + counts.length + values.length;            // Tc/Th + 16 counts + values
+  return [0xFF, 0xC4, (len >> 8) & 0xFF, len & 0xFF, tcth, ...counts, ...values];
+}));
 
 // If `bytes` is a JPEG that has an entropy scan (SOS) but no Huffman tables (DHT) -
 // the Motion-JPEG frame case, see STD_HUFFMAN_TABLES - return a copy with the
@@ -319,11 +303,9 @@ export function ensureJpegHuffman(bytes: Uint8Array|null) {
 interface PngScan {
   ihdr: { width: number; height: number; bitDepth: number; colorType: number; interlace: number } | null;
   idat: Uint8Array[];
-  idatBytes: number;
   hasIEND: boolean;
   plte: Uint8Array | null;
   trns: Uint8Array | null;
-  crcErrors: number;
   truncated: boolean;
 }
 
@@ -331,18 +313,18 @@ interface PngScan {
 
 const PNG_BPP: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };   // channels by colour type (at 8-bit)
 
-// Walk a PNG's chunks. Returns IHDR geometry, the concatenated IDAT payload, the
-// palette/transparency for indexed images, IEND presence, and any CRC mismatches.
+// Walk a PNG's chunks. Returns IHDR geometry, the IDAT payloads, the
+// palette/transparency for indexed images, and IEND presence. CRCs are not checked.
 export function scanPng(bytes: Uint8Array) {
-  if (!eq(bytes, 0, PNG_SIG)) return null;
-  const out: PngScan = { ihdr: null, idat: [], idatBytes: 0, hasIEND: false, plte: null, trns: null, crcErrors: 0, truncated: false };
+  if (!matchMagic(bytes, PNG_SIG)) return null;
+  const out: PngScan = { ihdr: null, idat: [], hasIEND: false, plte: null, trns: null, truncated: false };
   let p = 8;
   const n = bytes.length;
   while (p + 8 <= n) {
     const len = u32be(bytes, p);
     const type = ascii(bytes, p + 4, 4);
     const dataStart = p + 8;
-    if (dataStart + len + 4 > n) { out.truncated = true; if (type === 'IDAT' && dataStart < n) { out.idat.push(bytes.subarray(dataStart, n)); out.idatBytes += n - dataStart; } break; }
+    if (dataStart + len + 4 > n) { out.truncated = true; if (type === 'IDAT' && dataStart < n) out.idat.push(bytes.subarray(dataStart, n)); break; }
     if (type === 'IHDR') {
       out.ihdr = {
         width: u32be(bytes, dataStart), height: u32be(bytes, dataStart + 4),
@@ -351,40 +333,11 @@ export function scanPng(bytes: Uint8Array) {
       };
     } else if (type === 'PLTE') out.plte = bytes.subarray(dataStart, dataStart + len);
     else if (type === 'tRNS') out.trns = bytes.subarray(dataStart, dataStart + len);
-    else if (type === 'IDAT') { out.idat.push(bytes.subarray(dataStart, dataStart + len)); out.idatBytes += len; }
+    else if (type === 'IDAT') out.idat.push(bytes.subarray(dataStart, dataStart + len));
     else if (type === 'IEND') { out.hasIEND = true; break; }
     p = dataStart + len + 4;     // skip data + 4-byte CRC
   }
   return out;
-}
-
-// Inflate (zlib) bytes, returning whatever decompressed before any error - so a
-// truncated IDAT stream still yields its leading scanlines. Uses the platform
-// DecompressionStream (browser + Node 18+). Output stops at `maxOut` bytes (the
-// caller's exact expected size), so a small deflate bomb can't balloon the tab.
-async function inflatePartial(chunks: Uint8Array[], maxOut: number) {
-  let blobBytes = 0; for (const c of chunks) blobBytes += c.length;
-  const input = new Uint8Array(blobBytes); let o = 0;
-  for (const c of chunks) { input.set(c, o); o += c.length; }
-  const tryFormat = async (fmt: CompressionFormat) => {
-    const ds = new DecompressionStream(fmt);
-    const writer = ds.writable.getWriter();
-    const reader = ds.readable.getReader();
-    const got: Uint8Array[] = [];
-    let have = 0;
-    const pump = (async () => { try { for (;;) { const { done, value } = await reader.read(); if (done) break; if (!value) continue;
-      if (have + value.length >= maxOut) { got.push(value.subarray(0, maxOut - have)); have = maxOut; try { await reader.cancel(); } catch (_) {} break; }
-      got.push(value); have += value.length; } } catch (_) { /* keep what we got */ } })();
-    try { await writer.write(input); await writer.close(); } catch (_) { /* truncated tail, or cancelled at the cap */ }
-    try { await pump; } catch (_) {}
-    let total = 0; for (const g of got) total += g.length;
-    const res = new Uint8Array(total); let q = 0; for (const g of got) { res.set(g, q); q += g.length; }
-    return res;
-  };
-  // PNG is zlib ('deflate'); fall back to raw deflate just in case.
-  let res = await tryFormat('deflate');
-  if (!res.length) { try { res = await tryFormat('deflate-raw'); } catch (_) {} }
-  return res;
 }
 
 // Decode as many scanlines of a (possibly truncated) PNG as survive, into RGBA.
@@ -400,8 +353,12 @@ export async function decodePngPartial(bytes: Uint8Array) {
   // canvas whose RGBA buffer alone would take the tab down.
   if (!width || !height || width * height > SALVAGE_MAX_PIXELS) return null;
   const stride = width * channels;
-  const raw = await inflatePartial(scan.idat, (stride + 1) * height);
-  if (!raw.length) return null;
+  // `partial`: a truncated stream still yields its leading scanlines. PNG is zlib
+  // ('deflate'); fall back to raw deflate just in case. One buffer, not a Blob part
+  // per chunk: many small parts lose the last rows when the stream ends early.
+  const idat = new Uint8Array(await new Blob(scan.idat as BlobPart[]).arrayBuffer()), size = (stride + 1) * height;
+  const raw = (await inflate(idat, 'deflate', size, { partial: true })) || (await inflate(idat, 'deflate-raw', size, { partial: true }));
+  if (!raw || !raw.length) return null;
   // Each scanline is 1 filter byte + stride data bytes.
   const rowsAvail = Math.floor(raw.length / (stride + 1));
   const rows = Math.min(rowsAvail, height);
@@ -409,7 +366,6 @@ export async function decodePngPartial(bytes: Uint8Array) {
   const cur = new Uint8Array(stride);
   const prev = new Uint8Array(stride);
   const paeth = (a: number, b: number, c: number) => { const pp = a + b - c, pa = Math.abs(pp - a), pb = Math.abs(pp - b), pc = Math.abs(pp - c); return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c); };
-  prev.fill(0);
   for (let y = 0; y < rows; y++) {
     const base = y * (stride + 1);
     const ft = raw[base];
@@ -434,6 +390,7 @@ export async function decodePngPartial(bytes: Uint8Array) {
       const o = (y * width + xpx) * 4;
       if (colorType === 2) { rgba[o] = cur[xpx * 3]; rgba[o + 1] = cur[xpx * 3 + 1]; rgba[o + 2] = cur[xpx * 3 + 2]; rgba[o + 3] = 255; }
       else if (colorType === 6) { rgba[o] = cur[xpx * 4]; rgba[o + 1] = cur[xpx * 4 + 1]; rgba[o + 2] = cur[xpx * 4 + 2]; rgba[o + 3] = cur[xpx * 4 + 3]; }
+      else if (colorType === 4) { const g = cur[xpx * 2]; rgba[o] = g; rgba[o + 1] = g; rgba[o + 2] = g; rgba[o + 3] = cur[xpx * 2 + 1]; }
       else if (colorType === 0) { const g = cur[xpx]; rgba[o] = g; rgba[o + 1] = g; rgba[o + 2] = g; rgba[o + 3] = 255; }
       else if (colorType === 3) { const idx = cur[xpx]; const pl = scan.plte; rgba[o] = pl ? pl[idx * 3] : 0; rgba[o + 1] = pl ? pl[idx * 3 + 1] : 0; rgba[o + 2] = pl ? pl[idx * 3 + 2] : 0; rgba[o + 3] = (scan.trns && idx < scan.trns.length) ? scan.trns[idx] : 255; }
     }
@@ -447,34 +404,23 @@ export async function decodePngPartial(bytes: Uint8Array) {
 // with decodePngPartial. Returns repaired bytes + actions.
 export function repairPng(bytes: Uint8Array) {
   const actions: string[] = [];
-  if (!eq(bytes, 0, PNG_SIG)) {
-    const at = findBytesIn(bytes, PNG_SIG, 0);
+  if (!matchMagic(bytes, PNG_SIG)) {
+    const at = findBytes(bytes, PNG_SIG);
     if (at < 0) return { data: null, actions, ok: false, reason: 'no PNG signature found' };
     bytes = bytes.subarray(at); actions.push('Dropped ' + at + ' junk byte(s) before the PNG signature');
   }
   const scan = scanPng(bytes);
   if (!scan || !scan.ihdr) return { data: null, actions, ok: false, reason: 'no IHDR' };
-  if (scan.hasIEND) return { data: bytes.slice(), actions, ok: true, info: scan.ihdr, truncated: false };
+  if (scan.hasIEND) return { data: bytes.slice(), actions, ok: true };
   // Append an IEND chunk so decoders treat the stream as complete.
   const iend = new Uint8Array([0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]);
   const out = new Uint8Array(bytes.length + iend.length);
   out.set(bytes, 0); out.set(iend, bytes.length);
   actions.push('Appended the missing IEND chunk (truncated file)');
-  return { data: out, actions, ok: true, info: scan.ihdr, truncated: scan.truncated, needsPartialDecode: true };
+  return { data: out, actions, ok: true };
 }
 
 // ---------------------------------------------------------------- carving
-
-function findBytesIn(hay: ArrayLike<number>, needle: ArrayLike<number>, from: number) {
-  const n0 = needle[0], L = needle.length, end = hay.length - L;
-  for (let i = from; i <= end; i++) {
-    if (hay[i] !== n0) continue;
-    let ok = true;
-    for (let k = 1; k < L; k++) if (hay[i + k] !== needle[k]) { ok = false; break; }
-    if (ok) return i;
-  }
-  return -1;
-}
 
 // Carve every embedded image out of a blob / fragment / mis-typed file by scanning
 // for format signatures and measuring each image's real extent (JPEG via the marker
@@ -515,7 +461,7 @@ export function carveImages(bytes: Uint8Array, opts: any = {}) {
       }
     }
     // PNG
-    if (eq(bytes, i, PNG_SIG)) {
+    if (matchMagic(bytes, PNG_SIG, i)) {
       const scan = scanPng(bytes.subarray(i));
       if (scan && scan.ihdr) {
         // Walk to IEND (or EOF) for the extent.
@@ -560,18 +506,17 @@ export function carveImages(bytes: Uint8Array, opts: any = {}) {
 export function diagnoseHeif(bytes: Uint8Array) {
   if (ascii(bytes, 4, 4) !== 'ftyp') return null;
   const n = bytes.length;
-  let p = 0, mdat = null, hasMeta = false;
+  let p = 0, mdat = null;
   for (let guard = 0; guard < 256 && p + 8 <= n; guard++) {
     let size = u32be(bytes, p); const type = ascii(bytes, p + 4, 4); let hs = 8;
     if (size === 1) { size = u32be(bytes, p + 8) * 0x100000000 + u32be(bytes, p + 12); hs = 16; }
     else if (size === 0) size = n - p;
     if (size < 8) break;
-    if (type === 'meta') hasMeta = true;
-    if (type === 'mdat') mdat = { start: p + hs, declaredEnd: p + size };
+    if (type === 'mdat') mdat = { at: p, hs, declaredEnd: p + size };
     p += size;
   }
   const truncated = !!(mdat && mdat.declaredEnd > n);
-  return { format: sniffImageFormat(bytes), hasMeta, mdat, truncated, missingBytes: mdat ? Math.max(0, mdat.declaredEnd - n) : 0 };
+  return { mdat, truncated, missingBytes: mdat ? Math.max(0, mdat.declaredEnd - n) : 0 };
 }
 
 // Repair a truncated HEIF/HEIC/AVIF container so a tolerant decoder (libheif /
@@ -583,16 +528,9 @@ export function diagnoseHeif(bytes: Uint8Array) {
 export function repairHeifContainer(bytes: Uint8Array) {
   const actions: string[] = [];
   const n = bytes.length;
-  let p = 0, mdatAt = -1, hs = 8, declaredEnd = 0;
-  for (let g = 0; g < 256 && p + 8 <= n; g++) {
-    let size = u32be(bytes, p); const type = ascii(bytes, p + 4, 4); let h = 8;
-    if (size === 1) { size = u32be(bytes, p + 8) * 0x100000000 + u32be(bytes, p + 12); h = 16; }
-    else if (size === 0) size = n - p;
-    if (type === 'mdat') { mdatAt = p; hs = h; declaredEnd = p + size; break; }
-    if (size < 8) break;
-    p += size;
-  }
-  if (mdatAt < 0 || declaredEnd <= n) return { data: bytes.slice(), actions, truncated: false };
+  const h = diagnoseHeif(bytes);
+  if (!h || !h.mdat || !h.truncated) return { data: bytes.slice(), actions, truncated: false };
+  const { at: mdatAt, hs } = h.mdat;
   const out = bytes.slice();
   const actual = n - mdatAt;
   if (hs === 16) {
@@ -603,7 +541,7 @@ export function repairHeifContainer(bytes: Uint8Array) {
     out[mdatAt] = (actual >>> 24) & 0xFF; out[mdatAt + 1] = (actual >>> 16) & 0xFF; out[mdatAt + 2] = (actual >>> 8) & 0xFF; out[mdatAt + 3] = actual & 0xFF;
   }
   actions.push('Clamped the truncated media-data box to the file length');
-  return { data: out, actions, truncated: true, missingBytes: declaredEnd - n };
+  return { data: out, actions, truncated: true };
 }
 
 // ---------------------------------------------------------------- diagnosis
@@ -612,42 +550,38 @@ export function repairHeifContainer(bytes: Uint8Array) {
 // to decide whether to offer salvage and what to tell the user.
 export function diagnoseImage(bytes: Uint8Array) {
   const format = sniffImageFormat(bytes);
-  const issues: { code: string; msg: string }[] = [];
+  const issues: { msg: string }[] = [];
   if (!format) {
     // A JPEG whose header is gone entirely, leaving only entropy-coded scan data:
     // not carveable (no signature to carve) but rebuildable from a reference header.
     if (looksLikeHeaderlessJpegScan(bytes)) {
       return { format: 'jpeg', headerless: true, healthy: false,
-        issues: [{ code: 'jpeg-noheader', msg: 'the JPEG header is missing - only the compressed image data survives, so a reference photo from the same camera is needed to rebuild it' }] };
+        issues: [{ msg: 'the JPEG header is missing - only the compressed image data survives, so a reference photo from the same camera is needed to rebuild it' }] };
     }
-    const carved = carveImages(bytes, { max: 8 });
-    return { format: null, healthy: false, carved, issues: carved.length ? [{ code: 'embedded', msg: carved.length + ' embedded image(s) found in unrecognised data' }] : [{ code: 'unknown', msg: 'no recognised image signature' }] };
+    // One hit is enough to offer salvage, which then carves everything.
+    const hasCarves = carveImages(bytes, { max: 1 }).length > 0;
+    return { format: null, healthy: false, hasCarves, issues: [{ msg: hasCarves ? 'embedded image(s) found in unrecognised data' : 'no recognised image signature' }] };
   }
   if (format === 'jpeg') {
-    const scan = scanJpeg(bytes, 0) || scanJpeg(bytes, Math.max(0, findBytesIn(bytes, [0xFF, 0xD8, 0xFF], 0)));
-    if (!scan) issues.push({ code: 'jpeg-nosoi', msg: 'JPEG start marker not found at the head' });
+    const scan = scanJpeg(bytes, 0) || scanJpeg(bytes, Math.max(0, findBytes(bytes, [0xFF, 0xD8, 0xFF])));
+    if (!scan) issues.push({ msg: 'JPEG start marker not found at the head' });
     else {
-      if (!scan.hasEOI) issues.push({ code: 'jpeg-noeoi', msg: 'no end-of-image marker - file is truncated' });
-      if (!scan.dqt) issues.push({ code: 'jpeg-nodqt', msg: 'quantisation tables (DQT) missing - header damaged' });
-      if (!scan.dht) issues.push({ code: 'jpeg-nodht', msg: 'Huffman tables (DHT) missing - header damaged' });
-      if (!scan.sof) issues.push({ code: 'jpeg-nosof', msg: 'frame header (SOF) missing - dimensions unknown' });
-      if (scan.truncated) issues.push({ code: 'jpeg-trunc', msg: 'marker stream ends early - file is truncated' });
+      if (!scan.hasEOI) issues.push({ msg: 'no end-of-image marker - file is truncated' });
+      if (!scan.dqt) issues.push({ msg: 'quantisation tables (DQT) missing - header damaged' });
+      if (!scan.dht) issues.push({ msg: 'Huffman tables (DHT) missing - header damaged' });
+      if (!scan.sof) issues.push({ msg: 'frame header (SOF) missing - dimensions unknown' });
+      if (scan.truncated) issues.push({ msg: 'marker stream ends early - file is truncated' });
     }
-    return { format, healthy: issues.length === 0, issues, jpeg: scan };
-  }
-  if (format === 'png') {
+  } else if (format === 'png') {
     const scan = scanPng(bytes);
-    if (!scan || !scan.ihdr) issues.push({ code: 'png-noihdr', msg: 'IHDR header chunk missing or unreadable' });
+    if (!scan || !scan.ihdr) issues.push({ msg: 'IHDR header chunk missing or unreadable' });
     else {
-      if (!scan.hasIEND) issues.push({ code: 'png-noiend', msg: 'no IEND chunk - file is truncated' });
-      if (scan.truncated) issues.push({ code: 'png-trunc', msg: 'chunk stream ends early - file is truncated' });
+      if (!scan.hasIEND) issues.push({ msg: 'no IEND chunk - file is truncated' });
+      if (scan.truncated) issues.push({ msg: 'chunk stream ends early - file is truncated' });
     }
-    return { format, healthy: issues.length === 0, issues, png: scan };
-  }
-  if (format === 'heif' || format === 'avif') {
+  } else if (format === 'heif' || format === 'avif') {
     const h = diagnoseHeif(bytes);
-    if (h && h.truncated) issues.push({ code: 'heif-trunc', msg: 'media data is truncated (' + h.missingBytes + ' bytes short)' });
-    return { format, healthy: issues.length === 0, issues, heif: h };
+    if (h && h.truncated) issues.push({ msg: 'media data is truncated (' + h.missingBytes + ' bytes short)' });
   }
-  return { format, healthy: true, issues };
+  return { format, healthy: issues.length === 0, issues };
 }

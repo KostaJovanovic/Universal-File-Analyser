@@ -16,7 +16,7 @@
    .anr-readout tables), so this stays a pure read-side feature - it never needs
    to know about any individual format. All generation is local; nothing leaves
    the browser. */
-import { el, sha256Hex, downloadBlob } from './util.js';
+import { el, sha256Hex, downloadBlob, escHtml as esc } from './util.js';
 // Per-cell cap for long text payloads (hex dumps, extracted strings, OCR), so a
 // huge <pre> can't bloat the export to tens of MB. Matches the "capped" choice.
 const TEXT_CAP = 5000;
@@ -213,6 +213,16 @@ function hasSha(section) {
     return section.blocks.some((b) => b.type === 'kv'
         && b.rows.some(([label, value]) => /sha-?256/i.test(label) && /^[0-9a-f]{64}$/i.test(String(value || '').trim())));
 }
+// One hash per file: the modal, then each format, all want the same SHA-256.
+const _shaOf = new WeakMap();
+function fileSha(file) {
+    let p = _shaOf.get(file);
+    if (!p) {
+        p = Promise.resolve(sha256Hex(file)).catch(() => { _shaOf.delete(file); return null; });
+        _shaOf.set(file, p);
+    }
+    return p;
+}
 // Ensure the video section carries a SHA-256 of the file. The video renderer only
 // shows one for smaller files (and behind an async/button path), so the export
 // computes it from the stored File when it is missing.
@@ -224,13 +234,7 @@ async function augmentVideoSha(sections) {
     const vsec = sections.find((s) => s.title === 'Video');
     if (!vsec || hasSha(vsec))
         return;
-    let hex = null;
-    try {
-        hex = await sha256Hex(file);
-    }
-    catch (_) {
-        hex = null;
-    }
+    const hex = await fileSha(file);
     if (!hex)
         return;
     // Lead the section with an Integrity block so the hash is easy to find.
@@ -243,43 +247,20 @@ function baseName() {
     const stem = raw.replace(/\.[^.]+$/, '') || 'analysis';
     return stem.replace(/[^\w.-]+/g, '_').slice(0, 80) || 'analysis';
 }
-function nowStamp() {
-    try {
-        return new Date().toLocaleString();
-    }
-    catch (_) {
-        return '';
-    }
-}
+function nowStamp() { return new Date().toLocaleString(); }
 // Tamper-evident provenance for the report: the analysed file's SHA-256, size, a
 // UTC export timestamp and the Analyser version. A reader can recompute the hash
 // of their copy and compare it to prove the file is the one this report describes.
 async function verificationData() {
     const file = window._anrLastFile;
     const a = window._anrLastAnalysis;
-    let sha = null;
-    if (file) {
-        try {
-            sha = await sha256Hex(file);
-        }
-        catch (_) {
-            sha = null;
-        }
-    }
-    let exportedUtc = '';
-    try {
-        exportedUtc = new Date().toISOString();
-    }
-    catch (_) {
-        exportedUtc = '';
-    }
-    const ver = (typeof document !== 'undefined' && document.getElementById('versionNum')
-        ? (document.getElementById('versionNum').textContent || '').trim() : '');
+    const verEl = document.getElementById('versionNum');
+    const ver = verEl ? verEl.textContent.trim() : '';
     return {
         name: (a && a.name) || (file && file.name) || 'unknown',
         size: file ? file.size : null,
-        sha256: sha,
-        exportedUtc,
+        sha256: file ? await fileSha(file) : null,
+        exportedUtc: new Date().toISOString(),
         version: ver ? 'v' + ver : 'unknown',
     };
 }
@@ -380,15 +361,10 @@ async function buildJson(sections) {
     return JSON.stringify(doc, null, 2) + '\n';
 }
 // ---------- HTML ----------
-// EVERY interpolated value goes through this, image src= included. The PDF path
+// EVERY interpolated value goes through esc(), image src= included. The PDF path
 // streams this same markup into a window.open('') tab, and about:blank inherits
 // this page's origin - so an unescaped quote in a src= is script execution here,
 // not in a sandbox.
-function esc(s) {
-    return String(s == null ? '' : s)
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-}
 // Resolve an <img> to a base64 data URI so the report stays self-contained. Most
 // previews are blob:/object URLs (same-origin, fetchable); a fetch failure falls
 // back to repainting the image onto a canvas.
@@ -570,6 +546,12 @@ function showChooser() {
         close(); });
     document.addEventListener('keydown', onKey);
     requestAnimationFrame(() => overlay.classList.add('is-open'));
+    // A failed step stays in the modal and says why, instead of closing it.
+    const showNote = (text) => {
+        slot.innerHTML = '';
+        slot.appendChild(el('p', { class: 'anr-share-lead' }, text));
+    };
+    const showFailure = (err) => showNote('The export could not be built: ' + ((err && err.message) || err));
     function renderChoices() {
         const htmlBtn = el('button', { type: 'button', class: 'anr-export-opt anr-export-opt--featured' }, [
             el('strong', {}, 'Complete report'),
@@ -600,9 +582,11 @@ function showChooser() {
             try {
                 const html = await buildHtml(sections);
                 downloadBlob(baseName() + '-analysis.html', new Blob([html], { type: 'text/html;charset=utf-8' }));
+                close();
             }
-            catch (_) { }
-            close();
+            catch (err) {
+                showFailure(err);
+            }
         });
         // Open the print window synchronously (preserve the click gesture so it isn't
         // pop-up-blocked), then stream the built report into it and print.
@@ -625,8 +609,7 @@ function showChooser() {
                     // The Android shell runs one WebView, so the child-window fallback
                     // below does nothing there: say what went wrong instead.
                     if (window.anrDesktop.shell && res && res.error) {
-                        slot.innerHTML = '';
-                        slot.appendChild(el('p', { class: 'anr-share-lead' }, 'The report could not be saved: ' + res.error));
+                        showNote('The report could not be saved: ' + res.error);
                         return;
                     }
                 }
@@ -651,31 +634,36 @@ function showChooser() {
                     // can reject). Hand over the same report as a file instead of nothing.
                     downloadBlob(baseName() + '-analysis.html', new Blob([html], { type: 'text/html;charset=utf-8' }));
                 }
+                close();
             }
-            catch (_) {
+            catch (err) {
                 if (w)
                     try {
                         w.close();
                     }
                     catch (_) { }
+                showFailure(err);
             }
-            close();
         });
         jsonBtn.addEventListener('click', async () => {
             try {
                 const json = await buildJson(sections);
                 downloadBlob(baseName() + '-analysis.json', new Blob([json], { type: 'application/json;charset=utf-8' }));
+                close();
             }
-            catch (_) { }
-            close();
+            catch (err) {
+                showFailure(err);
+            }
         });
         csvBtn.addEventListener('click', () => {
             try {
                 const csv = buildCsv(sections);
                 downloadBlob(baseName() + '-analysis.csv', new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+                close();
             }
-            catch (_) { }
-            close();
+            catch (err) {
+                showFailure(err);
+            }
         });
         slot.innerHTML = '';
         slot.appendChild(el('div', { class: 'anr-export-choices' }, [htmlBtn, pdfBtn, jsonBtn, csvBtn]));
@@ -688,12 +676,14 @@ function showChooser() {
             sections = collectSections();
             await augmentVideoSha(sections);
         }
-        catch (_) { }
+        catch (err) {
+            showFailure(err);
+            return;
+        }
         if (settled)
             return; // cancelled while preparing
         if (!sections.length) {
-            slot.innerHTML = '';
-            slot.appendChild(el('p', { class: 'anr-share-lead' }, 'No analysed data on the page yet to export.'));
+            showNote('No analysed data on the page yet to export.');
             return;
         }
         renderChoices();

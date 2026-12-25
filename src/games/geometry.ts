@@ -90,13 +90,27 @@ export function rescaleScene(oldS: number, oldCx: number, oldCy: number, oldHW: 
   for (const a of g.asteroids) { remap(a); a.font = fitFont(a.label, a.radius); a.fontStr = a.font + 'px ' + MONO; }
   for (const u of g.ufos) { remap(u); if (u.leaving) { u.lvx *= sr; u.lvy *= sr; } }
   for (const b of g.bullets) remap(b);
+  for (const m of g.missiles) remap(m);
+  for (const s of g.singularities) remap(s);
   for (const p of g.powerups) remap(p);
   for (const p of g.particles) { remap(p); if (p.len) p.len *= sr; }
   for (const f of g.flyers) remap(f);
   if (g.wreck) remap(g.wreck);
   ship.x = mapX(ship.x); ship.y = mapY(ship.y); ship.vx *= sr; ship.vy *= sr;
   for (const lz of g.lasers) { lz.x1 = mapX(lz.x1); lz.y1 = mapY(lz.y1); lz.x2 = mapX(lz.x2); lz.y2 = mapY(lz.y2); }
-  if (g.lightningMid) { g.lightningMid.ox *= sr; g.lightningMid.oy *= sr; }
+  if (g.lightningMid) { g.lightningMid.lx *= sr; g.lightningMid.ly *= sr; }
+  const b = g.boss;
+  if (b) {
+    remap(b); b.r *= sr;
+    for (const n of b.nodes) {
+      n.r *= sr;
+      if (n.ax !== undefined) { n.ax = mapX(n.ax); n.ay = mapY(n.ay); } else { n.ox *= sr; n.oy *= sr; }
+    }
+    if (b.spacing) b.spacing *= sr;
+    if (b.dieLen) { b.dieLen *= sr; b.dieDist *= sr; }
+    for (const p of b.pings || []) p.r *= sr;
+    for (const p of b.outroRings || []) p.r *= sr;
+  }
 }
 
 // During the megastructure fight the toroidal wrap is switched off: the field edges
@@ -125,6 +139,17 @@ export function wrap(o: Positioned) {
   const { cx, cy, HW, HH } = g;
   if (o.x < cx - HW) o.x += 2 * HW; else if (o.x > cx + HW) o.x -= 2 * HW;
   if (o.y < cy - HH) o.y += 2 * HH; else if (o.y > cy + HH) o.y -= 2 * HH;
+}
+
+// A random spot in the inner `spread` of the field, at least `minDist` from a point (the
+// ship unless told otherwise). Gives up after 30 tries and takes the last one.
+export function randomSpot(spread: number, minDist: number, fromX = g.ship.x, fromY = g.ship.y) {
+  const { cx, cy, HW, HH } = g;
+  let x, y, tries = 0;
+  do {
+    x = cx + rand(-HW, HW) * spread; y = cy + rand(-HH, HH) * spread;
+  } while (Math.hypot(x - fromX, y - fromY) < minDist && ++tries < 30);
+  return [x, y];
 }
 
 export function edgeBounceShip() {

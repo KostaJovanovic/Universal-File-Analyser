@@ -121,8 +121,9 @@ on the next online load; deleting it would only break offline use until then.
 Clear storage is not the only thing that removes local state, and auditing it
 alone will mislead you. `anrSweep()` in `core/app.js` runs on **every** boot and
 deletes any `anr-`-prefixed key whose `:ts` companion is missing or older than
-7 days. Only keys written through `anrSet()` get a `:ts`; anything written with
-a raw `setItem` therefore looks expired the instant it is stored, and must be
+7 days. Only the theme (`wireThemeToggle` in
+`core/popups.js`) writes a `:ts`; a key
+written without one looks expired the instant it is stored, and must be
 listed as permanent to survive at all:
 
 - `ANR_PERMANENT` - exact names (`anr-history`, `anr-a11y`,

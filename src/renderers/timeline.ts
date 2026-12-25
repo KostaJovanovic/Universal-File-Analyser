@@ -6,24 +6,18 @@
      - FCPXML (.fcpxml) Final Cut Pro X XML
      - OTIO (.otio)   OpenTimelineIO (JSON)
    The normalised model is:
-     { name, fps, duration, tracks: [ { kind, name, clips: [ {name, start, duration, srcIn} ] } ] }
-   with every time value in seconds. */
+     { name, fps, startsAt, duration, tracks: [ { kind, name, clips: [ {name, start, duration} ] } ] }
+   with every time value in seconds, counted from the first clip. `startsAt` is the
+   timecode the sequence itself begins at: 01:00:00:00 by broadcast convention. */
 
-import { el, row, fmtBytes, errorCard } from '../core/util.js';
+import { el, row, fileExt, fmtBytes, errorCard } from '../core/util.js';
 
 // ---------- shared helpers ----------
 
-function tcToFrames(tc: string) {
-  // HH:MM:SS:FF or HH:MM:SS;FF (drop-frame). Returns total frames given the fps
-  // applied by the caller; here we return [h,m,s,f].
-  const m = /^(\d{1,2}):(\d{2}):(\d{2})[:;](\d{2,3})$/.exec(tc.trim());
-  if (!m) return null;
-  return { h: +m[1], mm: +m[2], s: +m[3], f: +m[4] };
-}
+// HH:MM:SS:FF or HH:MM:SS;FF (drop-frame) to seconds.
 function tcToSeconds(tc: string, fps: number) {
-  const p = tcToFrames(tc);
-  if (!p) return null;
-  return p.h * 3600 + p.mm * 60 + p.s + p.f / (fps || 25);
+  const [h, m, s, f] = tc.split(/[:;]/).map(Number);
+  return h * 3600 + m * 60 + s + f / fps;
 }
 function secToTc(t: number, fps: number) {
   fps = Math.round(fps || 25);
@@ -33,11 +27,10 @@ function secToTc(t: number, fps: number) {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(Math.floor(ts / 3600))}:${pad(Math.floor((ts % 3600) / 60))}:${pad(ts % 60)}:${pad(f)}`;
 }
-// Parse OTIO / FCPXML rational time like "120/24s", "0s", or a plain number.
+// Parse an FCPXML rational time like "120/24s", "0s", or a plain number.
 function rationalSeconds(v: string|null) {
   if (v == null) return 0;
-  if (typeof v === 'number') return v;
-  const s = String(v).trim().replace(/s$/, '');
+  const s = v.trim().replace(/s$/, '');
   // "1e308/1e-308s" divides to Infinity; a non-finite time is no time at all.
   if (s.indexOf('/') !== -1) { const [a, b] = s.split('/').map(Number); const q = b ? a / b : 0; return isFinite(q) ? q : 0; }
   const n = Number(s);
@@ -45,9 +38,8 @@ function rationalSeconds(v: string|null) {
 }
 
 // ---------- EDL (CMX3600) ----------
-function parseEdl(text: string, fpsHint?: number|undefined) {
+function parseEdl(text: string) {
   const lines = text.split(/\r?\n/);
-  let fps = fpsHint || 25;
   let title = '';
   let dropFrame = false;
   // Event line: NNN  REEL  CHAN  TRANS  srcIn srcOut recIn recOut
@@ -67,7 +59,7 @@ function parseEdl(text: string, fpsHint?: number|undefined) {
         reel: m[2],
         chan,
         kind: chan[0] === 'A' ? 'audio' : 'video',
-        srcIn: m[5], srcOut: m[6], recIn: m[7], recOut: m[8],
+        recIn: m[7], recOut: m[8],
         name: m[2] && m[2] !== 'AX' ? m[2] : ''
       };
       events.push(ev);
@@ -75,21 +67,25 @@ function parseEdl(text: string, fpsHint?: number|undefined) {
     }
   }
   if (!events.length) return null;
+  // An EDL never states its frame rate. Drop-frame counting belongs to 29.97 and
+  // 59.94; otherwise the lowest usual rate that has every frame number seen.
+  const maxFrame = events.reduce((mx, ev) => Math.max(mx, +ev.recIn.split(/[:;]/)[3], +ev.recOut.split(/[:;]/)[3]), 0);
+  const fps = dropFrame ? (maxFrame >= 30 ? 59.94 : 29.97) : maxFrame >= 30 ? 60 : maxFrame >= 25 ? 30 : 25;
   // Group events into tracks by channel; position by record in/out.
   const trackMap = new Map();
+  const startsAt = events.reduce((mn, ev) => Math.min(mn, tcToSeconds(ev.recIn, fps)), Infinity);
   let maxEnd = 0;
   for (const ev of events) {
-    const start = tcToSeconds(ev.recIn, fps);
-    const end = tcToSeconds(ev.recOut, fps);
-    if (start == null || end == null) continue;
+    const start = tcToSeconds(ev.recIn, fps) - startsAt;
+    const end = tcToSeconds(ev.recOut, fps) - startsAt;
     maxEnd = Math.max(maxEnd, end);
     const key = ev.chan;
     if (!trackMap.has(key)) trackMap.set(key, { kind: ev.kind, name: ev.chan, clips: [] });
-    trackMap.get(key).clips.push({ name: ev.name || ev.reel || 'clip', start, duration: Math.max(0, end - start), srcIn: ev.srcIn });
+    trackMap.get(key).clips.push({ name: ev.name || ev.reel || 'clip', start, duration: Math.max(0, end - start) });
   }
   // Order tracks: video channels first (V, then numbered), then audio.
   const tracks = [...trackMap.values()].sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'video' ? -1 : 1));
-  return { name: title || 'EDL sequence', fps, dropFrame, duration: maxEnd, tracks, format: 'EDL (CMX3600)' };
+  return { name: title || 'EDL sequence', fps, fpsAssumed: true, dropFrame, startsAt, duration: maxEnd, tracks, format: 'EDL (CMX3600)' };
 }
 
 // ---------- OTIO (OpenTimelineIO JSON) ----------
@@ -105,7 +101,9 @@ function parseOtio(json: any) {
     const clips = [];
     let playhead = 0;
     for (const child of (trk.children || [])) {
-      const sr = child.source_range;
+      // No source_range means the whole of the clip's media.
+      const media = child.media_reference || (child.media_references || {})[child.active_media_reference_key || 'DEFAULT_MEDIA'];
+      const sr = child.source_range || (media && media.available_range);
       // duration.value is in frames at duration.rate; convert to seconds.
       const durSec = sr && sr.duration ? (sr.duration.value || 0) / (sr.duration.rate || 24) : 0;
       if (sr && sr.duration && sr.duration.rate) fps = sr.duration.rate;
@@ -131,35 +129,38 @@ function parseFcpxml(text: string) {
   if (fmt) { const fd = fmt.getAttribute('frameDuration'); const s = rationalSeconds(fd); if (s > 0) fps = Math.round(1 / s); }
   const spine = doc.getElementsByTagName('spine')[0];
   if (!spine) return null;
-  const seqEl = doc.getElementsByTagName('sequence')[0];
-  const name = (doc.getElementsByTagName('project')[0] as any || {}).getAttribute ? doc.getElementsByTagName('project')[0].getAttribute('name') : '';
+  const name = doc.getElementsByTagName('project')[0]?.getAttribute('name');
 
   // Clip-like elements carry offset + duration; lane groups them onto tracks
   // (lane 0 = primary storyline, +n above, -n below / audio).
   const CLIP_TAGS = new Set(['asset-clip', 'clip', 'video', 'audio', 'title', 'gap', 'mc-clip', 'ref-clip', 'sync-clip']);
   const laneTracks = new Map();
   let duration = 0;
-  for (const node of Array.from(spine.children)) {
+  const nodes = Array.from(spine.children).filter((n) => CLIP_TAGS.has(n.tagName));
+  // Offsets count from the sequence's own start timecode, where the first one sits.
+  const startsAt = nodes.length ? rationalSeconds(nodes[0].getAttribute('offset')) : 0;
+  for (const node of nodes) {
     const tag = node.tagName;
-    if (!CLIP_TAGS.has(tag)) continue;
-    const offset = rationalSeconds(node.getAttribute('offset'));
+    const offset = rationalSeconds(node.getAttribute('offset')) - startsAt;
     const dur = rationalSeconds(node.getAttribute('duration'));
     duration = Math.max(duration, offset + dur);
     const lane = parseInt(node.getAttribute('lane') || '0', 10) || 0;
     if (tag !== 'gap') {
       if (!laneTracks.has(lane)) laneTracks.set(lane, []);
-      laneTracks.get(lane).push({ name: node.getAttribute('name') || tag, start: offset, duration: dur, lane });
+      laneTracks.get(lane).push({ name: node.getAttribute('name') || tag, start: offset, duration: dur });
     }
-    // Connected clips nested inside also carry their own lane/offset.
+    // Connected clips nested inside also carry their own lane, and an offset on the
+    // parent clip's own clock, which reads `start` where the parent begins.
+    const inner = offset - rationalSeconds(node.getAttribute('start'));
     for (const sub of Array.from(node.children)) {
       if (!CLIP_TAGS.has(sub.tagName) || sub.tagName === 'gap') continue;
       const subLane = parseInt(sub.getAttribute('lane') || '0', 10) || 0;
       if (subLane === 0) continue;
-      const subOff = offset + rationalSeconds(sub.getAttribute('offset'));
+      const subOff = inner + rationalSeconds(sub.getAttribute('offset'));
       const subDur = rationalSeconds(sub.getAttribute('duration'));
       duration = Math.max(duration, subOff + subDur);
       if (!laneTracks.has(subLane)) laneTracks.set(subLane, []);
-      laneTracks.get(subLane).push({ name: sub.getAttribute('name') || sub.tagName, start: subOff, duration: subDur, lane: subLane });
+      laneTracks.get(subLane).push({ name: sub.getAttribute('name') || sub.tagName, start: subOff, duration: subDur });
     }
   }
   if (!laneTracks.size) return null;
@@ -170,7 +171,7 @@ function parseFcpxml(text: string) {
     name: lane === 0 ? 'V1' : (lane > 0 ? 'V' + (lane + 1) : 'A' + (-lane)),
     clips: laneTracks.get(lane)
   }));
-  return { name: name || 'FCPXML timeline', fps, duration, tracks, format: 'FCPXML (Final Cut Pro X)' };
+  return { name: name || 'FCPXML timeline', fps, startsAt, duration, tracks, format: 'FCPXML (Final Cut Pro X)' };
 }
 
 // ---------- visual renderer ----------
@@ -230,7 +231,8 @@ function infoCard(file: File, model: any) {
   tbl.appendChild(row('Format', model.format));
   tbl.appendChild(row('Name', model.name));
   tbl.appendChild(row('Duration', secToTc(model.duration, model.fps) + `  (${model.duration.toFixed(2)} s)`));
-  if (model.fps) tbl.appendChild(row('Frame rate', (model.dropFrame ? 'assumed ' : '') + model.fps + ' fps' + (model.dropFrame ? ' (drop-frame)' : '')));
+  if (model.startsAt > 0) tbl.appendChild(row('Starts at', secToTc(model.startsAt, model.fps)));
+  if (model.fps) tbl.appendChild(row('Frame rate', (model.fpsAssumed ? 'assumed ' : '') + model.fps + ' fps' + (model.dropFrame ? ' (drop-frame)' : '')));
   tbl.appendChild(row('Tracks', String(model.tracks.length)));
   tbl.appendChild(row('Clips', String(model.tracks.reduce((n: number, t: any) => n + t.clips.length, 0))));
   tbl.appendChild(row('File', file.name));
@@ -243,7 +245,7 @@ export async function renderTimeline(file: File, resultsEl: HTMLElement) {
   resultsEl.hidden = false;
   resultsEl.innerHTML = '';
   resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading timeline "${file.name}"…`));
-  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const ext = fileExt(file.name);
 
   let model = null;
   try {

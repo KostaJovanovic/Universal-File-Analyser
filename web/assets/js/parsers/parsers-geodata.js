@@ -9,20 +9,11 @@
 
    HEADER / METADATA ONLY - there is a separate map renderer (geo.js) for
    gpx/kml/geojson; this chunk covers the *other* geospatial formats with no map. */
-import { row, fmtBytes, preBlock } from '../core/util.js';
+import { fmtBytes, preBlock, readSlice, readText } from '../core/util.js';
 import { Reader, ascii, latin1 } from '../core/binutil.js';
 import { sqliteSummary } from '../lib/sqlite.js';
 import { PARSE_TEXT_MAX } from '../core/limits.js';
 // ---------- small helpers ----------
-// Read up to `max` bytes of the file as text (UTF-8, lossy).
-async function readText(file, max = 1_000_000) {
-    return await file.slice(0, Math.min(file.size, max)).text();
-}
-// Read up to `max` bytes of the file as a Uint8Array.
-async function readBytes(file, max) {
-    const n = max == null ? file.size : Math.min(file.size, max);
-    return new Uint8Array(await file.slice(0, n).arrayBuffer());
-}
 // Format a coordinate to a sensible number of decimals.
 const fc = (n) => (typeof n === 'number' && isFinite(n)) ? (+n.toFixed(6)).toString() : '-';
 // Format a latitude/longitude bounding box.
@@ -144,7 +135,7 @@ function shpHeader(head) {
     return { wordLen, version, shapeType, minX, minY, maxX, maxY, minZ, maxZ, minM, maxM };
 }
 async function parseShp(file) {
-    const head = await readBytes(file, 100);
+    const head = await readSlice(file, 0, 100);
     const h = shpHeader(head);
     if (!h)
         return null;
@@ -160,7 +151,7 @@ async function parseShp(file) {
         out['M range'] = fc(h.minM) + ' … ' + fc(h.maxM);
     // Count records by walking record headers (each: 4-byte BE record no + 4-byte BE content length in words).
     try {
-        const buf = await readBytes(file, Math.min(file.size, PARSE_TEXT_MAX));
+        const buf = await readSlice(file, 0, Math.min(file.size, PARSE_TEXT_MAX));
         const r = new Reader(buf); // big-endian
         r.seek(100);
         let records = 0;
@@ -186,7 +177,7 @@ async function parseShp(file) {
     return out;
 }
 async function parseShx(file) {
-    const head = await readBytes(file, 100);
+    const head = await readSlice(file, 0, 100);
     const h = shpHeader(head);
     if (!h)
         return null;
@@ -205,9 +196,11 @@ async function parseShx(file) {
 const DBF_TYPES = { C: 'Character', N: 'Numeric', F: 'Float', L: 'Logical', D: 'Date', M: 'Memo', B: 'Binary', G: 'General', P: 'Picture', '@': 'Timestamp', I: 'Integer', '+': 'Autoincrement', O: 'Double', T: 'DateTime', Y: 'Currency' };
 const DBF_VERSIONS = { 0x02: 'FoxBASE', 0x03: 'dBASE III+', 0x04: 'dBASE IV', 0x05: 'dBASE V', 0x30: 'Visual FoxPro', 0x31: 'Visual FoxPro (autoinc)', 0x43: 'dBASE IV SQL table', 0x83: 'dBASE III+ with memo', 0x8b: 'dBASE IV with memo', 0xf5: 'FoxPro 2 with memo', 0xfb: 'FoxPro' };
 async function parseDbf(file) {
-    const head = await readBytes(file, 4096);
-    if (head.length < 32)
+    // The whole header (its length is the u16 at 8), so every field is listed.
+    const start = await readSlice(file, 0, 32);
+    if (start.length < 32)
         return null;
+    const head = await readSlice(file, 0, Math.max(32, start[8] | (start[9] << 8)));
     const ver = head[0];
     if (!DBF_VERSIONS[ver] && (ver & 0x07) !== 0x03)
         return null; // loose validity gate
@@ -216,7 +209,7 @@ async function parseDbf(file) {
     const versionByte = r.u8();
     const yy = r.u8(), mm = r.u8(), dd = r.u8();
     const numRecords = r.u32();
-    const headerLen = r.u16();
+    r.skip(2); // header length
     const recordLen = r.u16();
     const year = yy < 80 ? 2000 + yy : 1900 + yy;
     const out = {
@@ -300,7 +293,7 @@ async function parseWorldFile(file, ext) {
     if (v.some((n) => !isFinite(n)))
         return null;
     const [A, D, B, E, C, F] = v;
-    const raster = { pgw: 'PNG', tfw: 'TIFF', jgw: 'JPEG', gfw: 'GIF', bpw: 'BMP', wld: 'image' }[ext] || 'image';
+    const raster = { pgw: 'PNG', tfw: 'TIFF', jgw: 'JPEG' }[ext] || 'image';
     return {
         'Format': 'World file (.' + ext + ', georeferencing for ' + raster + ')',
         'Pixel size X': fc(A),
@@ -344,7 +337,7 @@ async function parseGml(file) {
     // boundedBy envelope.
     const env = text.match(/<(?:\w+:)?Envelope\b[\s\S]*?<\/(?:\w+:)?Envelope>/i) || text.match(/<(?:\w+:)?Box\b[\s\S]*?<\/(?:\w+:)?Box>/i);
     if (env) {
-        const coords = (env[0].match(/-?\d+\.?\d*(?:[eE][-+]?\d+)?/g) || []).map(Number);
+        const coords = (env[0].replace(/<[^>]*>/g, ' ').match(/-?\d+\.?\d*(?:[eE][-+]?\d+)?/g) || []).map(Number);
         if (coords.length >= 4)
             out['boundedBy'] = fmtBBox(coords[0], coords[1], coords[2], coords[3]);
     }
@@ -533,8 +526,8 @@ async function parseIgc(file) {
     }
     if (!bcount && !Object.keys(headers).length)
         return null;
-    if (headers.PLT || headers.PILOTINCHARGE)
-        out['Pilot'] = headers.PLT || headers.PILOTINCHARGE;
+    if (headers.PLT)
+        out['Pilot'] = headers.PLT;
     if (headers.GTY)
         out['Glider type'] = headers.GTY;
     if (headers.GID)
@@ -655,7 +648,7 @@ async function parseVrt(file) {
 // =====================================================================
 const PMTILES_TILETYPE = { 0: 'Unknown', 1: 'Mapbox Vector Tile (MVT)', 2: 'PNG', 3: 'JPEG', 4: 'WebP', 5: 'AVIF' };
 async function parsePmtiles(file) {
-    const b = await readBytes(file, 127);
+    const b = await readSlice(file, 0, 127);
     if (b.length < 127 || ascii(b, 0, 7) !== 'PMTiles')
         return null;
     const r = new Reader(b, true);
@@ -714,10 +707,9 @@ function dtedAngle(s) {
     return v;
 }
 async function parseDted(file) {
-    const b = await readBytes(file, 3428);
+    const b = await readSlice(file, 0, 3428);
     if (ascii(b, 0, 3) !== 'UHL')
         return null;
-    const txt = latin1(b.subarray(0, 80));
     const out = { 'Format': 'DTED (Digital Terrain Elevation Data)' };
     // UHL: bytes 4-12 lon origin, 12-20 lat origin (SW corner).
     const lonOrigin = dtedAngle(latin1(b.subarray(4, 12)));
@@ -744,7 +736,7 @@ async function parseDted(file) {
     return out;
 }
 // =====================================================================
-//  Esri ASCII grid (.asc / .grd)
+//  Esri ASCII grid (.asc)
 // =====================================================================
 async function parseEsriAscii(file) {
     const head = await readText(file, 65_536);
@@ -756,7 +748,7 @@ async function parseEsriAscii(file) {
     const cellsize = parseFloat(grab('cellsize'));
     let xll = grab('xllcorner') || grab('xllcenter');
     let yll = grab('yllcorner') || grab('yllcenter');
-    const nodata = grab('NODATA_value') || grab('nodata_value');
+    const nodata = grab('NODATA_value');
     out['Columns × rows'] = ncols + ' × ' + nrows;
     out['Cell size'] = isFinite(cellsize) ? fc(cellsize) : '-';
     if (xll != null && yll != null) {
@@ -770,16 +762,14 @@ async function parseEsriAscii(file) {
     // Value min/max from the first chunk of the data body.
     try {
         const body = await readText(file, 2_000_000);
-        const headerEnd = body.search(/\n\s*(?:NODATA_value\s+\S+\s*\n)?/i);
         const dataStart = (() => {
             // find first line that is purely numbers (the grid body)
             const lines = body.split(/\r?\n/);
-            let idx = 0, off = 0;
+            let off = 0;
             for (const l of lines) {
                 if (/^\s*[-\d.]/.test(l) && !/^\s*(ncols|nrows|xll|yll|cellsize|nodata)/i.test(l))
                     break;
                 off += l.length + 1;
-                idx++;
             }
             return off;
         })();
@@ -807,11 +797,10 @@ async function parseEsriAscii(file) {
 // =====================================================================
 //  SRTM .hgt
 // =====================================================================
-async function parseHgt(file, fileObj) {
-    const name = (fileObj && fileObj.name) || '';
+async function parseHgt(file) {
     const out = { 'Format': 'SRTM height tile (.hgt)' };
     // Tile origin from filename: e.g. N37W122.hgt -> SW corner of 1°×1° tile.
-    const m = name.match(/([NS])(\d{2})([EW])(\d{3})/i);
+    const m = file.name.match(/([NS])(\d{2})([EW])(\d{3})/i);
     if (m) {
         let lat = +m[2];
         if (m[1].toUpperCase() === 'S')
@@ -823,7 +812,7 @@ async function parseHgt(file, fileObj) {
         out['Extent'] = fmtBBox(lon, lat, lon + 1, lat + 1);
     }
     // Resolution from file size: 1201²·2 = SRTM3 (90 m), 3601²·2 = SRTM1 (30 m).
-    const size = fileObj ? fileObj.size : 0;
+    const size = file.size;
     const samples = size / 2;
     const dim = Math.round(Math.sqrt(samples));
     if (dim * dim * 2 === size) {
@@ -832,7 +821,7 @@ async function parseHgt(file, fileObj) {
     }
     // Elevation min/max (big-endian int16, void = -32768).
     try {
-        const b = await readBytes(file, Math.min(size, 4_000_000));
+        const b = await readSlice(file, 0, Math.min(size, 4_000_000));
         const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
         let mn = Infinity, mx = -Infinity;
         for (let i = 0; i + 1 < b.length; i += 2) {
@@ -866,11 +855,10 @@ function q(db, sql) {
     }
 }
 async function parseGpkg(file, ext) {
-    let summary = null;
     try {
-        summary = await sqliteSummary(file);
+        const summary = await sqliteSummary(file);
         if (!summary || !summary.db)
-            return idOnly(file, ext);
+            return idOnly(ext);
         const db = summary.db;
         try {
             const out = { 'Format': 'GeoPackage (OGC GeoPackage, SQLite)' };
@@ -955,21 +943,14 @@ async function parseGpkg(file, ext) {
         }
     }
     catch (_) {
-        if (summary && summary.db) {
-            try {
-                summary.db.close();
-            }
-            catch (_) { }
-        }
-        return idOnly(file, ext);
+        return idOnly(ext);
     }
 }
 async function parseMbtiles(file, ext) {
-    let summary = null;
     try {
-        summary = await sqliteSummary(file);
+        const summary = await sqliteSummary(file);
         if (!summary || !summary.db)
-            return idOnly(file, ext);
+            return idOnly(ext);
         const db = summary.db;
         try {
             const out = { 'Format': 'MBTiles (Mapbox tile database, SQLite)' };
@@ -1016,20 +997,14 @@ async function parseMbtiles(file, ext) {
         }
     }
     catch (_) {
-        if (summary && summary.db) {
-            try {
-                summary.db.close();
-            }
-            catch (_) { }
-        }
-        return idOnly(file, ext);
+        return idOnly(ext);
     }
 }
 // =====================================================================
 //  OSM o5m / o5c (osmconvert binary)
 // =====================================================================
 async function parseO5m(file, ext) {
-    const b = await readBytes(file, Math.min(file.size, PARSE_TEXT_MAX));
+    const b = await readSlice(file, 0, Math.min(file.size, PARSE_TEXT_MAX));
     // o5m: 0xFF reset then 0xE0 'o5m2' header; o5c (change) uses the same framing.
     if (b.length < 6 || b[0] !== 0xff)
         return null;
@@ -1125,7 +1100,7 @@ async function parseLyrx(file) {
     return out;
 }
 async function parseLyr(file) {
-    const b = await readBytes(file, 64);
+    const b = await readSlice(file, 0, 64);
     // Esri .lyr is an OLE2 / Compound File: D0 CF 11 E0 A1 B1 1A E1.
     const OLE = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
     const isOle = b.length >= 8 && OLE.every((v, i) => b[i] === v);
@@ -1193,7 +1168,7 @@ async function parseQgs(file) {
 }
 async function parseQgz(file) {
     // .qgz is a ZIP (PK\x03\x04) bundling the .qgs project plus a .qgd attribute DB.
-    const b = await readBytes(file, 64);
+    const b = await readSlice(file, 0, 64);
     if (b.length < 4 || b[0] !== 0x50 || b[1] !== 0x4b)
         return null;
     return {
@@ -1207,7 +1182,7 @@ async function parseQgz(file) {
 //  Shapefile spatial index: .sbn / .sbx (Esri binary)
 // =====================================================================
 async function parseSbn(file, ext) {
-    const b = await readBytes(file, 100);
+    const b = await readSlice(file, 0, 100);
     if (b.length < 32)
         return null;
     const r = new Reader(b); // big-endian header, like .shp/.shx
@@ -1317,30 +1292,29 @@ async function parseBandRaster(file, ext) {
         'Companion header': '.hdr (ENVI keyword text: samples, lines, bands, data type, '
             + 'byte order, map info / CRS) - required to interpret the raw band data',
         'Note': 'Raw, headerless pixel data - dimensions, band count, data type and extent '
-            + 'come from the paired .hdr sidecar. Drop the .hdr to read those fields.',
+            + 'come from the paired .hdr sidecar.',
     };
 }
 // =====================================================================
-//  Identification-only (rare AND hard, or needs a SQLite reader)
+//  Identification-only (rare AND hard, or a SQLite file that did not open)
 // =====================================================================
-function idOnly(file, ext) {
+function idOnly(ext) {
     const NOTES = {
         grib: 'WMO gridded binary (GRIB1). Edition/centre/message decode needs a GRIB section walker - not yet implemented.',
         grb: 'WMO gridded binary (GRIB1). Edition/centre/message decode needs a GRIB section walker - not yet implemented.',
         grib2: 'WMO GRIB2 gridded binary. Discipline/parameter/grid decode needs a GRIB2 section walker - not yet implemented.',
-        nc: 'NetCDF (classic CDF magic or HDF5). Dimensions/variables/attributes need a CDF/HDF5 reader - not yet implemented.',
         cdf: 'NetCDF classic. Dimensions/variables/attributes need a CDF reader - not yet implemented.',
         nc4: 'NetCDF-4 (HDF5-based). Needs an HDF5 reader - not yet implemented.',
         pbf: 'OSM PBF: gzip/zlib-compressed protobuf blocks. Needs a protobuf + zlib decoder - not yet implemented.',
-        gpkg: 'GeoPackage = SQLite database (gpkg_contents lists layers/SRS). Requires a SQLite reader (dependency).',
-        mbtiles: 'MBTiles = SQLite database (metadata + tiles tables). Requires a SQLite reader (dependency).',
+        gpkg: 'GeoPackage = SQLite database (gpkg_contents lists layers/SRS). This one could not be read.',
+        mbtiles: 'MBTiles = SQLite database (metadata + tiles tables). This one could not be read.',
         sid: 'MrSID wavelet raster (LizardTech/Extensis). Decode is proprietary/impractical - identification only.',
         ecw: 'Enhanced Compression Wavelet raster (Hexagon/ERDAS). Decode is proprietary - identification only.',
         gdb: 'Esri File Geodatabase is a folder of .gdbtable members - drop the folder, not a single file.',
     };
     const NAMES = {
         grib: 'GRIB (WMO gridded binary)', grb: 'GRIB (WMO gridded binary)', grib2: 'GRIB2 (WMO gridded binary)',
-        nc: 'NetCDF', cdf: 'NetCDF (classic)', nc4: 'NetCDF-4',
+        cdf: 'NetCDF (classic)', nc4: 'NetCDF-4',
         pbf: 'OSM PBF (protobuf)', gpkg: 'GeoPackage (SQLite)', mbtiles: 'MBTiles (SQLite)',
         sid: 'MrSID raster', ecw: 'ECW raster', gdb: 'Esri File Geodatabase',
     };
@@ -1375,8 +1349,7 @@ export const PARSERS = {
     dt2: (c) => parseDted(c.file),
     dted: (c) => parseDted(c.file),
     asc: (c) => parseEsriAscii(c.file),
-    grd: (c) => parseEsriAscii(c.file),
-    hgt: (c) => parseHgt(c.file, c.file),
+    hgt: (c) => parseHgt(c.file),
     o5m: (c) => parseO5m(c.file, c.ext),
     o5c: (c) => parseO5m(c.file, c.ext),
     lyrx: (c) => parseLyrx(c.file),
@@ -1389,18 +1362,17 @@ export const PARSERS = {
     bil: (c) => parseBandRaster(c.file, c.ext),
     bip: (c) => parseBandRaster(c.file, c.ext),
     bsq: (c) => parseBandRaster(c.file, c.ext),
-    // Identification-only (rare AND hard, or needs a SQLite reader)
-    grib: (c) => idOnly(c.file, c.ext),
-    grb: (c) => idOnly(c.file, c.ext),
-    grib2: (c) => idOnly(c.file, c.ext),
-    nc: (c) => idOnly(c.file, c.ext),
-    cdf: (c) => idOnly(c.file, c.ext),
-    nc4: (c) => idOnly(c.file, c.ext),
-    pbf: (c) => idOnly(c.file, c.ext),
+    // Identification-only (rare AND hard), except the two SQLite readers
+    grib: (c) => idOnly(c.ext),
+    grb: (c) => idOnly(c.ext),
+    grib2: (c) => idOnly(c.ext),
+    cdf: (c) => idOnly(c.ext),
+    nc4: (c) => idOnly(c.ext),
+    pbf: (c) => idOnly(c.ext),
     gpkg: (c) => parseGpkg(c.file, c.ext),
     mbtiles: (c) => parseMbtiles(c.file, c.ext),
-    sid: (c) => idOnly(c.file, c.ext),
-    ecw: (c) => idOnly(c.file, c.ext),
-    gdb: (c) => idOnly(c.file, c.ext),
+    sid: (c) => idOnly(c.ext),
+    ecw: (c) => idOnly(c.ext),
+    gdb: (c) => idOnly(c.ext),
 };
 //# sourceMappingURL=parsers-geodata.js.map

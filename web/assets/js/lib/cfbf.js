@@ -25,7 +25,9 @@ const MAXREGSECT = 0xFFFFFFFA; // last regular sector id
 const ENDOFCHAIN = 0xFFFFFFFE; // end of a sector chain
 const FREESECT = 0xFFFFFFFF; // unallocated sector
 const NOSTREAM = 0xFFFFFFFF; // "no child/sibling" directory pointer
-const MINI_CUTOFF = 4096; // streams smaller than this live in the mini-stream
+// Streams smaller than this live in the mini-stream. The spec fixes it at 4096; a
+// header claiming more would route every stream through the mini-stream reader.
+const MINI_CUTOFF = 4096;
 // Directory entry object types.
 const T_UNKNOWN = 0, T_STORAGE = 1, T_STREAM = 2, T_ROOT = 5;
 // Coerce the input into a Uint8Array. Accepts a Blob/File, ArrayBuffer or
@@ -78,13 +80,10 @@ export async function openCfbf(input) {
         const byteOrder = u16(0x1C); // expect 0xFFFE (little-endian)
         const sectorShift = u16(0x1E);
         const miniSectorShift = u16(0x20);
-        const numDirSectors = u32(0x28); // 0 for the 512-byte sector version
-        const numFatSectors = u32(0x2C);
         const dirStart = u32(0x30);
         const miniFatStart = u32(0x3C);
         const numMiniFat = u32(0x40);
         const difatStart = u32(0x44);
-        const numDifat = u32(0x48);
         if (byteOrder !== 0xFFFE)
             return null;
         if (sectorShift !== 9 && sectorShift !== 12)
@@ -93,16 +92,16 @@ export async function openCfbf(input) {
             return null; // 64-byte mini-sectors
         const sectorSize = 1 << sectorShift; // 512 or 4096
         const miniSize = 1 << miniSectorShift; // 64
-        // The spec fixes the cutoff at 4096; a header claiming more would route every
-        // stream through the mini-stream reader.
-        const cutoff = MINI_CUTOFF;
-        const numSectors = Math.floor((bytes.length - 512) / sectorSize);
+        // The header fills a whole sector: with 4096-byte sectors (version 4) it is
+        // padded to 4096, so sector 0 starts at one sector in, not at byte 512.
+        const headerSize = sectorSize;
+        const numSectors = Math.floor((bytes.length - headerSize) / sectorSize);
         // Byte offset of regular sector `id` (sectors are numbered from after the
-        // 512-byte header). Returns -1 if out of range.
+        // header). Returns -1 if out of range.
         const sectorOffset = (id) => {
             if (id > MAXREGSECT)
                 return -1;
-            const off = 512 + id * sectorSize;
+            const off = headerSize + id * sectorSize;
             if (off < 0 || off + sectorSize > bytes.length + 1)
                 return -1;
             return off;
@@ -199,8 +198,8 @@ export async function openCfbf(input) {
             return written === size ? out : out.subarray(0, written);
         };
         // ---- directory stream ----
-        // For the 512-byte version numDirSectors is 0, so follow the FAT chain from
-        // dirStart until ENDOFCHAIN.
+        // The header's sector count is 0 for the 512-byte version, so follow the FAT
+        // chain from dirStart until ENDOFCHAIN.
         const dirChain = fatChain(dirStart, numSectors + 1);
         if (!dirChain.length)
             return null;
@@ -226,7 +225,6 @@ export async function openCfbf(input) {
             const o = i * 128;
             const nameLen = dirView.getUint16(o + 64, true); // bytes incl. terminating NUL
             const type = dirBytes[o + 66];
-            const color = dirBytes[o + 67];
             const left = dirView.getUint32(o + 68, true) >>> 0;
             const right = dirView.getUint32(o + 72, true) >>> 0;
             const child = dirView.getUint32(o + 76, true) >>> 0;
@@ -245,12 +243,7 @@ export async function openCfbf(input) {
                     name += String.fromCharCode(code);
                 }
             }
-            rawEntries.push({ index: i, name, type, color, left, right, child, startSect, size });
-        }
-        if (!rawEntries.length || rawEntries[0].type !== T_ROOT) {
-            // Root Entry must be the first directory entry.
-            if (!rawEntries.length)
-                return null;
+            rawEntries.push({ name, type, left, right, child, startSect, size });
         }
         const root = rawEntries[0];
         // ---- mini-stream + mini-FAT (for streams below the cutoff) ----
@@ -315,7 +308,7 @@ export async function openCfbf(input) {
         const readEntry = (e) => {
             if (!e || e.type !== T_STREAM)
                 return null;
-            if (e.size < cutoff)
+            if (e.size < MINI_CUTOFF)
                 return readMiniStream(e.startSect, e.size);
             return readFatStream(e.startSect, e.size);
         };
@@ -378,8 +371,7 @@ export async function openCfbf(input) {
                     }
                     return null;
                 }
-                const key = String(nameOrPredicate);
-                const e = byPath.get(key) || byName.get(key);
+                const e = byPath.get(nameOrPredicate) || byName.get(nameOrPredicate);
                 return e ? readEntry(e) : null;
             }
             catch (_) {
@@ -388,7 +380,6 @@ export async function openCfbf(input) {
         };
         return {
             version: majorVersion + '.' + minorVersion,
-            sectorSize,
             entries,
             rawEntries, // exposed for tree-walking consumers (e.g. attachment storages)
             names() { return entries.map((e) => e.name); },

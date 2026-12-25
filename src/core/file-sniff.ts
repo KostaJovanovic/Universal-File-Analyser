@@ -6,6 +6,7 @@
 
 import { fileExt } from './util.js';
 import { sniffGitObject } from '../renderers/gitobject.js';
+import type { Kind } from './types.js';
 
 /* This file is the answer to "it analyses correctly when I name it .pdf, but not
    when I drop it with no extension". classifyFile() never looks at bytes, so a
@@ -14,7 +15,7 @@ import { sniffGitObject } from '../renderers/gitobject.js';
 
    To teach Analyser a new magic: add the signature to the table in
    sniffFileType(), returning { kind, ext, label } where `kind` is a ROUTES key
-   and `ext` is what the proprietary/comic renderers key off.
+   and `ext` is what the proprietary renderer keys off.
 
    THE TRAP: anything that routes a file WITHOUT going through resolveKind() in
    app.js falls straight to the hex-dump renderer, because resolveKind is what
@@ -25,10 +26,10 @@ import { sniffGitObject } from '../renderers/gitobject.js';
 // Detect what a file ACTUALLY is from its leading bytes, independent of its name,
 // so a file with no extension (or an extension that lies) can still be analysed
 // correctly. Returns { kind, ext, label } where kind is a ROUTES key and ext
-// drives the proprietary/comic renderers, or null if nothing is recognised.
+// drives the proprietary renderer, or null if nothing is recognised.
 // Blob, not File: callers routinely sniff a *slice* of a file (the trailing-data
 // forensic card sniffs everything past the logical end), and only the bytes matter.
-export async function sniffFileType(file: Blob) {
+export async function sniffFileType(file: Blob): Promise<{ kind: Kind; ext: string; label: string } | null> {
   let b;
   try { b = new Uint8Array(await file.slice(0, 264).arrayBuffer()); } catch (_) { return null; }
   if (!b.length) return null;
@@ -45,7 +46,7 @@ export async function sniffFileType(file: Blob) {
   if (m([0x49, 0x49, 0x2A, 0x00]) || m([0x4D, 0x4D, 0x00, 0x2A])) return { kind: 'photo', ext: 'tiff', label: 'TIFF image' };
   // BigTIFF (magic 43, for files past 4 GB): the full 8-byte header - offset size 8, reserved 0.
   if (m([0x49, 0x49, 0x2B, 0x00, 0x08, 0x00, 0x00, 0x00]) || m([0x4D, 0x4D, 0x00, 0x2B, 0x00, 0x08, 0x00, 0x00])) return { kind: 'photo', ext: 'tiff', label: 'BigTIFF image' };
-  if (m([0x38, 0x42, 0x50, 0x53])) return { kind: 'proprietary', ext: 'psd', label: 'Photoshop PSD' };
+  if (m([0x38, 0x42, 0x50, 0x53])) return { kind: 'psd', ext: 'psd', label: 'Photoshop PSD' };
   if (a(0, 4) === 'RIFF') {
     const f = a(8, 4);
     if (f === 'WEBP') return { kind: 'photo', ext: 'webp', label: 'WebP image' };
@@ -60,11 +61,15 @@ export async function sniffFileType(file: Blob) {
     if (/3gp|3g2/i.test(brand)) return { kind: 'video', ext: '3gp', label: '3GP video' };
     return { kind: 'video', ext: 'mp4', label: 'MP4 video' };
   }
+  // Classic QuickTime: no ftyp box, the file opens on one of these atoms. Their size
+  // word starts with a zero byte, which text never does (mdat can be larger).
+  if (a(4, 4) === 'mdat' || (b[0] === 0 && ['moov', 'wide', 'free', 'skip', 'pnot'].includes(a(4, 4)))) return { kind: 'video', ext: 'mov', label: 'QuickTime video' };
   if (m([0x1A, 0x45, 0xDF, 0xA3])) return { kind: 'video', ext: 'mkv', label: 'Matroska / WebM video' };
   if (a(0, 4) === 'OggS') return { kind: 'audio', ext: 'ogg', label: 'Ogg audio' };
-  if (a(0, 3) === 'ID3' || (b[0] === 0xFF && (b[1] & 0xE0) === 0xE0)) return { kind: 'audio', ext: 'mp3', label: 'MP3 audio' };
+  // FF FE is a UTF-16 byte-order mark, and a frame header never has all four bitrate bits set.
+  if (a(0, 3) === 'ID3' || (b[0] === 0xFF && (b[1] & 0xE0) === 0xE0 && b[1] !== 0xFE && (b[2] & 0xF0) !== 0xF0)) return { kind: 'audio', ext: 'mp3', label: 'MP3 audio' };
   if (a(0, 4) === 'fLaC') return { kind: 'audio', ext: 'flac', label: 'FLAC audio' };
-  if (m([0x50, 0x4B, 0x03, 0x04]) || m([0x50, 0x4B, 0x05, 0x06])) return { kind: 'zip', ext: 'zip', label: 'ZIP archive' };
+  if (m([0x50, 0x4B, 0x03, 0x04]) || m([0x50, 0x4B, 0x05, 0x06]) || m([0x50, 0x4B, 0x07, 0x08])) return { kind: 'zip', ext: 'zip', label: 'ZIP archive' };
   if (a(0, 4) === 'Rar!') return { kind: 'proprietary', ext: 'rar', label: 'RAR archive' };
   if (m([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])) return { kind: 'proprietary', ext: '7z', label: '7-Zip archive' };
   // ar container: Unix ar (.a) and Microsoft COFF libraries (.lib) share "!<arch>\n".
@@ -111,8 +116,8 @@ export function isAppleDoubleName(name: string) {
 // scan's verdict can never drift from what actually opens. Returns
 // { kind, sniffedExt }; kind is a ROUTES key, or 'unknown' when nothing matched
 // (the caller then keeps the file's extension-based kind, e.g. 'extensionless').
-export async function resolveByContent(file: File) {
-  let kind = 'unknown';
+export async function resolveByContent(file: File): Promise<{ kind: Kind; sniffedExt: string | null }> {
+  let kind: Kind = 'unknown';
   let sniffedExt = null;
   try {
     const head = new Uint8Array(await file.slice(0, 128).arrayBuffer());
@@ -129,8 +134,6 @@ export async function resolveByContent(file: File) {
     // plist doctype / root element in the first bytes.
     else if (a(0, 8) === 'bplist00') { kind = 'proprietary'; sniffedExt = 'plist'; }
     else if (/^(\xEF\xBB\xBF)?\s*<\?xml[^>]*>\s*(<!DOCTYPE plist|<plist[\s>])/.test(a(0, 128))) { kind = 'proprietary'; sniffedExt = 'plist'; }
-    else if (a(0, 4) === '%PDF') kind = 'pdf';
-    else if (head[0] === 0x50 && head[1] === 0x4B) kind = 'zip';
     else if (a(0, 12) === 'IDEA - MAKER' || a(0, 14) === 'IEDA - PROFILE') { kind = 'proprietary'; sniffedExt = 'idea'; }
     else if (head[0] === 0x78 && head[1] === 0x56 && head[2] === 0x34 && head[3] === 0x12 &&
              head[12] === 0x44 && head[13] === 0x4A && head[14] === 0x49) { kind = 'proprietary'; sniffedExt = 'djifw'; }
@@ -144,16 +147,12 @@ export async function resolveByContent(file: File) {
     else if ((lowerExt === 'dat' || lowerName === 'unins000.dat') && a(0, 24) === 'Inno Setup Uninstall Log') { kind = 'proprietary'; sniffedExt = 'innouninstall'; }
     else if (lowerExt === 'res' && !head.slice(0, 64).includes(0) && /^[﻿\s]*(["/]|[A-Za-z_])/.test(a(0, 64)) && /[{}]/.test(await file.slice(0, 2048).text().catch(() => ''))) { kind = 'proprietary'; sniffedExt = 'valveres'; }
     else if (a(0, 14) === 'ANDROID BACKUP') { kind = 'proprietary'; sniffedExt = 'ab'; }
-    else {
-      const headStr = a(0, Math.min(head.length, 128));
-      if (headStr.trimStart().startsWith('<svg') || (headStr.includes('<svg') && headStr.includes('xmlns'))) kind = 'svg';
-      else if (/^\s*(<!doctype html|<html[\s>])/i.test(headStr)) { kind = 'proprietary'; sniffedExt = 'html'; }
-    }
-    // Broad magic table (images, audio, video, archives, PSD, ELF/EXE, DICOM, ...):
+    else if (/^\s*(<!doctype html|<html[\s>])/i.test(a(0, 128))) { kind = 'proprietary'; sniffedExt = 'html'; }
+    // Broad magic table (PDF, SVG, images, audio, video, archives, PSD, ELF/EXE, DICOM, ...):
     // routes a PNG saved as ".icon" or with no extension to the photo viewer, etc.
     if (kind === 'unknown') {
       const s = await sniffFileType(file);
-      if (s && s.kind) { kind = s.kind; if (s.kind === 'proprietary' || s.kind === 'comic') sniffedExt = s.ext; }
+      if (s && s.kind) { kind = s.kind; if (s.kind === 'proprietary') sniffedExt = s.ext; }
     }
     // Git loose objects / packfiles (zlib or PACK) - content-only, no extension.
     if (kind === 'unknown') { const git = await sniffGitObject(file); if (git) kind = 'git-object'; }

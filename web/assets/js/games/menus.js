@@ -3,9 +3,9 @@
    between the opening splash, the in-run pause overlay, and the settings view. Both
    freeze the sim and dim the field behind the panel. Also the small DOM builders (stat
    chips, full-width buttons, toggle switches) and the splash-screen decorative asteroids. */
-import { rand, pick, ARCHIVE_POOL, FILE_POOL } from './config.js';
-import { g, saveSettings } from './state.js';
-import { layout } from './geometry.js';
+import { pick, ARCHIVE_POOL, FILE_POOL } from './config.js';
+import { g, saveSettings, releaseInput } from './state.js';
+import { layout, randomSpot } from './geometry.js';
 import { restart, makeAsteroid } from './world.js';
 // Drives the Settings menu rows. type 'toggle' (default) renders a switch; 'select'
 // renders a segmented control over `options`. `apply` (optional) runs on change.
@@ -124,13 +124,9 @@ function selectRow(def) {
 // A few solid, drifting asteroids purely as splash-screen eye candy. solo+grace 0 keeps
 // them out of the wave-banner logic and gives them a normal outline.
 export function spawnSplashDecor() {
-    const { cx, cy, HW, HH, S } = g;
+    const { cx, cy, S } = g;
     for (const sz of [3, 3, 2, 2, 2, 1]) {
-        let x, y, tries = 0;
-        do {
-            x = cx + rand(-HW, HW) * 0.85;
-            y = cy + rand(-HH, HH) * 0.85;
-        } while (Math.hypot(x - cx, y - cy) < 110 * S && ++tries < 20);
+        const [x, y] = randomSpot(0.85, 110 * S, cx, cy);
         const a = makeAsteroid(x, y, sz, sz === 3 ? pick(ARCHIVE_POOL) : pick(FILE_POOL));
         a.solo = true;
         a.grace = 0;
@@ -193,11 +189,7 @@ export function openPause() {
     if (g.splash || g.gameOver || g.menuOpen)
         return;
     g.menuOpen = true;
-    // Drop any held input so nothing sticks while paused.
-    g.input.up = g.input.down = g.input.left = g.input.right = false;
-    g.input.rotL = g.input.rotR = g.input.thrust = g.input.fire = false;
-    g.joy.active = false;
-    g.joy.mag = 0;
+    releaseInput();
     if (g.pauseBtn)
         g.pauseBtn.textContent = '▶';
     renderPauseRoot();

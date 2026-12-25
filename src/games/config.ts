@@ -23,7 +23,7 @@ export const ARCHIVE_POOL = [...new Set([
 // itself an archive.
 export const FILE_POOL = [...new Set([
   ...PHOTO_EXTS, ...AUDIO_EXTS, ...VIDEO_EXTS, ...CSV_EXTS, ...SVG_EXTS, ...DOC_EXTS
-])].filter((e) => !ARCHIVE_EXTS.has(e) && !/^(zip|tgz|gz|tar|rar|7z|xz|bz2|zst)$/.test(e))
+])].filter((e) => !ARCHIVE_EXTS.has(e))
   .map((s) => '.' + s);
 
 // ---- Literal colours / fonts (the runtime theme tokens pulled from CSS live on `g`) ----
@@ -134,8 +134,8 @@ export const BOSS_UNLOCK_KEY = 'anr-asteroids-bossbeat';
 export const STARTWAVE_KEY = 'anr-asteroids-startwave';
 export const BESTWAVE_KEY = 'anr-asteroids-bestwave';   // highest wave ever reached; caps the start-wave picker
 export const LAYOUT_HINT_KEY = 'anr-asteroids-layouthint';   // dismissed the "your keyboard can't type WASD - use arrows" nudge
-// Leaderboard local memory is kept under non-anr keys so app.js's anrSweep
-// (which refreshes anr-* timestamps and would defeat a TTL) doesn't touch them.
+// Leaderboard local memory is kept under non-anr keys, so app.js's anrSweep
+// never expires it: the name is remembered for good.
 export const NAME_KEY = 'asteroids-name';
 export const SUBMIT_KEY = 'asteroids-submits';
 export const DAY_MS = 24 * 60 * 60 * 1000;

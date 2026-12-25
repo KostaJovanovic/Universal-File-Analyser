@@ -7,43 +7,18 @@
    with every page) has already applied the saved theme by the time this runs;
    here we only wire the toggle and keep persistence identical to app.js
    (anr-theme + a :ts stamp, 7-day TTL enforced by the bootstrap).
-   ES module (imports popups.js). Built into web/ by tools/build-docs-html.mjs. */
-import { wireFooterContact } from './popups.js';
+   ES module (imports popups.js); tools/build-docs-html.mjs writes its <script> tag. */
+import { wireFooterContact, wireThemeToggle, sizeFooterLinkback } from './popups.js';
 
 (function () {
   'use strict';
 
   // ----- Standard-footer "Email me!" button (Turnstile-gated mailto), shared
   //       verbatim with the rest of the site so the footer works the same here.
-  try { wireFooterContact(); } catch (e) { /* popups.js unavailable - footer link is non-critical */ }
+  wireFooterContact();
 
-  // ----- Size the linkback gif to match the "valjdakosta.com · 2026" line
-  //       above it, same as app.js does for every other page's footer.
-  var copyright = document.querySelector<HTMLElement>('.footer-copyright');
-  var linkback = document.querySelector<HTMLElement>('.footer-linkback');
-  if (copyright && linkback) linkback.style.width = copyright.offsetWidth + 'px';
-
-  // ----- Dark-mode toggle (label shows the CURRENT mode, like the main site) -----
-  var SUN = String.fromCodePoint(0x2600, 0xFE0E);   // sun + text-presentation VS
-  var MOON = String.fromCodePoint(0x263E, 0xFE0E);  // moon + text-presentation VS
-  function themeLabel() {
-    return document.documentElement.getAttribute('data-theme') === 'dark'
-      ? MOON + ' NIGHT' : SUN + ' DAY';
-  }
-  var btn = document.getElementById('darkToggle');
-  if (btn) {
-    btn.textContent = themeLabel();
-    btn.addEventListener('click', function () {
-      var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-      var next = isDark ? 'light' : 'dark';
-      document.documentElement.setAttribute('data-theme', next);
-      try {
-        localStorage.setItem('anr-theme', next);
-        localStorage.setItem('anr-theme:ts', Date.now().toString());
-      } catch (e) { /* private mode / quota */ }
-      btn!.textContent = themeLabel();
-    });
-  }
+  sizeFooterLinkback();
+  wireThemeToggle();
 
   // ----- Live component demos: make the buttons respond to clicks/taps the way
   //       the real controls do (visual only - no functionality; the CSS gives

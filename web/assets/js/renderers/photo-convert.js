@@ -4,8 +4,9 @@
    scan for RAW (fast, no decode), and ImageMagick-WASM as the heavyweight RAW
    fallback. Each loads its library lazily so a normal JPEG/PNG never pays for
    them. Used by photo.js (renderPhoto). */
-import { el, loadScript } from '../core/util.js';
+import { loadScript } from '../core/util.js';
 import { RAW_SUBIFD_MAX, RAW_DEMOSAIC_MAX_PX, CANVAS_EDGE_MAX } from '../core/limits.js';
+import { progressBlock } from './media-ui.js';
 const HEIC2ANY_URL = 'assets/vendor/heic2any.min.js';
 const MAGICK_WASM_URL = new URL('../../vendor/imagemagick/index.mjs', import.meta.url).href;
 const MAGICK_WASM_DIR = 'assets/vendor/imagemagick/';
@@ -236,78 +237,52 @@ export async function extractRawJpegs(file, { max = 12 } = {}) {
     }));
 }
 let magickReady = null;
-// Full RAW -> JPEG decode via ImageMagick-WASM (~15 MB, loaded once). Renders an
-// ASCII progress bar into `container` while the wasm downloads/initialises.
-export async function convertWithImageMagick(file, container, label) {
-    const barEl = el('div', { class: 'anr-progress-bar' }, '[                    ]');
-    const labelEl = el('div', { class: 'anr-progress-label' }, 'loading imagemagick (~15 mb)');
-    const wrap = el('div', { class: 'anr-progress' }, [barEl, labelEl]);
-    if (container)
-        container.appendChild(wrap);
-    function setBar(frac) {
-        const ch = parseFloat(getComputedStyle(barEl).fontSize) * 0.6 || 8;
-        const total = Math.max(10, Math.floor((barEl.parentElement.clientWidth - ch * 2) / ch));
-        const filled = Math.round(Math.max(0, Math.min(1, frac)) * total);
-        barEl.innerHTML = '[<span class="anr-bar-fill">' + '/'.repeat(filled) + '</span>' + ' '.repeat(total - filled) + ']';
-    }
+async function loadMagick({ bar, label }) {
     if (!magickReady) {
-        setBar(0);
         const mod = await import(MAGICK_WASM_URL);
-        const wasmBytes = await fetchWithProgress(MAGICK_WASM_DIR + 'magick.wasm', (p) => setBar(p * 0.9));
-        setBar(0.95);
-        labelEl.textContent = 'initialising';
+        const wasmBytes = await fetchWithProgress(MAGICK_WASM_DIR + 'magick.wasm', (p) => bar.set(p * 0.9));
+        bar.set(0.95);
+        label.textContent = 'initialising';
         await mod.initializeImageMagick(wasmBytes);
         magickReady = mod;
     }
-    setBar(1);
-    labelEl.textContent = label || 'converting raw';
-    const { ImageMagick, MagickFormat } = magickReady;
-    const data = new Uint8Array(await file.arrayBuffer());
-    return new Promise((resolve, reject) => {
-        try {
+    bar.set(1);
+    return magickReady;
+}
+// Full RAW -> JPEG decode via ImageMagick-WASM (~15 MB, loaded once). Renders an
+// ASCII progress bar into `container` while the wasm downloads/initialises.
+export async function convertWithImageMagick(file, container, label) {
+    const progress = progressBlock('loading imagemagick (~15 mb)');
+    if (container)
+        container.appendChild(progress.wrap);
+    try {
+        const { ImageMagick, MagickFormat } = await loadMagick(progress);
+        progress.label.textContent = label || 'converting raw';
+        const data = new Uint8Array(await file.arrayBuffer());
+        return await new Promise((resolve) => {
             ImageMagick.read(data, (image) => {
                 image.quality = 92;
                 image.write(MagickFormat.Jpeg, (jpegData) => {
-                    wrap.remove();
                     const blob = new Blob([jpegData], { type: 'image/jpeg' });
                     resolve(new File([blob], file.name.replace(/\.[^.]+$/, '.jpg'), { type: 'image/jpeg' }));
                 });
             });
-        }
-        catch (e) {
-            wrap.remove();
-            reject(e);
-        }
-    });
+        });
+    }
+    finally {
+        progress.wrap.remove();
+    }
 }
 // Decode EVERY frame/page of a multi-image file (multi-page TIFF, etc.) to PNG via
 // ImageMagick-WASM. Returns [{ width, height, blob /* image/png */ }, ...] in file
 // order, or [] on failure. Renders the same ASCII load bar into `container`.
 export async function readImagesAsPngs(file, container) {
-    const barEl = el('div', { class: 'anr-progress-bar' }, '[                    ]');
-    const labelEl = el('div', { class: 'anr-progress-label' }, 'loading imagemagick');
-    const wrap = el('div', { class: 'anr-progress' }, [barEl, labelEl]);
+    const progress = progressBlock('loading imagemagick');
     if (container)
-        container.appendChild(wrap);
-    function setBar(frac) {
-        const ch = parseFloat(getComputedStyle(barEl).fontSize) * 0.6 || 8;
-        const total = Math.max(10, Math.floor((barEl.parentElement.clientWidth - ch * 2) / ch));
-        const filled = Math.round(Math.max(0, Math.min(1, frac)) * total);
-        barEl.innerHTML = '[<span class="anr-bar-fill">' + '/'.repeat(filled) + '</span>' + ' '.repeat(total - filled) + ']';
-    }
+        container.appendChild(progress.wrap);
     try {
-        if (!magickReady) {
-            setBar(0);
-            const mod = await import(MAGICK_WASM_URL);
-            const wasmBytes = await fetchWithProgress(MAGICK_WASM_DIR + 'magick.wasm', (p) => setBar(p * 0.9));
-            setBar(0.95);
-            labelEl.textContent = 'initialising';
-            await mod.initializeImageMagick(wasmBytes);
-            magickReady = mod;
-        }
-        setBar(1);
-        labelEl.textContent = 'decoding pages';
-        const { ImageMagick, MagickFormat } = magickReady;
+        const { ImageMagick, MagickFormat } = await loadMagick(progress);
+        progress.label.textContent = 'decoding pages';
         const data = new Uint8Array(await file.arrayBuffer());
         const out = [];
         // The collection and its images are only valid inside this callback, so encode
@@ -326,7 +301,7 @@ export async function readImagesAsPngs(file, container) {
         return [];
     }
     finally {
-        wrap.remove();
+        progress.wrap.remove();
     }
 }
 let librawMod = null;
@@ -336,24 +311,17 @@ let librawMod = null;
 // libraw demosaics, white-balances and gamma-corrects it to an 8-bit (or 16-bit)
 // RGB buffer, which we paint to a canvas and hand back as a full-resolution JPEG.
 // Renders an ASCII progress bar into `container` while the decoder loads.
-export async function demosaicRaw(file, container) {
-    const barEl = el('div', { class: 'anr-progress-bar' }, '[                    ]');
-    const labelEl = el('div', { class: 'anr-progress-label' }, 'loading raw decoder');
-    const wrap = el('div', { class: 'anr-progress' }, [barEl, labelEl]);
+// `onSize` gets the sensor's own size, which the returned JPEG may be a sample of.
+export async function demosaicRaw(file, container, onSize) {
+    const { bar, label, wrap } = progressBlock('loading raw decoder');
     if (container)
         container.appendChild(wrap);
-    function setBar(frac) {
-        const ch = parseFloat(getComputedStyle(barEl).fontSize) * 0.6 || 8;
-        const total = Math.max(10, Math.floor((barEl.parentElement.clientWidth - ch * 2) / ch));
-        const filled = Math.round(Math.max(0, Math.min(1, frac)) * total);
-        barEl.innerHTML = '[<span class="anr-bar-fill">' + '/'.repeat(filled) + '</span>' + ' '.repeat(total - filled) + ']';
-    }
     try {
-        setBar(0.1);
+        bar.set(0.1);
         if (!librawMod)
             librawMod = await import(LIBRAW_URL);
-        setBar(0.4);
-        labelEl.textContent = 'decoding sensor data';
+        bar.set(0.4);
+        label.textContent = 'decoding sensor data';
         const LibRaw = librawMod.default || librawMod.LibRaw || librawMod;
         const raw = new LibRaw();
         const bytes = new Uint8Array(await file.arrayBuffer());
@@ -361,9 +329,11 @@ export async function demosaicRaw(file, container) {
         const img = await raw.imageData(); // { width, height, colors, bits, data }
         if (!img || !img.data || !img.width || !img.height)
             throw new Error('decoder returned no image');
-        setBar(0.85);
-        labelEl.textContent = 'building image';
+        bar.set(0.85);
+        label.textContent = 'building image';
         const { width, height, data } = img;
+        if (onSize)
+            onSize(width, height);
         const colors = img.colors || 3;
         const shift = (img.bits || 8) > 8 ? (img.bits - 8) : 0; // 16-bit -> 8-bit
         // A full-sensor canvas (60+ MP on current bodies) plus its ImageData is several
@@ -400,13 +370,10 @@ export async function demosaicRaw(file, container) {
         }
         catch (_) { }
         const blob = await new Promise((res) => cv.toBlob(res, 'image/jpeg', 0.95));
-        setBar(1);
-        wrap.remove();
         return new File([blob], file.name.replace(/\.[^.]+$/, '.jpg'), { type: 'image/jpeg' });
     }
-    catch (e) {
+    finally {
         wrap.remove();
-        throw e;
     }
 }
 //# sourceMappingURL=photo-convert.js.map

@@ -2,7 +2,7 @@
    Asteroids leaderboard card, and the per-day visitors/files trend chart.
    Extracted from app.js as a pure move; setupStatsPage() is called once from
    boot() and is a no-op on every page but /stats. */
-import { el, API_ORIGIN } from './util.js';
+import { el, svgEl } from './util.js';
 import { setupSectionFx } from './effects.js';
 import { hasFormatPage, formatPageHref } from './formats.js';
 // Local getElementById shorthand (mirrors app.js).
@@ -21,7 +21,7 @@ export async function setupStatsPage() {
     const TOP = 10;
     let data = null;
     try {
-        const resp = await fetch(API_ORIGIN + '/api/stats', { headers: { accept: 'application/json' } });
+        const resp = await fetch('/api/stats', { headers: { accept: 'application/json' } });
         if (!resp.ok)
             throw new Error('bad status');
         data = await resp.json();
@@ -134,35 +134,20 @@ export async function setupStatsPage() {
             }
         }
     }
-    const rawExts = Array.isArray(data.extensions) ? data.extensions : [];
+    const exts = Array.isArray(data.extensions) ? data.extensions : [];
     if (!body)
         return;
-    if (!rawExts.length) {
+    if (!exts.length) {
         body.innerHTML = '';
         body.appendChild(el('tr', {}, el('td', { class: 'stats-empty', colspan: '4' }, 'No files analysed yet.')));
         if (toggle)
             toggle.hidden = true;
         return;
     }
-    // Fold every unsupported entry into one "(unsupported)" bucket on the client too,
-    // not only in the Worker. A worker old enough to still send individual unsupported
-    // rows would otherwise render as several identical "Unsupported types" rows; this
-    // guarantees exactly one, whichever Worker version is live.
-    const exts = [];
-    let unsupportedTotal = 0;
-    for (const e of rawExts) {
-        if (e.supported)
-            exts.push(e);
-        else
-            unsupportedTotal += e.count;
-    }
-    if (unsupportedTotal > 0)
-        exts.push({ ext: '(unsupported)', supported: false, count: unsupportedTotal });
-    exts.sort((a, b) => (b.count - a.count) || (a.ext < b.ext ? -1 : 1));
     // Percentages are each extension's share of all analysed files (the real total,
     // not just the rows shown), so they read as a true share even when the list is
     // truncated to the top entries.
-    const total = data.files || rawExts.reduce((s, e) => s + e.count, 0) || 1;
+    const total = data.files || exts.reduce((s, e) => s + e.count, 0) || 1;
     const row = (e, i) => {
         // Supported extensions link to their own /formats/<ext> guide page (the same
         // full-wins routing the generator used, so the link can't 404); ones not in the
@@ -222,18 +207,6 @@ function niceCeil(v) {
     const nf = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
     return nf * p;
 }
-const _SVGNS = 'http://www.w3.org/2000/svg';
-function svgEl(tag, attrs, kids) {
-    const n = document.createElementNS(_SVGNS, tag);
-    if (attrs)
-        for (const k in attrs)
-            n.setAttribute(k, attrs[k]);
-    if (kids != null)
-        (Array.isArray(kids) ? kids : [kids]).forEach((c) => {
-            n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
-        });
-    return n;
-}
 const _fmtDay = (s, opts) => {
     const d = new Date(s + 'T00:00:00Z');
     return isNaN(d.getTime()) ? s : d.toLocaleDateString('en-GB', opts || { day: 'numeric', month: 'short' });
@@ -273,7 +246,7 @@ function renderStatsTrends(daily, totals) {
     const noteEl = $('statsTrendsNote');
     const modesEl = $('statsTrendsModes');
     const legendEl = $('statsTrendsLegend');
-    const rows = (Array.isArray(daily) ? daily : []).filter((d) => d && typeof d.day === 'string');
+    const rows = daily.filter((d) => d && typeof d.day === 'string');
     if (!rows.length) {
         card.hidden = true;
         return;
@@ -308,14 +281,21 @@ function renderStatsTrends(daily, totals) {
         return m;
     };
     const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    // Cancelling a tween drops its `done`, which is what reveals a series just switched
+    // on - so settle every line on what its button says.
+    const stopTween = () => {
+        if (!raf)
+            return;
+        cancelAnimationFrame(raf);
+        raf = 0;
+        for (const k of _TREND_SERIES)
+            chart.setShown(k, visible[k]);
+    };
     // Tween the y-scale from its current value to `to`, updating attributes each
     // frame (no DOM rebuild, so it stays smooth), then run `done`. Hiding the
     // larger series grows the smaller one to fill the chart.
     const animateTo = (to, done) => {
-        if (raf) {
-            cancelAnimationFrame(raf);
-            raf = 0;
-        }
+        stopTween();
         if (drawnMax == null || reduceMotion || Math.abs(to - drawnMax) < 0.5) {
             drawnMax = to;
             chart.apply(mode, drawnMax, visible);
@@ -368,10 +348,7 @@ function renderStatsTrends(daily, totals) {
             // Per-day and cumulative are different curves at very different scales, so
             // cross-fade the whole plot rather than morph it: fade out, snap to the new
             // mode + scale while invisible, fade back in.
-            if (raf) {
-                cancelAnimationFrame(raf);
-                raf = 0;
-            }
+            stopTween();
             if (reduceMotion) {
                 drawnMax = targetMax();
                 chart.apply(mode, drawnMax, visible);
@@ -398,6 +375,7 @@ function renderStatsTrends(daily, totals) {
             // Never let the user hide the last visible series (chart would go empty).
             if (!turningOn && _TREND_SERIES.filter((k) => visible[k]).length <= 1)
                 return;
+            stopTween();
             visible[key] = turningOn;
             btn.classList.toggle('is-off', !turningOn);
             btn.setAttribute('aria-pressed', String(turningOn));
@@ -463,7 +441,7 @@ function buildTrendChart(chartEl, daily, baseline, layout) {
     if (!chartEl)
         return { apply() { }, setShown() { }, fade() { } };
     const n = daily.length;
-    const L = layout || trendLayout();
+    const L = layout;
     const W = L.W;
     const H = L.H;
     const padL = L.padL;
@@ -541,7 +519,7 @@ function buildTrendChart(chartEl, daily, baseline, layout) {
     const linePath = (s, yFor) => s.map((val, i) => (i ? 'L' : 'M') + xFor(i).toFixed(1) + ' ' + yFor(val).toFixed(1)).join(' ');
     const areaPath = (s, yFor) => linePath(s, yFor) + ' L ' + xFor(n - 1).toFixed(1) + ' ' + yFor(0).toFixed(1)
         + ' L ' + xFor(0).toFixed(1) + ' ' + yFor(0).toFixed(1) + ' Z';
-    const state = { mode: 'daily', niceMax: 1, visible: { visitors: true, files: true }, series: trendSeries(daily, 'daily', baseline) };
+    const state = { niceMax: 1, visible: { visitors: true, files: true }, series: trendSeries(daily, 'daily', baseline) };
     const yFor = (val) => padT + plotH - (val / state.niceMax) * plotH;
     let hoverI = -1;
     const hideHover = () => {
@@ -552,8 +530,6 @@ function buildTrendChart(chartEl, daily, baseline, layout) {
         vFocus.style.opacity = '0';
     };
     const onMove = (e) => {
-        if (!state.series || !n)
-            return;
         const rect = svg.getBoundingClientRect();
         if (!rect.width)
             return;
@@ -616,7 +592,6 @@ function buildTrendChart(chartEl, daily, baseline, layout) {
         apply(mode, scaleMax, visible) {
             const step = Math.max(1, Math.ceil(niceCeil(Math.max(1, scaleMax) / TICKS)));
             state.niceMax = step * TICKS;
-            state.mode = mode;
             if (visible)
                 state.visible = visible;
             const s = trendSeries(daily, mode, baseline);
@@ -652,7 +627,7 @@ function buildTrendChart(chartEl, daily, baseline, layout) {
             const g = key === 'visitors' ? gVis : gFiles;
             g.style.opacity = on ? '1' : '0';
             g.style.pointerEvents = on ? '' : 'none';
-            if (!on && (key === 'visitors' ? vFocus : fFocus))
+            if (!on)
                 (key === 'visitors' ? vFocus : fFocus).style.opacity = '0';
         },
         // Fade the whole plot (CSS transition on the svg); `done` fires after it.

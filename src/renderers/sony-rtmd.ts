@@ -25,11 +25,10 @@
 import { el, row, rowHelp, h3help, downloadBlob, setPlayerFill } from '../core/util.js';
 import { registerSyncedVideo, getAudioOwner, getAudioCompanion } from '../core/video-sync.js';
 import { makePlayer } from './audio-player.js';
-import { MP4_SAMPLE_TABLE_MAX } from '../core/limits.js';
+import { MP4_SAMPLE_TABLE_MAX, MOOV_BOX_MAX } from '../core/limits.js';
 
 const ACCEL_LSB_PER_G = 8192;       // Sony accelerometer scale (z ~ 1 g at rest)
 const MAX_FRAMES = 600;             // cap rtmd samples read for the trace (decimated when exceeded)
-const MAX_MOOV = 32 * 1024 * 1024;  // sanity cap on the moov we'll buffer
 
 const fcc = (dv: DataView<ArrayBuffer>, p: number) => String.fromCharCode(dv.getUint8(p), dv.getUint8(p + 1), dv.getUint8(p + 2), dv.getUint8(p + 3));
 
@@ -177,7 +176,7 @@ function scalarFields(dv: DataView<any>, tags: any) {
 // Locate the rtmd track and return its sample table { samples, fps }, or null.
 async function openRtmd(file: File) {
   const moov = await findMoov(file);
-  if (!moov || moov.size > MAX_MOOV) return null;
+  if (!moov || moov.size > MOOV_BOX_MAX) return null;
   const dv = new DataView(await file.slice(moov.offset, moov.offset + moov.size).arrayBuffer());
   for (const trak of findAllBoxes(dv, 8, moov.size, 'trak')) {
     const ts = trak.offset + trak.headerSize, te = Math.min(trak.offset + trak.size, moov.size);
@@ -246,22 +245,20 @@ export async function extractSonyGyro(file: File) {
 // int16, with the original time stamp. Used by the CSV / Gyroflow exporters.
 const MAX_EXPORT_FRAMES = 36000;   // ~20 min at 30 fps - guards memory on huge clips
 
-export async function collectSonyImu(file: File, onProgress: (done: number, total: number) => void) {
+async function collectSonyImu(file: File, onProgress: (done: number, total: number) => void) {
   const table = await openRtmd(file);
   if (!table) return null;
   const fps = table.fps || 30;
   const total = Math.min(table.samples.length, MAX_EXPORT_FRAMES);
   const rows = [];
-  let perFrame = 0, hasGyro = false, hasAccel = false;
+  let perFrame = 0;
   for (let fi = 0; fi < total; fi++) {
-    if (onProgress && fi % 32 === 0) onProgress(fi, total);
+    if (fi % 32 === 0) onProgress(fi, total);
     const s = await readImuSample(file, table.samples[fi][0], table.samples[fi][1]);
     if (!s) continue;
     const g = s.g, a = s.a, n = Math.max(g ? g.length : 0, a ? a.length : 0);
     if (!n) continue;
     perFrame = Math.max(perFrame, n);
-    if (g) hasGyro = true;
-    if (a) hasAccel = true;
     for (let i = 0; i < n; i++) {
       const gi = g && g[i], ai = a && a[i];
       rows.push({
@@ -271,9 +268,9 @@ export async function collectSonyImu(file: File, onProgress: (done: number, tota
       });
     }
   }
-  if (onProgress) onProgress(total, total);
+  onProgress(total, total);
   if (!rows.length) return null;
-  return { fps, perFrame, rows, frames: total, totalFrames: table.samples.length, truncated: table.samples.length > total, hasGyro, hasAccel };
+  return { fps, perFrame, rows, frames: total, truncated: table.samples.length > total };
 }
 
 // ---- Export formats ----
@@ -326,8 +323,11 @@ const range = (arrs: any[]) => { let lo = Infinity, hi = -Infinity; for (const a
 const TRACE_COLORS = ['#e0533a', '#3ba776', '#3b82c4'];   // x/pitch, y/roll, z/yaw
 const MAX_CANVAS_W = 30000;                               // browser canvas width ceiling
 
-const fmtSec = (s: number) => (s >= 60 ? Math.floor(s / 60) + ':' + String(Math.round(s % 60)).padStart(2, '0')
-  : (Number.isInteger(s) ? s + 's' : s.toFixed(s < 1 ? 2 : 1) + 's'));
+const fmtSec = (s: number) => {
+  if (s < 60) return Number.isInteger(s) ? s + 's' : s.toFixed(s < 1 ? 2 : 1) + 's';
+  const t = Math.round(s);   // before splitting, or 119.6 reads 1:60
+  return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0');
+};
 
 // Nice time-grid tick positions (seconds) so labels stay ~60 px apart at this zoom.
 function timeGrid(duration: number, trackW: number) {
@@ -578,7 +578,7 @@ export function buildImuTimeline(d: any, file: File|null) {
 // re-reads). `playFile` is what the mini synced player mounts - normally the same
 // file, but when the browser can't decode the original codec the caller hands us
 // a playable H.264 proxy so the Motion timeline still plays.
-export function buildGyroCard(d: any, file: File, playFile: File|null = file) {
+export function buildGyroCard(d: any, file: File, playFile: File) {
   const card = el('div', { class: 'anr-card' });
   const [h, help] = h3help('Gyro & motion metadata',
     'Sony cameras save a small burst of motion-sensor readings for every frame - from a gyroscope (which senses rotation) and an accelerometer (which senses movement and tilt) - inside the MP4 video file’s "rtmd" timed-metadata track (metadata tied to the timeline). '
@@ -601,7 +601,7 @@ export function buildGyroCard(d: any, file: File, playFile: File|null = file) {
   card.appendChild(tbl);
 
   if ((d.hasGyro || d.hasAccel) && d.t.length) {
-    card.appendChild(buildImuTimeline(d, playFile || file || null));
+    card.appendChild(buildImuTimeline(d, playFile));
     card.appendChild(el('div', { style: 'margin:4px 0 2px' }, [
       el('span', { class: 'anr-hint', style: 'margin:0' }, 'Colours: '),
       el('span', { style: 'color:#e0533a' }, d.hasGyro ? 'pitch / X' : 'X'), el('span', { class: 'anr-hint', style: 'margin:0' }, ' · '),
@@ -612,12 +612,12 @@ export function buildGyroCard(d: any, file: File, playFile: File|null = file) {
   }
 
   // ---- Export ----
-  if (file && (d.hasGyro || d.hasAccel)) {
+  if (d.hasGyro || d.hasAccel) {
     let cached: any = null;                       // collected once, reused by both buttons
     const baseName = (file.name || 'video').replace(/\.[^.]+$/, '');
     const status = el('span', { class: 'anr-hint', style: 'margin:0' }, '');
     const run = async (btn: HTMLButtonElement, kind: string) => {
-      const csvBtn = btn; csvBtn.disabled = true; const label = csvBtn.textContent;
+      btn.disabled = true;
       try {
         if (!cached) {
           status.textContent = 'reading full-resolution IMU…';
@@ -630,7 +630,7 @@ export function buildGyroCard(d: any, file: File, playFile: File|null = file) {
           + (cached.truncated ? ' (truncated to first ' + cached.frames.toLocaleString() + ' frames)' : '');
       } catch (_) {
         status.textContent = 'export failed';
-      } finally { csvBtn.disabled = false; csvBtn.textContent = label; }
+      } finally { btn.disabled = false; }
     };
     const csvBtn = el('button', { type: 'button', class: 'anr-btn' }, 'Export CSV');
     const gcsvBtn = el('button', { type: 'button', class: 'anr-btn' }, 'Export Gyroflow (.gcsv)');

@@ -10,9 +10,10 @@
    Dependency-free: only the shared toolkit (util/binutil) and the shared
    Apple plist reader (lib/plist) are imported. */
 import { el, fmtBytes, preBlock, fmtDate, readSlice, readText } from '../core/util.js';
-import { Reader, ascii, cp437, latin1, utf8 } from '../core/binutil.js';
+import { Reader, ascii, hexBytes, latin1, utf8 } from '../core/binutil.js';
 import { PARSE_TEXT_MAX, SCAN_SMALL } from '../core/limits.js';
 import { parsePlist, unarchiveKeyed } from '../lib/plist.js';
+import { ident } from './parser-util.js';
 // ---------- small helpers ----------
 // A monospace block that preserves ASCII art (no wrapping, horizontal scroll).
 function monoBlock(text) {
@@ -21,10 +22,11 @@ function monoBlock(text) {
 // Parse an INI / freedesktop-style file into { section: { key: value } } plus an
 // ordered list of section names. Comments (#, ;) and blank lines are skipped.
 function parseIni(text) {
-    const out = {};
+    // No prototype: section and key names come from the file, "__proto__" included.
+    const out = Object.create(null);
     const order = [];
     let cur = '';
-    out[cur] = {};
+    out[cur] = Object.create(null);
     for (const raw of text.split(/\r?\n/)) {
         const line = raw.trim();
         if (!line || line[0] === '#' || line[0] === ';')
@@ -33,7 +35,7 @@ function parseIni(text) {
         if (sec) {
             cur = sec[1];
             if (!out[cur]) {
-                out[cur] = {};
+                out[cur] = Object.create(null);
                 order.push(cur);
             }
             continue;
@@ -174,34 +176,6 @@ async function parseDesktop(file) {
         if (e[k] != null)
             out[label] = e[k];
     }
-    return out;
-}
-// ---------- .nfo (CP437 scene art, or XML sidecar) ----------
-async function parseNfo(file) {
-    const bytes = await readSlice(file, 0, 2_000_000);
-    // Skip a UTF-8/UTF-16 BOM when deciding XML-vs-art.
-    let i = 0;
-    if (bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF)
-        i = 3;
-    const firstNonWs = (() => { let p = i; while (p < bytes.length && (bytes[p] === 0x20 || bytes[p] === 0x09 || bytes[p] === 0x0A || bytes[p] === 0x0D))
-        p++; return bytes[p]; })();
-    const isXml = firstNonWs === 0x3C; // '<'
-    let textOut;
-    if (isXml) {
-        textOut = utf8(bytes);
-    }
-    else {
-        textOut = cp437(bytes);
-    }
-    const lines = textOut.split(/\r?\n/);
-    const out = {
-        'Format': isXml ? 'NFO (XML sidecar)' : 'NFO (scene info, CP437)',
-        'Encoding': isXml ? 'UTF-8 / XML' : 'CP437 (DOS OEM)',
-        'Lines': lines.length,
-        'Characters': textOut.length,
-    };
-    const shown = textOut.length > 200000 ? textOut.slice(0, 200000) + '\n…(truncated)' : textOut;
-    out._sections = [{ title: isXml ? 'Document' : 'ASCII art', node: monoBlock(shown), open: true }];
     return out;
 }
 // ---------- systemd .service unit ----------
@@ -397,16 +371,11 @@ async function parseJob(file) {
         return null; // sanity: known .job file version is 1
     r.skip(16); // UUID
     const appNameOffset = r.u16();
-    const triggerOffset = r.u16();
+    r.skip(2); // trigger offset
     const errorRetryCount = r.u16();
-    const errorRetryInterval = r.u16();
-    const idleDeadline = r.u16();
-    const idleWait = r.u16();
+    r.skip(6); // retry interval, idle deadline, idle wait
     const priority = r.u32();
     const maxRunTime = r.u32();
-    const exitCode = r.u32();
-    const status = r.u32();
-    const flags = r.u32();
     const PRODUCTS = { 0x0400: 'Windows NT 4.0', 0x0500: 'Windows 2000', 0x0501: 'Windows XP', 0x0600: 'Windows Vista' };
     const out = {
         'Format': 'Windows Task Scheduler job (.job v1)',
@@ -463,18 +432,27 @@ async function parsePol(file) {
     const r = new Reader(b, true);
     r.skip(4);
     const version = r.u32();
-    // Records: '[' key ; value ; type ; size ; data ']' all UTF-16LE, ';' = 0x3B00.
-    // Count opening '[' (0x5B 0x00) brackets that start a record.
-    let records = 0;
-    for (let i = 8; i + 1 < b.length; i += 2) {
-        if (b[i] === 0x5B && b[i + 1] === 0x00)
-            records++;
+    // Records: [key;value;type;size;data] where the brackets and semicolons are
+    // UTF-16LE, key and value are NUL-terminated UTF-16LE, type and size are u32,
+    // and data is `size` raw bytes (which may hold any of those characters).
+    let records = 0, p = 8;
+    const skipStr = () => { while (p + 1 < b.length && (b[p] || b[p + 1]))
+        p += 2; p += 4; }; // the NUL and the ';'
+    while (p + 1 < b.length && b[p] === 0x5B && b[p + 1] === 0x00) {
+        p += 2;
+        skipStr();
+        skipStr();
+        p += 6; // type and ';'
+        if (p + 4 > b.length)
+            break;
+        p += 4 + 2 + r.seek(p).u32() + 2; // size, ';', data, ']'
+        records++;
     }
     return {
         'Format': 'Group Policy Registry.pol',
         'Signature': 'PReg',
         'Version': version,
-        'Policy records': records,
+        'Policy records': records + (file.size > b.length ? '+' : ''),
         'Note': 'Each record = [key;value;type;size;data] applied to HKLM/HKCU',
     };
 }
@@ -579,19 +557,6 @@ async function parseFontList(file) {
         out._sections.push({ title: 'Font folders (' + Object.keys(roots).length + ')', node: preBlock(topRoots.map(([d, n]) => n + '  ' + d).join('\n')), open: topRoots.length <= 6 });
     return out;
 }
-// ---------- identification-only (rare AND hard) ----------
-function identDsStore() {
-    return { 'Format': 'macOS .DS_Store', 'Note': 'Finder folder-view metadata (Buddy-allocator B-tree). Identification only.' };
-}
-function identThumbsDb() {
-    return { 'Format': 'Windows Thumbs.db', 'Note': 'OLE compound thumbnail cache (legacy Windows Explorer). Identification only.' };
-}
-function identDsym() {
-    return { 'Format': 'dSYM / DWARF debug info', 'Note': 'Mach-O debug symbols (DWARF). Identification only.' };
-}
-function identSdb() {
-    return { 'Format': 'Windows Shim Database (.sdb)', 'Note': 'Application Compatibility shim database. Identification only.' };
-}
 // ---------- Android shared-preferences XML / GCam config (.agc) ----------
 // Android stores app settings as <map> XML (<string>/<int>/<boolean>/<float>
 // children). Google Camera ports (GCam) ship their tuning as .agc files in this
@@ -622,24 +587,39 @@ async function parseAndroidPrefs(file, ext) {
         out._sections = [{ title: 'Keys (' + names.length + ')', node: preBlock(names.slice(0, 400).join('\n')) }];
     return out;
 }
-// ---------- Samsung Secure Folder / Smart Switch encrypted (.penc / .enc) ----------
-// Knox-encrypted blobs from a Samsung phone backup. .penc (packed encrypted app)
-// has a fixed 00 10 00 10 header; .enc (Secure Folder self item) has none. The
-// payload is AES-encrypted with a device-bound key, so this is identification only.
-async function parseSamsungEncrypted(file, ext) {
-    const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
-    const penc = head[0] === 0x00 && head[1] === 0x10 && head[2] === 0x00 && head[3] === 0x10;
+// ---------- Samsung Secure Folder / Smart Switch encrypted (.penc) ----------
+// A Knox-encrypted app package from a Samsung phone backup, with a fixed
+// 00 10 00 10 header. The payload is AES-encrypted with a device-bound key, so
+// this is identification only.
+function parseSamsungEncrypted(file, head) {
     const out = {
-        'Format': ext === 'penc'
-            ? 'Samsung Secure Folder encrypted package (.penc)'
-            : 'Samsung Secure Folder / Smart Switch encrypted item (.' + ext + ')',
+        'Format': 'Samsung Secure Folder encrypted package (.penc)',
         'Encryption': 'AES (Samsung Knox), device-bound key',
         'Size': fmtBytes(file.size),
     };
-    if (penc)
+    if (head[0] === 0x00 && head[1] === 0x10 && head[2] === 0x00 && head[3] === 0x10)
         out['Header'] = '00 10 00 10';
     out['Note'] = 'Encrypted on a Samsung phone (Secure Folder / Smart Switch). The original (often an APK or app data) cannot be decrypted off-device.';
     return out;
+}
+// ---------- Encrypted file (.enc) ----------
+// A generic suffix. Only `openssl enc` marks its output: "Salted__" and 8 bytes
+// of salt.
+function parseEnc(file, head) {
+    if (ascii(head, 0, 8) === 'Salted__' && head.length >= 16) {
+        return {
+            '_app': 'OpenSSL encrypted file',
+            'Format': 'OpenSSL encrypted file (openssl enc)',
+            'Salt': hexBytes(head, '', 8, 8),
+            'Size': fmtBytes(file.size),
+            'Note': 'Encrypted with a password. The cipher is not stored in the file, so both are needed to open it.',
+        };
+    }
+    return {
+        'Format': 'Encrypted file (.enc)',
+        'Size': fmtBytes(file.size),
+        'Note': 'Many tools use .enc for encrypted data, Samsung Secure Folder and backup programs among them. Nothing in the file says which one made it.',
+    };
 }
 // ---------- Samsung Smart Switch backup container (.bk) ----------
 async function parseSamsungBackup(file) {
@@ -707,7 +687,7 @@ async function parseMacPlist(file, ext) {
             out['Note'] = 'No clip data in the file. Clippings from older macOS kept it in the resource fork, which is lost when the file leaves a Mac.';
     }
     else if (ext === 'inetloc' || ext === 'fileloc' || ext === 'afploc' || ext === 'ftploc') {
-        const u = v.URL || v.url || (v.URLPrefixLength != null && v.URL);
+        const u = v.URL || v.url;
         if (u)
             out['URL'] = String(u);
         if (typeof u === 'string' && /^file:/i.test(u)) {
@@ -1032,11 +1012,10 @@ export const PARSERS = {
     rss: (c) => parseFeed(c.file),
     atom: (c) => parseFeed(c.file),
     agc: (c) => parseAndroidPrefs(c.file, c.ext),
-    penc: (c) => parseSamsungEncrypted(c.file, c.ext),
-    enc: (c) => parseSamsungEncrypted(c.file, c.ext),
+    penc: (c) => parseSamsungEncrypted(c.file, c.head),
+    enc: (c) => parseEnc(c.file, c.head),
     bk: (c) => parseSamsungBackup(c.file),
     desktop: (c) => parseDesktop(c.file),
-    nfo: (c) => parseNfo(c.file),
     service: (c) => parseService(c.file),
     crash: (c) => parseCrash(c.file),
     ab: (c) => parseAb(c.file),
@@ -1044,10 +1023,10 @@ export const PARSERS = {
     pol: (c) => parsePol(c.file),
     lst: (c) => parseFontList(c.file),
     // identification-only (rare AND hard)
-    ds_store: () => identDsStore(),
-    thumbsdb: () => identThumbsDb(),
-    dsym: () => identDsym(),
-    dwarf: () => identDsym(),
-    sdb: () => identSdb(),
+    ds_store: ident('macOS .DS_Store', 'Finder folder-view metadata (Buddy-allocator B-tree). Identification only.'),
+    thumbsdb: ident('Windows Thumbs.db', 'OLE compound thumbnail cache (legacy Windows Explorer). Identification only.'),
+    dsym: ident('dSYM / DWARF debug info', 'Mach-O debug symbols (DWARF). Identification only.'),
+    dwarf: ident('dSYM / DWARF debug info', 'Mach-O debug symbols (DWARF). Identification only.'),
+    sdb: ident('Windows Shim Database (.sdb)', 'Application Compatibility shim database. Identification only.'),
 };
 //# sourceMappingURL=parsers-osmisc.js.map

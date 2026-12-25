@@ -21,7 +21,8 @@ import { encodeWav } from './video-avi.js';
 
 function fmtDuration(sec: number) {
   if (!isFinite(sec) || sec <= 0) return '-';
-  const m = Math.floor(sec / 60), s = Math.round(sec % 60);
+  sec = Math.round(sec);   // round before splitting, or 119.6 reads 1:60
+  const m = Math.floor(sec / 60), s = sec % 60;
   return m + ':' + String(s).padStart(2, '0');
 }
 
@@ -136,13 +137,16 @@ export async function renderTrackerModule(file: File, resultsEl: HTMLElement) {
     audioBuffer = null;
   }
 
-  await renderAudio(audioFile, resultsEl, {
+  // Its own slot: renderAudio clears its container (which would take the card above
+  // with it), and an inline run stops itself when that container is removed.
+  const slot = el('div');
+  resultsEl.appendChild(slot);
+  await renderAudio(audioFile, slot, {
     inline: true,
     audioBuffer,
     playbackFile: audioFile,
     declaredLossless: false,
     download: true,
     downloadLabel: 'Download rendered audio (WAV)',
-    sourceNote: 'Rendered from ' + (file.name || 'the module') + ' on this device.',
   });
 }

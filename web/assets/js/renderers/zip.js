@@ -409,4 +409,17 @@ export async function openZip(file, maxBytes) {
         match: (re) => entries.filter((e) => re.test(e.name)),
     };
 }
+// Resolve a relationship target or href against the part it came from. A leading
+// "/" is the package root.
+export function resolveRel(basePath, target) {
+    const full = target.startsWith('/') ? target : basePath.slice(0, basePath.lastIndexOf('/') + 1) + target;
+    const out = [];
+    for (const p of full.split('/')) {
+        if (p === '..')
+            out.pop();
+        else if (p !== '.' && p !== '')
+            out.push(p);
+    }
+    return out.join('/');
+}
 //# sourceMappingURL=zip.js.map

@@ -17,7 +17,7 @@
    So this viewer extracts and presents all of that rather than faking a timeline.
    Everything is read on-device; nothing is uploaded. */
 import { el, row, rowHelp, h3help, fmtBytes, integrityCard, errorCard } from '../core/util.js';
-const MAX_BYTES = 64 * 1024 * 1024; // .veg projects are small; cap defensively
+import { SCAN_MED } from '../core/limits.js';
 // Known Sony/MAGIX plugin ids -> friendly names (fallback derives from the id).
 const FX_NAMES = {
     solidcolor: 'Solid Color', titlesandtext: 'Titles & Text', cookiecutter: 'Cookie Cutter',
@@ -84,21 +84,16 @@ function parseVegas(buf) {
     // Media generators / video FX, with instance counts. Plugin ids look like
     // {Svfx:com.sonycreativesoftware:titlesandtext}; "META:\Video Generator\{...}"
     // markers count how many instances are placed.
-    const fx = new Map(); // id -> { count }
+    const fx = new Map(); // id -> instances
     const idRe = /\{Svfx:[^:}]*:([a-z0-9_]+)\}/i;
     for (const s of all) {
         const m = s.match(idRe);
         if (!m)
             continue;
         const id = m[1].toLowerCase();
-        const isInstance = /^META:\\Video Generator/i.test(s);
-        const cur = fx.get(id) || { count: 0, seen: false };
-        if (isInstance)
-            cur.count += 1;
-        cur.seen = true;
-        fx.set(id, cur);
+        fx.set(id, (fx.get(id) || 0) + (/^META:\\Video Generator/i.test(s) ? 1 : 0));
     }
-    const generators = [...fx.entries()].map(([id, v]) => ({ id, name: fxName(id), count: v.count })).sort((a, b) => b.count - a.count);
+    const generators = [...fx].map(([id, count]) => ({ id, name: fxName(id), count })).sort((a, b) => b.count - a.count);
     // Title / text content stored as RTF. Require a \par (actual paragraph text) so
     // the bare font-table header ({\rtf1…\fonttbl…Verdana;}) isn't mistaken for text.
     const texts = [];
@@ -156,7 +151,7 @@ export async function renderVegas(file, resultsEl) {
     resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading "${file.name}"…`));
     let buf;
     try {
-        buf = new Uint8Array(await file.slice(0, MAX_BYTES).arrayBuffer());
+        buf = new Uint8Array(await file.slice(0, SCAN_MED).arrayBuffer());
     }
     catch (e) {
         resultsEl.innerHTML = '';
@@ -183,6 +178,8 @@ export async function renderVegas(file, resultsEl) {
     tbl.appendChild(rowHelp('Media generators / FX', String(data.generators.length) + (data.genInstances ? ` (${data.genInstances} instances)` : ''), 'VEGAS plugins used in the project - "generators" that create their own imagery, such as titles and solid-colour backgrounds, plus video effects (FX) applied to clips.'));
     if (data.texts.length)
         tbl.appendChild(rowHelp('Text events', String(data.texts.length), 'In VEGAS an "event" is a clip placed on the timeline; a text event is a title or caption placed this way.'));
+    if (file.size > SCAN_MED)
+        tbl.appendChild(row('Read', 'the first ' + fmtBytes(SCAN_MED) + ' only'));
     tbl.appendChild(row('Size', fmtBytes(file.size)));
     meta.appendChild(tbl);
     resultsEl.appendChild(meta);

@@ -10,7 +10,7 @@
      - the design manifest              (Manifest.dat, for the Fusion doc version)
      - a count of the solid bodies and embedded appearance assets
    so dropping a design shows the model and what it is, not an "unknown blob". */
-import { el, row, rowHelp, h3help, fmtBytes, integrityCard, errorCard } from '../core/util.js';
+import { el, row, rowHelp, h3help, fmtBytes, integrityCard, errorCard, blobImg } from '../core/util.js';
 import { openZip } from './zip.js';
 // docstruct.type / .subtype come through as kebab-case tokens; map the common
 // ones to a clean label and fall back to a prettified form for the rest.
@@ -118,7 +118,6 @@ export async function renderF3d(file, resultsEl) {
     // ---- counts ----
     const bodies = findEntries(zip, /Breps\.BlobParts\/.*\.smb$/i).length;
     const appearances = findEntries(zip, /\.protein$/i).length;
-    const meshes = findEntries(zip, /Fusion_mesh_\d+$/i).length;
     // ---- identity / readout card ----
     const card = el('div', { class: 'anr-card' });
     card.appendChild(el('h3', {}, 'Autodesk Fusion 360 design'));
@@ -149,13 +148,10 @@ export async function renderF3d(file, resultsEl) {
                 const [ph, phelp] = h3help('Preview', 'The thumbnail image Fusion 360 rendered and saved inside the file, so it can be shown without rebuilding the model.');
                 pv.appendChild(ph);
                 pv.appendChild(phelp);
-                const url = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
-                const img = el('img', {
-                    src: url, alt: 'Fusion 360 model preview', loading: 'lazy',
+                pv.appendChild(blobImg(new Blob([bytes], { type: 'image/png' }), {
+                    alt: 'Fusion 360 model preview', loading: 'lazy',
                     style: 'max-width:100%; height:auto; border:1px solid var(--rule); background:var(--surface);',
-                });
-                img.addEventListener('load', () => URL.revokeObjectURL(url), { once: true });
-                pv.appendChild(img);
+                }));
                 resultsEl.insertBefore(pv, resultsEl.firstChild);
             }
         }

@@ -26,14 +26,16 @@ const FILE_TLDS = new Set([
   'zip', 'gz', 'tar', 'bz2', 'xz', 'rar', '7z', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
 ]);
 
+const MAX_FOUND = 300;    // kept per bucket
+const MAX_SHOWN = 100;    // listed per section
+
 // Extract indicators of compromise / interest from a block of text. Returns
 // { urls, ips, domains, emails }, each a deduped, capped array (insertion order).
-export function extractIndicators(text: string, opts: any = {}) {
-  const cap = opts.cap || 300;
+function extractIndicators(text: string) {
   const out: Indicators = { urls: [], ips: [], domains: [], emails: [] };
   if (!text) return out;
   const seen: Record<IndicatorKind, Set<string>> = { urls: new Set(), ips: new Set(), domains: new Set(), emails: new Set() };
-  const add = (k: IndicatorKind, v: string) => { if (v && !seen[k].has(v) && out[k].length < cap) { seen[k].add(v); out[k].push(v); } };
+  const add = (k: IndicatorKind, v: string) => { if (v && !seen[k].has(v) && out[k].length < MAX_FOUND) { seen[k].add(v); out[k].push(v); } };
 
   // Every pattern below is length-bounded: the text is a whole file, and an
   // unbounded run (`a.a.a.a...` for megabytes) made the email and domain scans
@@ -59,12 +61,11 @@ export function extractIndicators(text: string, opts: any = {}) {
   const ipRe = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
   while ((mm = ipRe.exec(work))) add('ips', mm[0]);
   // Bare domains (a dotted hostname ending in a 2+ char alpha TLD), skipping the
-  // filename-shaped ones and anything that's actually an IP.
+  // filename-shaped ones.
   const domRe = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,16}([a-z]{2,24})\b/gi;
   while ((mm = domRe.exec(work))) {
     const dom = mm[0].toLowerCase();
     if (FILE_TLDS.has(mm[1].toLowerCase())) continue;
-    if (/^\d+(?:\.\d+)+$/.test(dom)) continue;
     add('domains', dom);
   }
   return out;
@@ -81,10 +82,9 @@ const LOOKUPS: Record<string, (v: string) => string[][]> = {
 
 // Build a "Network indicators" card from extracted indicators, or null if none.
 // Each value carries small lookup links; per-section list capped for sanity.
-export function osintCard(ind: Indicators, opts: any = {}) {
+function osintCard(ind: Indicators) {
   const total = ind.urls.length + ind.ips.length + ind.domains.length + ind.emails.length;
   if (!total) return null;
-  const limit = opts.limit || 100;
   const card = el('div', { class: 'anr-card' });
   const [h, help] = h3help('Network indicators',
     'Each value carries one-click links to public OSINT lookup services (such as VirusTotal, urlscan, AbuseIPDB and Shodan). '
@@ -97,16 +97,16 @@ export function osintCard(ind: Indicators, opts: any = {}) {
     if (!items.length) return;
     card.appendChild(el('div', { class: 'anr-readout-section' }, title + ' (' + items.length + ')'));
     const list = el('div', { class: 'anr-osint-list' });
-    for (const v of items.slice(0, limit)) {
+    for (const v of items.slice(0, MAX_SHOWN)) {
       const r = el('div', { class: 'anr-osint-row' });
       r.appendChild(el('span', { class: 'anr-osint-val' }, v));
-      for (const [label, href] of (LOOKUPS[kind] ? LOOKUPS[kind](v) : [])) {
+      for (const [label, href] of LOOKUPS[kind](v)) {
         r.appendChild(el('a', { class: 'anr-osint-lk', href, target: '_blank', rel: 'noopener noreferrer nofollow' }, label));
       }
       list.appendChild(r);
     }
     card.appendChild(list);
-    if (items.length > limit) card.appendChild(el('p', { class: 'anr-hint', style: 'margin-top:4px;' }, 'Showing first ' + limit + ' of ' + items.length + '.'));
+    if (items.length > MAX_SHOWN) card.appendChild(el('p', { class: 'anr-hint', style: 'margin-top:4px;' }, 'Showing first ' + MAX_SHOWN + ' of ' + items.length + '.'));
   };
   section('URLs', ind.urls, 'url');
   section('IP addresses', ind.ips, 'ip');
@@ -116,6 +116,6 @@ export function osintCard(ind: Indicators, opts: any = {}) {
 }
 
 // Convenience: extract from text and return a ready card (or null). Guarded.
-export function buildOsintCard(text: string, opts?: any) {
-  try { return osintCard(extractIndicators(text || '', opts), opts); } catch (_) { return null; }
+export function buildOsintCard(text: string) {
+  try { return osintCard(extractIndicators(text)); } catch (_) { return null; }
 }

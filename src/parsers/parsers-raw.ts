@@ -5,6 +5,7 @@
    handled by the photo renderer; these are the adjustment recipes. */
 
 import { preBlock, readSlice, readText } from '../core/util.js';
+import { PARSE_TEXT_MAX } from '../core/limits.js';
 import { parsePlist } from '../lib/plist.js';
 import type { Row, ParseFn } from '../core/types.js';
 
@@ -24,7 +25,7 @@ async function parseAae(file: File) {
 
 // RawTherapee .pp3 processing profile (INI-style).
 async function parsePp3(file: File) {
-  const text = await file.text();
+  const text = await readText(file, PARSE_TEXT_MAX);
   if (!/\[(Version|General|Exposure|RAW|White Balance)\]/i.test(text)) return null;
   const ver = (text.match(/AppVersion\s*=\s*([^\r\n]+)/i) || [])[1] || (text.match(/^Version\s*=\s*([^\r\n]+)/im) || [])[1];
   const sections = Array.from(text.matchAll(/^\[([^\]]+)\]/gm)).map((m) => m[1]);

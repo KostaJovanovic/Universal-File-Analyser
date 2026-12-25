@@ -10,8 +10,8 @@ import { buildEmbeddedImagesCard } from './embedded-images.js';
 import { WALL_PARSE } from '../core/limits.js';
 
 // Parse the icon directory into per-image entries. Returns
-// { type /* 1 icon, 2 cursor */, entries:[{ w, h, bitCount, colorCount, planes,
-// bytesInRes, imageOffset, isPng, blob /* 1-entry .ico */, png /* Blob|null */ }] }
+// { type /* 1 icon, 2 cursor */, entries:[{ w, h, bitCount, bytesInRes, isPng,
+// blob /* 1-entry .ico */, png /* Blob|null */ }] }
 // or null if the bytes aren't a valid ICO/CUR.
 export function parseIcoEntries(buf: ArrayBuffer | null | undefined) {
   if (!buf || buf.byteLength < 6) return null;
@@ -57,7 +57,7 @@ export function parseIcoEntries(buf: ArrayBuffer | null | undefined) {
     out.set(data, 22);
 
     entries.push({
-      w, h, colorCount, planes, bitCount, bytesInRes, imageOffset, isPng,
+      w, h, bitCount, bytesInRes, isPng,
       blob: new Blob([out], { type: 'image/x-icon' }),
       png: isPng ? new Blob([data.slice()], { type: 'image/png' }) : null,
     });

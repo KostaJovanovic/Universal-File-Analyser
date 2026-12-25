@@ -10,7 +10,7 @@ import { drawBoss, drawBossBar, drawMegaMessage, BOSS_NAMES } from './boss.js';
 // Fixed HUD font strings, built once. Setting ctx.font from these avoids the per-frame
 // string concatenation (and its garbage) that the HUD/leaderboard otherwise do ~15x a
 // frame. Variable-size fonts (the wave banner, asteroid labels) are cached at their source.
-const F10 = '10px ' + MONO, F11 = '11px ' + MONO, F12 = '12px ' + MONO, F13 = '13px ' + MONO, F14 = '14px ' + MONO, F15 = '15px ' + MONO, F18 = '18px ' + MONO, F34 = '34px ' + MONO;
+const F10 = '10px ' + MONO, F11 = '11px ' + MONO, F12 = '12px ' + MONO, F13 = '13px ' + MONO, F15 = '15px ' + MONO, F18 = '18px ' + MONO;
 // The glowing scope frame (outer accent border + glow + inner hairline) is static
 // between layouts, yet a per-frame shadowBlur over a full-field rectangle is one of
 // the most expensive ops the canvas can do (a software blur across the whole field,
@@ -780,26 +780,6 @@ function nukeFlash() {
     if (g.nukeEl.style.opacity !== v)
         g.nukeEl.style.opacity = v;
 }
-function gameOverScreen() {
-    const ctx = g.ctx, { cx, cy, ACCENT, MUTED, ON_DARK } = g;
-    ctx.textAlign = 'center';
-    ctx.fillStyle = ACCENT;
-    ctx.font = F34;
-    ctx.fillText('GAME OVER', cx, cy - 16);
-    ctx.fillStyle = ON_DARK;
-    ctx.font = F15;
-    ctx.fillText('score ' + g.score + ' · wave ' + g.wave, cx, cy + 14);
-    if (g.newHigh) {
-        ctx.fillStyle = POWERUP_DEF.health.color;
-        ctx.font = F14;
-        ctx.fillText('★ NEW HIGH SCORE', cx, cy + 36);
-    }
-    else {
-        ctx.fillStyle = MUTED;
-        ctx.font = F13;
-        ctx.fillText('high ' + g.highScore, cx, cy + 36);
-    }
-}
 // The global top 5, drawn down the left margin. Hidden on narrow / mobile layouts.
 function drawLeaderboard() {
     if (!g.leaderboard.length)
@@ -854,7 +834,7 @@ export function render() {
     const ctx = g.ctx, { dpr, W, H, cx, cy, HW, HH, ACCENT, settings, boss } = g;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
-    // Screen shake during the mega's cinematic send-off (the serpent shakes its own corpse instead).
+    // Screen shake during the mega's cinematic send-off.
     if (boss && boss.dying && boss.type === 'megastructure') {
         const t = boss.outroT, amp = (t < 4 ? 1.5 + t * 1.5 : Math.max(0, 7.5 - (t - 4) * 1.3)) * g.S;
         if (amp > 0)
@@ -928,8 +908,5 @@ export function render() {
     if (settings.showFps)
         drawFps();
     nukeFlash();
-    // The end-of-game DOM card carries the headline + board now; the canvas version is a fallback.
-    if (g.gameOver && !g.endPanel)
-        gameOverScreen();
 }
 //# sourceMappingURL=render.js.map

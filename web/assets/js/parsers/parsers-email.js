@@ -7,32 +7,21 @@
    and `_previewNode` for an inline preview (e.g. a vCard PHOTO).
    Return null to fall back to the generic identification card.
 
-   Everything here is dependency-free and text-based: MIME/eml, mbox, iCalendar,
-   vCard, vCalendar, LDIF and Windows .contact XML are all line-oriented. The
-   heavy binary-container PIM formats (msg/pst/ost/nsf/edb/dbx) need an OLE/CFBF
-   or proprietary DB engine we don't ship, so they get an identification-only
+   Mostly text: mbox, iCalendar, vCard, vCalendar, LDIF and Windows .contact XML.
+   .msg and .oft are read through lib/cfbf. The database stores (pst/ost/edb/dbx)
+   need a proprietary engine we don't ship, so they get an identification-only
    card. */
-import { el, row, fmtBytes, preBlock, readSlice } from '../core/util.js';
-import { findBytes, latin1, utf8, utf16, filetimeToDate } from '../core/binutil.js';
-import { parsePlist } from '../lib/plist.js';
+import { fmtBytes, preBlock, readSlice, readText } from '../core/util.js';
+import { ascii, findBytes, latin1, utf8, utf16, filetimeToDate } from '../core/binutil.js';
 import { openCfbf } from '../lib/cfbf.js';
 import { openZip } from '../renderers/zip.js';
 import { buildEmbeddedImagesCard } from '../renderers/embedded-images.js';
 import { EMBEDDED_IMAGES_MAX } from '../core/limits.js';
+import { ident } from './parser-util.js';
 // ---------- shared helpers ----------
 // How large a slice we read for the text-based formats (most mail/calendar
 // files are small; for mbox/big calendars we sample the head).
 const SAMPLE = 4 * 1024 * 1024; // 4 MB
-// Decode a slice of a File as text, tolerant of encoding (we only need ASCII-ish
-// headers). Returns '' on failure.
-async function readText(file, max = SAMPLE) {
-    try {
-        return await file.slice(0, Math.min(file.size, max)).text();
-    }
-    catch (_) {
-        return '';
-    }
-}
 // Split a raw email/message blob into [rawHeaders, body] on the first blank line.
 function splitHeaderBody(raw) {
     const m = raw.match(/\r?\n\r?\n/);
@@ -74,44 +63,45 @@ function parseHeaders(rawHeaders) {
 function decodeRfc2047(s) {
     if (!s || s.indexOf('=?') < 0)
         return s || '';
-    return s.replace(/=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g, (full, charset, enc, data) => {
+    return s.replace(/(\?=)\s+(?==\?)/g, '$1') // the space between two encoded words is not part of the text
+        .replace(/=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g, (full, charset, enc, data) => {
         try {
-            let bytes;
-            if (enc.toLowerCase() === 'b') {
-                const bin = atob(data.replace(/\s+/g, ''));
-                bytes = new Uint8Array(bin.length);
-                for (let i = 0; i < bin.length; i++)
-                    bytes[i] = bin.charCodeAt(i);
-            }
-            else {
-                // quoted-printable, '_' = space
-                const txt = data.replace(/_/g, ' ');
-                const arr = [];
-                for (let i = 0; i < txt.length; i++) {
-                    if (txt[i] === '=' && i + 2 < txt.length) {
-                        arr.push(parseInt(txt.substr(i + 1, 2), 16));
-                        i += 2;
-                    }
-                    else
-                        arr.push(txt.charCodeAt(i));
-                }
-                bytes = new Uint8Array(arr);
-            }
-            // The declared charset (minus an RFC 2231 "*lang" suffix) when the browser
-            // knows it - Shift_JIS, KOI8-R, GB2312, windows-1251 and the rest - else latin1.
-            let dec;
-            try {
-                dec = new TextDecoder(charset.split('*')[0].trim(), { fatal: false });
-            }
-            catch (_) {
-                dec = new TextDecoder('latin1', { fatal: false });
-            }
-            return dec.decode(bytes);
+            return enc.toLowerCase() === 'b' ? decodeBytes(b64Bytes(data), charset)
+                : decodeQuotedPrintable(data.replace(/_/g, ' '), charset);
         }
         catch (_) {
             return full;
         }
-    }).replace(/\?=\s+=\?/g, ''); // join adjacent encoded-words
+    });
+}
+const b64Bytes = (s) => Uint8Array.from(atob(s.replace(/\s+/g, '')), (c) => c.charCodeAt(0));
+// The declared charset (minus an RFC 2231 "*lang" suffix) when the browser
+// knows it - Shift_JIS, KOI8-R, GB2312, windows-1251 and the rest - else latin1.
+function decodeBytes(bytes, charset) {
+    let dec;
+    try {
+        dec = new TextDecoder(charset.split('*')[0].trim());
+    }
+    catch (_) {
+        dec = new TextDecoder('latin1');
+    }
+    return dec.decode(bytes);
+}
+// Quoted-printable text to a string. The file was read as UTF-8, so a literal
+// non-ASCII character goes back to its UTF-8 bytes beside the =XX ones.
+function decodeQuotedPrintable(s, charset) {
+    const raw = new TextEncoder().encode(s.replace(/=\r?\n/g, ''));
+    const out = [];
+    for (let i = 0; i < raw.length; i++) {
+        const hex = raw[i] === 0x3D ? ascii(raw, i + 1, 2) : '';
+        if (/^[0-9A-Fa-f]{2}$/.test(hex)) {
+            out.push(parseInt(hex, 16));
+            i += 2;
+        }
+        else
+            out.push(raw[i]);
+    }
+    return decodeBytes(new Uint8Array(out), charset || 'utf-8');
 }
 // Parse a Content-Type value -> { type, params{} }.
 function parseContentType(v) {
@@ -129,12 +119,9 @@ function parseContentType(v) {
     }
     return { type, params };
 }
-// Decode a quoted-printable body to text (used for body previews).
-function decodeQuotedPrintable(s) {
-    return s.replace(/=\r?\n/g, '').replace(/=([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
-}
-// ---------- eml / MIME ----------
-// Core MIME analysis shared by .eml and .emlx. `raw` is the decoded message text.
+// ---------- MIME message ----------
+// Read one MIME message (.eml itself goes to renderers/email.ts; this is for an
+// .mbx that holds a single message). `raw` is the decoded message text.
 function analyseMime(raw) {
     const [rawHeaders, body] = splitHeaderBody(raw);
     const { map } = parseHeaders(rawHeaders);
@@ -199,7 +186,7 @@ function analyseMime(raw) {
             if (!bodyPreview && pct.type === 'text/plain') {
                 let txt = pbRaw;
                 if (/quoted-printable/i.test(pm['content-transfer-encoding'] || ''))
-                    txt = decodeQuotedPrintable(txt);
+                    txt = decodeQuotedPrintable(txt, pct.params.charset);
                 bodyPreview = txt.trim().slice(0, 4000);
             }
         }
@@ -208,7 +195,7 @@ function analyseMime(raw) {
         parts.push((ct.type || 'text/plain') + '  (~' + fmtBytes(body.length) + ')');
         let txt = body;
         if (/quoted-printable/i.test(map['content-transfer-encoding'] || ''))
-            txt = decodeQuotedPrintable(txt);
+            txt = decodeQuotedPrintable(txt, ct.params.charset);
         if (/text\//.test(ct.type || 'text/plain'))
             bodyPreview = txt.trim().slice(0, 4000);
     }
@@ -224,96 +211,34 @@ function analyseMime(raw) {
         sections.push({ title: 'Body preview', node: preBlock(bodyPreview), open: true });
     return { out, sections };
 }
-async function parseEml(file) {
-    const raw = await readText(file);
-    if (!raw)
-        return null;
-    // Sanity: must look like a header block.
-    if (!/^[\w-]+:\s/m.test(raw.slice(0, 2000)))
-        return null;
-    const { out, sections } = analyseMime(raw);
-    const res = { 'Format': 'Email message (MIME / .eml)', ...out };
-    res._sections = sections;
-    return res;
-}
-// ---------- emlx (Apple Mail) ----------
-// Layout: first line = decimal byte count of the message, then the raw eml
-// message, then a trailing XML plist of Apple Mail flags.
-async function parseEmlx(file) {
-    const raw = await readText(file);
-    if (!raw)
-        return null;
-    const nl = raw.indexOf('\n');
-    if (nl < 0)
-        return null;
-    const firstLine = raw.slice(0, nl).trim();
-    const byteCount = parseInt(firstLine, 10);
-    if (!Number.isFinite(byteCount) || byteCount <= 0 || !/^\d+$/.test(firstLine)) {
-        // Not an emlx wrapper - try as plain eml.
-        return parseEml(file);
-    }
-    const rest = raw.slice(nl + 1);
-    const message = rest.slice(0, byteCount);
-    const trailer = rest.slice(byteCount);
-    const { out, sections } = analyseMime(message);
-    const res = { 'Format': 'Apple Mail message (.emlx)', 'Declared message bytes': byteCount.toLocaleString(), ...out };
-    // Trailing plist flags.
-    const plistStart = trailer.indexOf('<?xml');
-    if (plistStart >= 0) {
-        try {
-            const value = (await parsePlist(new Blob([trailer.slice(plistStart)])).catch(() => null));
-            const v = value && value.value;
-            if (v && typeof v === 'object') {
-                const flagKeys = Object.keys(v).slice(0, 12);
-                if (flagKeys.length) {
-                    res['Apple Mail flags'] = flagKeys.length + ' key(s)';
-                    const lines = flagKeys.map((k) => k + ': ' + (typeof v[k] === 'object' ? JSON.stringify(v[k]) : v[k]));
-                    sections.push({ title: 'Trailing plist flags', node: preBlock(lines.join('\n')) });
-                }
-            }
-        }
-        catch (_) { }
-    }
-    res._sections = sections;
-    return res;
-}
 // ---------- mbox ----------
 async function parseMbox(file) {
-    const raw = await readText(file);
+    const raw = await readText(file, SAMPLE);
     if (!raw)
         return null;
-    // Split on "From " at the start of a line (the mbox separator).
-    const lines = raw.split(/\r?\n/);
-    const msgs = []; // {from, subject, date}
-    let cur = null;
-    let inHeaders = false;
-    for (const line of lines) {
-        // Mbox separator: a line starting with "From " (the envelope sender line).
+    // Split on "From " at the start of a line (the mbox separator: the envelope
+    // sender line), and read each message's headers up to the first blank line.
+    const msgs = [];
+    let headers = null;
+    const flush = () => {
+        if (!headers)
+            return;
+        const { map } = parseHeaders(headers.join('\n'));
+        const first = (k) => (map[k] || '').split('\n')[0];
+        msgs.push({ from: decodeRfc2047(first('from')), subject: decodeRfc2047(first('subject')), date: first('date') });
+        headers = null;
+    };
+    for (const line of raw.split(/\r?\n/)) {
         if (line.startsWith('From ')) {
-            cur = { from: '', subject: '', date: '' };
-            msgs.push(cur);
-            inHeaders = true;
-            continue;
+            flush();
+            headers = [];
         }
-        if (!cur)
-            continue;
-        if (inHeaders) {
-            if (line === '') {
-                inHeaders = false;
-                continue;
-            }
-            const m = line.match(/^(From|Subject|Date):\s*(.*)$/i);
-            if (m) {
-                const k = m[1].toLowerCase();
-                if (k === 'from' && !cur.from)
-                    cur.from = decodeRfc2047(m[2]);
-                else if (k === 'subject' && !cur.subject)
-                    cur.subject = decodeRfc2047(m[2]);
-                else if (k === 'date' && !cur.date)
-                    cur.date = m[2];
-            }
-        }
+        else if (line === '')
+            flush();
+        else if (headers)
+            headers.push(line);
     }
+    flush();
     if (!msgs.length)
         return null;
     // Date range + top senders.
@@ -349,37 +274,61 @@ function unfoldIcal(text) {
     const phys = text.split(/\r?\n/);
     const out = [];
     for (const line of phys) {
+        const last = out.length - 1;
         if (/^[ \t]/.test(line) && out.length)
-            out[out.length - 1] += line.slice(1);
+            out[last] += line.slice(1);
+        // Quoted-printable values (vCard 2.1, vNote) wrap with a "=" at the line end.
+        else if (out.length && out[last].endsWith('=') && /^[^:]*QUOTED-PRINTABLE[^:]*:/i.test(out[last]))
+            out[last] = out[last].slice(0, -1) + line;
         else
             out.push(line);
     }
     return out;
 }
-// Split a content line "NAME;PARAM=x:value" -> { name, params, value }.
+// Split a content line "NAME;PARAM=x:value" -> { name, params, value }. A bare
+// parameter (vCard 2.1's "TEL;HOME:") is stored as true, a vCard group prefix
+// ("item1.EMAIL") is dropped and a quoted-printable value is decoded.
 function icalLine(line) {
-    const ci = line.indexOf(':');
-    if (ci < 0)
-        return null;
-    const head = line.slice(0, ci);
-    const value = line.slice(ci + 1);
-    const segs = head.split(';');
-    const name = segs.shift().toUpperCase();
+    let segs = [], at = 0, ci = -1, quoted = false;
+    for (let i = 0; i < line.length; i++) {
+        const c = line[i];
+        if (c === '"')
+            quoted = !quoted;
+        else if (!quoted && (c === ';' || c === ':')) {
+            segs.push(line.slice(at, i));
+            at = i + 1;
+            if (c === ':') {
+                ci = i;
+                break;
+            }
+        }
+    }
+    if (ci < 0) { // no colon, or a quote that never closes
+        ci = line.indexOf(':');
+        if (ci < 0)
+            return null;
+        segs = line.slice(0, ci).split(';');
+    }
+    const name = segs.shift().replace(/^[\w-]+\./, '').toUpperCase();
     const params = {};
     for (const s of segs) {
         const i = s.indexOf('=');
         if (i > 0)
             params[s.slice(0, i).toUpperCase()] = s.slice(i + 1);
+        else
+            params[s.toUpperCase()] = true;
     }
+    let value = line.slice(ci + 1);
+    if (/^quoted-printable$/i.test(params['ENCODING']) || params['QUOTED-PRINTABLE'])
+        value = decodeQuotedPrintable(value, params['CHARSET']);
     return { name, params, value };
 }
+const vobjectLines = (text) => unfoldIcal(text).map(icalLine).filter(Boolean);
 async function parseIcs(file) {
-    const text = await readText(file);
-    if (!text || !/BEGIN:VCALENDAR/i.test(text)) {
-        if (!/BEGIN:V/i.test(text || ''))
-            return null;
-    }
-    const lines = unfoldIcal(text).map(icalLine).filter(Boolean);
+    const text = await readText(file, SAMPLE);
+    if (!/BEGIN:V/i.test(text))
+        return null;
+    const lines = vobjectLines(text);
     const out = { 'Format': 'iCalendar' };
     let prodid = '', version = '', method = '';
     const counts = { VEVENT: 0, VTODO: 0, VJOURNAL: 0, VALARM: 0, VFREEBUSY: 0, VTIMEZONE: 0 };
@@ -474,22 +423,25 @@ async function parseIcs(file) {
 }
 // ---------- vCalendar 1.0 (.vcs) ----------
 async function parseVcs(file) {
-    const text = await readText(file);
+    const text = await readText(file, SAMPLE);
     if (!text || !/BEGIN:VCALENDAR/i.test(text))
         return null;
-    const lines = unfoldIcal(text).map(icalLine).filter(Boolean);
     const out = { 'Format': 'vCalendar 1.0 (legacy)', 'Legacy': 'yes (superseded by iCalendar/.ics)' };
-    let version = '', events = 0;
+    let version = '', events = 0, inFirst = false;
     let cur = null;
-    for (const l of lines) {
+    for (const l of vobjectLines(text)) {
         if (l.name === 'VERSION' && !version)
             version = l.value;
         else if (l.name === 'BEGIN' && l.value.toUpperCase() === 'VEVENT') {
             events++;
-            if (!cur)
+            if (!cur) {
                 cur = {};
+                inFirst = true;
+            }
         }
-        else if (cur) {
+        else if (l.name === 'END' && l.value.toUpperCase() === 'VEVENT')
+            inFirst = false;
+        else if (cur && inFirst) {
             if (l.name === 'SUMMARY' && !cur.summary)
                 cur.summary = l.value;
             else if (l.name === 'DTSTART' && !cur.dtstart)
@@ -578,8 +530,11 @@ function vcardImage(prop, who) {
         return null;
     }
 }
-async function parseVcf(file) {
-    const text = await readText(file);
+async function parseVcf(ctx) {
+    const text = await readText(ctx.file, SAMPLE);
+    // .vcf is also the genomics Variant Call Format, read by the science chunk.
+    if (/^##fileformat=VCF/i.test(text))
+        return (await import('./parsers-sci.js')).PARSERS.vcf(ctx);
     if (!text || !/BEGIN:VCARD/i.test(text))
         return null;
     const lines = unfoldIcal(text);
@@ -677,7 +632,7 @@ async function parseVcf(file) {
 }
 // ---------- LDIF (.ldif .ldi) ----------
 async function parseLdif(file) {
-    const text = await readText(file);
+    const text = await readText(file, SAMPLE);
     if (!text || !/^dn::?\s/im.test(text))
         return null;
     // Unfold (LDIF continuation lines start with a single space).
@@ -706,10 +661,17 @@ async function parseLdif(file) {
             flush();
             continue;
         }
-        const m = line.match(/^([\w;-]+)::?\s*(.*)$/);
+        const m = line.match(/^([\w;-]+)(::?)\s*(.*)$/);
         if (!m)
             continue;
-        const attr = m[1].toLowerCase(), val = m[2];
+        const attr = m[1].toLowerCase();
+        let val = m[3];
+        if (m[2] === '::') {
+            try {
+                val = utf8(b64Bytes(val));
+            }
+            catch (_) { }
+        } // "::" marks base64
         if (attr === 'dn')
             curDn = val;
         else if (attr === 'cn' && !curCn)
@@ -763,11 +725,12 @@ async function parseContact(file) {
                 return e.textContent.trim();
         return '';
     };
+    // Leaf elements only: a wrapper's text is all of its children run together.
     const allText = (localName) => {
         const res = [];
         const els = doc.getElementsByTagName('*');
         for (const e of els)
-            if (e.localName === localName && e.textContent.trim())
+            if (e.localName === localName && !e.children.length && e.textContent.trim())
                 res.push(e.textContent.trim());
         return res;
     };
@@ -806,7 +769,7 @@ function decodeMapiString(bytes, type) {
     if (!bytes || !bytes.length)
         return '';
     try {
-        if (type === '001f' || type === '101f')
+        if (type === '001f')
             return utf16(bytes, true).replace(/\0+$/, '');
         // 001E (and anything 8-bit): try UTF-8, fall back to latin1.
         const s = utf8(bytes);
@@ -995,7 +958,7 @@ const CMS_OIDS = {
     '2a864886f70d010704': 'signed-and-enveloped-data',
     '2a864886f70d010705': 'digested-data',
     '2a864886f70d010706': 'encrypted-data',
-    '2a864886f70d010709100103': 'authenticated-enveloped-data',
+    '2a864886f70d0109100117': 'authenticated-enveloped-data',
 };
 const CMS_OID_LABEL = {
     'data': 'Data',
@@ -1079,6 +1042,9 @@ async function parseP7(file, ext) {
 // decode the atom dictionary and surface cached human strings (subjects, senders,
 // names, emails) plus table/row counts - enough for a useful readout.
 function parseMork(text) {
+    // The column-name dictionary, "< <(a=c)> (80=ns:addrbk...)...>", numbers its
+    // names with the same hex ids as the value dictionaries, so it goes first.
+    text = text.replace(/<\s*<\(a=c\)>(?:\s|\/\/[^\n]*|\((?:[^)\\]|\\[\s\S])*\))*>/g, '');
     // Atom dictionaries: <(KEY=VALUE)(KEY=VALUE)...> ; values may contain $XX hex
     // escapes and \) escapes. Collect KEY -> decoded VALUE.
     const atoms = {};
@@ -1141,7 +1107,6 @@ async function parseMab(file) {
     // Mab address books cache contact display names + emails as atoms; phone-ish
     // atoms are digit runs.
     const phones = [...new Set(Object.values(atoms).filter((v) => /^[+()\d][\d\s().+-]{5,}$/.test(v)))];
-    const names = texty.filter((v) => /[A-Za-z]/.test(v) && v.indexOf('@') < 0 && v.length >= 2);
     const out = {
         'Format': 'Mozilla Address Book (.mab, Mork)',
         'Application': 'Thunderbird / Netscape / SeaMonkey',
@@ -1156,7 +1121,7 @@ async function parseMab(file) {
     const sections = [];
     if (emails.length)
         sections.push({ title: 'Emails', node: preBlock(emails.slice(0, 80).map((e) => '  ' + e).join('\n')), open: true });
-    const nameSample = names.slice(0, 60).map((v) => '  ' + v).join('\n');
+    const nameSample = texty.slice(0, 60).map((v) => '  ' + v).join('\n');
     if (nameSample)
         sections.push({ title: 'Cached names / fields', node: preBlock(nameSample) });
     if (sections.length)
@@ -1168,7 +1133,7 @@ async function parseMab(file) {
 // (separated by "From ???@???" pseudo-envelopes). The .toc is a binary index of
 // fixed-size records; we surface the message count and any plaintext summaries.
 async function parseMbx(file) {
-    const raw = await readText(file);
+    const raw = await readText(file, SAMPLE);
     if (!raw)
         return null;
     // Eudora separator is "From ???@???" but many .mbx are plain mbox too.
@@ -1235,48 +1200,12 @@ async function parseOft(file) {
     };
 }
 // ---------- vMessage (.vmg) / vNote (.vnt) - vObject text ----------
-function parseVobjectText(text) {
-    // Shared light parser for BEGIN:VMSG / BEGIN:VNOTE blocks (vObject / vMessage
-    // 1.0). Properties are NAME[;PARAM]:VALUE; bodies may be quoted-printable.
-    const lines = unfoldIcal(text);
-    const props = [];
-    for (const raw of lines) {
-        const ci = raw.indexOf(':');
-        if (ci < 0)
-            continue;
-        const head = raw.slice(0, ci);
-        const value = raw.slice(ci + 1);
-        const segs = head.split(';');
-        const name = segs.shift().toUpperCase();
-        const params = {};
-        for (const s of segs) {
-            const i = s.indexOf('=');
-            if (i > 0)
-                params[s.slice(0, i).toUpperCase()] = s.slice(i + 1);
-            else
-                params[s.toUpperCase()] = true;
-        }
-        props.push({ name, params, value });
-    }
-    return props;
-}
-function maybeQp(value, params) {
-    if (params && (params['ENCODING'] === 'QUOTED-PRINTABLE' || params['QUOTED-PRINTABLE'])) {
-        try {
-            return decodeQuotedPrintable(value);
-        }
-        catch (_) {
-            return value;
-        }
-    }
-    return value;
-}
 async function parseVmg(file) {
     const text = await readText(file, 1024 * 1024);
     if (!text || !/BEGIN:VMSG/i.test(text))
         return null;
-    const props = parseVobjectText(text);
-    const get = (n) => { const p = props.find((x) => x.name === n); return p ? maybeQp(p.value, p.params) : ''; };
+    const props = vobjectLines(text);
+    const get = (n) => props.find((x) => x.name === n)?.value || '';
     const blocks = (text.match(/BEGIN:VMSG/gi) || []).length;
     const out = { 'Format': 'vMessage SMS backup (.vmg)', 'Application': 'Nokia / Sony Ericsson / Siemens phones' };
     if (blocks > 1)
@@ -1294,11 +1223,8 @@ async function parseVmg(file) {
     // Body is the text inside the innermost VBODY.
     const bodyM = text.match(/BEGIN:VBODY([\s\S]*?)END:VBODY/i);
     if (bodyM) {
-        let body = bodyM[1];
-        const props2 = parseVobjectText(body);
-        const textProp = props2.find((p) => p.name === 'X-IRMC-BODY' || p.name === 'BODY');
-        let msg = textProp ? maybeQp(textProp.value, textProp.params) : body;
-        msg = msg.replace(/^[\s\r\n]+|[\s\r\n]+$/g, '');
+        const textProp = vobjectLines(bodyM[1]).find((p) => p.name === 'X-IRMC-BODY' || p.name === 'BODY');
+        const msg = (textProp ? textProp.value : bodyM[1]).trim();
         if (msg)
             out._sections = [{ title: 'Message text', node: preBlock(msg.slice(0, 4000)), open: true }];
     }
@@ -1308,8 +1234,8 @@ async function parseVnt(file) {
     const text = await readText(file, 1024 * 1024);
     if (!text || !/BEGIN:VNOTE/i.test(text))
         return null;
-    const props = parseVobjectText(text);
-    const get = (n) => { const p = props.find((x) => x.name === n); return p ? maybeQp(p.value, p.params) : ''; };
+    const props = vobjectLines(text);
+    const get = (n) => props.find((x) => x.name === n)?.value || '';
     const out = { 'Format': 'vNote (.vnt)', 'Application': 'Nokia / Sony / Samsung phones' };
     const body = get('BODY');
     const created = get('DCREATED') || get('CREATED');
@@ -1423,8 +1349,14 @@ async function parseXcard(file) {
     const out = { 'Format': 'xCard - vCard in XML (RFC 6351)', 'Cards': cards.length };
     const detail = [];
     cards.slice(0, 5).forEach((card, i) => {
-        const localText = (ln) => { const e = [...card.getElementsByTagName('*')].find((x) => x.localName === ln); return e ? e.textContent.trim() : ''; };
-        const allText = (ln) => [...card.getElementsByTagName('*')].filter((x) => x.localName === ln).map((x) => x.textContent.trim()).filter(Boolean);
+        // <tel><parameters><type>..</type></parameters><uri>tel:+1</uri></tel>: the
+        // value is every child but the parameters.
+        const value = (e) => {
+            const kids = [...e.children].filter((c) => c.localName !== 'parameters');
+            return (kids.length ? kids.map((c) => c.textContent).join(' ') : e.textContent).trim();
+        };
+        const allText = (ln) => [...card.getElementsByTagName('*')].filter((x) => x.localName === ln).map(value).filter(Boolean);
+        const localText = (ln) => allText(ln)[0] || '';
         const fn = localText('fn') || localText('text');
         const bits = [(i + 1) + '. ' + (fn || '(no name)')];
         for (const e of allText('email'))
@@ -1468,33 +1400,13 @@ async function parseJcard(file) {
     out._sections = [{ title: 'First cards', node: preBlock(detail.join('\n\n')), open: true }];
     return out;
 }
-// ---------- identification-only (binary container PIM) ----------
-// These need a proprietary DB engine (pst/ost/nsf/edb/dbx) we don't ship.
-// Surface a minimal identification card.
-const IDENT = {
-    pst: { Format: 'Outlook Personal Store (.pst)', Note: 'Proprietary !BDN database; requires a PST engine to read folders/messages.' },
-    ost: { Format: 'Outlook Offline Store (.ost)', Note: 'Offline cache of an Exchange/Outlook mailbox; same !BDN format as PST.' },
-    nsf: { Format: 'IBM/HCL Notes database (.nsf)', Note: 'Notes Storage Facility; on-disk NSF format needs the Notes engine to read documents.' },
-    edb: { Format: 'Exchange / ESE database (.edb)', Note: 'Extensible Storage Engine (Jet Blue) page store; requires an ESE reader.' },
-    dbx: { Format: 'Outlook Express database (.dbx)', Note: 'Legacy OE mail store; proprietary B-tree index needs a DBX reader.' },
-    pab: { Format: 'Personal Address Book (.pab)', Note: 'Legacy Outlook MAPI address book; proprietary store, superseded by Contacts in the PST.' },
-    wab: { Format: 'Windows Address Book (.wab)', Note: 'Outlook Express / Windows Contacts store; proprietary record format needs a WAB reader.' },
-    abbu: { Format: 'Apple Address Book Backup (.abbu)', Note: 'macOS Contacts backup bundle (a folder/package of AddressBook SQLite + plists); open the bundle to inspect its contents.' },
-};
-function identCard(ext) {
-    const e = IDENT[ext];
-    return e ? { ...e } : null;
-}
 // ---------- dispatch ----------
 export const PARSERS = {
-    eml: (c) => parseEml(c.file),
-    emlx: (c) => parseEmlx(c.file),
-    mbox: (c) => parseMbox(c.file),
     ics: (c) => parseIcs(c.file),
     ical: (c) => parseIcs(c.file),
     ifb: (c) => parseIcs(c.file),
-    vcf: (c) => parseVcf(c.file),
-    vcard: (c) => parseVcf(c.file),
+    vcf: (c) => parseVcf(c),
+    vcard: (c) => parseVcf(c),
     vcs: (c) => parseVcs(c.file),
     ldif: (c) => parseLdif(c.file),
     ldi: (c) => parseLdif(c.file), // LDIF alias
@@ -1521,14 +1433,13 @@ export const PARSERS = {
     jcal: (c) => parseJcal(c.file),
     xcard: (c) => parseXcard(c.file),
     jcard: (c) => parseJcard(c.file),
-    // identification-only
-    pst: (c) => identCard('pst'),
-    ost: (c) => identCard('ost'),
-    nsf: (c) => identCard('nsf'),
-    edb: (c) => identCard('edb'),
-    dbx: (c) => identCard('dbx'),
-    pab: (c) => identCard('pab'),
-    wab: (c) => identCard('wab'),
-    abbu: (c) => identCard('abbu'),
+    // identification-only: these need a proprietary DB engine we don't ship.
+    pst: ident('Outlook Personal Store (.pst)', 'Proprietary !BDN database; requires a PST engine to read folders/messages.'),
+    ost: ident('Outlook Offline Store (.ost)', 'Offline cache of an Exchange/Outlook mailbox; same !BDN format as PST.'),
+    edb: ident('Exchange / ESE database (.edb)', 'Extensible Storage Engine (Jet Blue) page store; requires an ESE reader.'),
+    dbx: ident('Outlook Express database (.dbx)', 'Legacy OE mail store; proprietary B-tree index needs a DBX reader.'),
+    pab: ident('Personal Address Book (.pab)', 'Legacy Outlook MAPI address book; proprietary store, superseded by Contacts in the PST.'),
+    wab: ident('Windows Address Book (.wab)', 'Outlook Express / Windows Contacts store; proprietary record format needs a WAB reader.'),
+    abbu: ident('Apple Address Book Backup (.abbu)', 'macOS Contacts backup bundle (a folder/package of AddressBook SQLite + plists); open the bundle to inspect its contents.'),
 };
 //# sourceMappingURL=parsers-email.js.map

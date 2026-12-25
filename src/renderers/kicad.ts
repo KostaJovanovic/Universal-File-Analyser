@@ -21,15 +21,8 @@
    footprint, which the project view uses for two-way cross-probing.
 */
 
-import { el, row, rowHelp, h3help, fmtBytes, errorCard, inlineLoader, wheelZoomToggle, attachViewCube, type ElChild } from '../core/util.js';
-import { buildViewer, fitBox, grow, safeBox, type BBox, type EdaViewer } from './eda-viewer.js';
-
-const SVGNS = 'http://www.w3.org/2000/svg';
-const svg = (tag: string, attrs: Record<string,any>) => {
-  const n = document.createElementNS(SVGNS, tag);
-  if (attrs) for (const k in attrs) n.setAttribute(k, attrs[k]);
-  return n;
-};
+import { el, row, helpTh, h3help, fmtBytes, errorCard, inlineLoader, wheelZoomToggle, attachViewCube, svgEl as svg, type ElChild } from '../core/util.js';
+import { base, buildViewer, extOfName, fitBox, grow, metaCard, miniMeta, safeBox, sourceCard, type BBox, type EdaViewer } from './eda-viewer.js';
 
 // ---- S-expression parser --------------------------------------------------
 // Parses KiCad's `(tag value (child ...) ...)` text into nested arrays where
@@ -165,8 +158,8 @@ const SCH = {
 // The pan / zoom / fit / layer-toggle viewer and the fitBox/grow/safeBox box
 // helpers live in the shared eda-viewer.js (identical to Altium's). KiCad passes
 // its string-keyed layer->colour map to the viewer as the normalised
-// { id, name, color } chip array, and { padAdd: 0.5, clampDim: 0.001 } to keep
-// its tighter fit padding; safeBox is called with its 5/50 pads.
+// { id, name, color } chip array, and { padAdd: 0.5 } to keep its tighter fit
+// padding; safeBox is called with its 5/50 pads.
 
 // Rotate (dx,dy) by deg degrees clockwise in screen space (Y down).
 function rot(dx: number, dy: number, deg: number) {
@@ -211,45 +204,38 @@ function isLargeArc(ax: number, ay: number, bx: number, by: number, ux: number, 
 //  SCHEMATIC
 // ===========================================================================
 // Collect the drawable graphics of a library symbol (recursively, across its
-// unit sub-symbols). Returns primitives in symbol-local (Y-up) coordinates.
+// unit sub-symbols). Returns primitives in symbol-local (Y-up) coordinates, each
+// tagged with the unit and body style it belongs to (0 = common to all).
 function symbolGraphics(symNode: any[]) {
-  const prims = [];
+  const prims: any[] = [];
   // Pin number/name visibility is a symbol-level setting; the offset positions
   // the name relative to the pin's body end. (Sub-units inherit these.)
   const pnNode = kid(symNode, 'pin_numbers'), nmNode = kid(symNode, 'pin_names');
   const numbersHidden = isHidden(pnNode), namesHidden = isHidden(nmNode);
   const nameOffset = nmNode ? numAt(kid(nmNode, 'offset'), 0, 0.508) : 0.508;
   const fontOf = (node: any[]|null, dflt: number|undefined) => numAt(kid(kid(node || [], 'font') || [], 'size'), 0, dflt);
-  (function walk(node) {
+  (function walk(node: any[], unit: number, style: number) {
     for (const x of node) {
       if (!isNode(x)) continue;
-      const t = x[0];
-      if (t === 'rectangle') {
-        const a = kid(x, 'start'), b = kid(x, 'end');
-        if (a && b) prims.push({ kind: 'rect', x1: numAt(a, 0), y1: numAt(a, 1), x2: numAt(b, 0), y2: numAt(b, 1), fill: fillType(x) });
-      } else if (t === 'polyline' || t === 'bezier') {
-        prims.push({ kind: 'poly', pts: ptsOf(x), fill: fillType(x) });
-      } else if (t === 'circle') {
-        const c = kid(x, 'center');
-        prims.push({ kind: 'circle', cx: numAt(c, 0), cy: numAt(c, 1), r: numAt(kid(x, 'radius'), 0), fill: fillType(x) });
-      } else if (t === 'arc') {
-        const a = kid(x, 'start'), m = kid(x, 'mid'), e = kid(x, 'end');
-        if (a && m && e) prims.push({ kind: 'arc', x1: numAt(a, 0), y1: numAt(a, 1), xm: numAt(m, 0), ym: numAt(m, 1), x2: numAt(e, 0), y2: numAt(e, 1) });
+      const t = x[0], shape = schShape(x, t);
+      if (shape) {
+        prims.push({ ...shape, unit, style });
       } else if (t === 'pin') {
         const p = atOf(x);
         const nameN = kid(x, 'name'), numN = kid(x, 'number');
         const name = nameN ? nameN[1] : '', number = numN ? numN[1] : '';
         const pinHidden = isHidden(x);           // (pin ... (hide yes)) - power pins; KiCad draws nothing
-        prims.push({ kind: 'pin', x: p ? p.x : 0, y: p ? p.y : 0, rot: p ? p.rot : 0, len: numAt(kid(x, 'length'), 0, 2.54),
+        prims.push({ kind: 'pin', unit, style, x: p ? p.x : 0, y: p ? p.y : 0, rot: p ? p.rot : 0, len: numAt(kid(x, 'length'), 0, 2.54),
           name, number, nameOffset, hidden: pinHidden,
           showNum: !!number && !pinHidden && !numbersHidden && !isHidden(kid(numN || [], 'effects')),
           showName: !!name && name !== '~' && !pinHidden && !namesHidden && !isHidden(kid(nameN || [], 'effects')),
           numSize: fontOf(kid(numN || [], 'effects'), 1.27), nameSize: fontOf(kid(nameN || [], 'effects'), 1.27) });
       } else if (t === 'symbol') {
-        walk(x);   // descend into unit sub-symbol
+        const m = /_(\d+)_(\d+)$/.exec(x[1]);   // sub-symbols are named <symbol>_<unit>_<style>
+        walk(x, m ? +m[1] : unit, m ? +m[2] : style);
       }
     }
-  })(symNode);
+  })(symNode, 0, 0);
   return prims;
 }
 function fillType(node: any[]) { const f = kid(node, 'fill'); const t = f ? (args(kid(f, 'type'))[0] || 'none') : 'none'; return t; }
@@ -270,13 +256,14 @@ function parseSchematic(rootNode: any[]) {
       const ref = propVal(x, 'Reference');
       // KiCad power symbols and graphical items aren't real BOM parts.
       instances.push({
-        libId, x: p ? p.x : 0, y: p ? p.y : 0, rot: p ? p.rot : 0,
+        // A symbol edited on the sheet keeps its own graphics under lib_name.
+        libId, libName: args(kid(x, 'lib_name'))[0], x: p ? p.x : 0, y: p ? p.y : 0, rot: p ? p.rot : 0,
         mirror: (kid(x, 'mirror') ? (kid(x, 'mirror')![1] || '') : ''),
         ref, value: propVal(x, 'Value'), footprint: propVal(x, 'Footprint'),
         datasheet: propVal(x, 'Datasheet'), desc: propVal(x, 'Description'),
         inBom: (args(kid(x, 'in_bom'))[0] !== 'no'),
         dnp: (args(kid(x, 'dnp'))[0] === 'yes'),
-        unit: numAt(kid(x, 'unit'), 0, 1), fields: symFields(x),
+        unit: numAt(kid(x, 'unit'), 0, 1), style: numAt(kid(x, 'body_style') || kid(x, 'convert'), 0, 1), fields: symFields(x),
       });
     } else if (t === 'wire') { wires.push(ptsOf(x)); }
     else if (t === 'bus') { buses.push(ptsOf(x)); }
@@ -418,8 +405,8 @@ function schView(parsed: any) {
     }
     // placed symbols
     for (const inst of parsed.instances) {
-      const prims = parsed.libs[inst.libId] || [];
-      for (const pr of prims) drawSchPrim(g, inst, pr, b);
+      const prims = parsed.libs[inst.libName] || parsed.libs[inst.libId] || [];
+      for (const pr of prims) if ((!pr.unit || pr.unit === inst.unit) && (!pr.style || pr.style === inst.style)) drawSchPrim(g, inst, pr, b);
       // visible property fields (Reference, Value, ...) at their placed positions
       for (const f of (inst.fields || [])) drawSchField(g, f, b);
       grow(b, inst.x, inst.y);
@@ -440,7 +427,7 @@ function schView(parsed: any) {
     // free text
     for (const tx of parsed.texts) { const t = svg('text', { x: tx.x, y: tx.y, 'font-size': 1.6, fill: SCH.text }); t.textContent = (tx.text || '').split('\n')[0]; g.appendChild(t); grow(b, tx.x, tx.y); }
     return safeBox(b, { degenPad: 5, fallback: 50 });
-  }, { padAdd: 0.5, clampDim: 0.001 });
+  }, { padAdd: 0.5 });
 
   // designator -> sheet position, for project cross-probe.
   const at = new Map();
@@ -536,12 +523,13 @@ function parseFootprint(fpNode: any[], ox = 0, oy = 0, orot = 0) {
         else drillX = parseFloat(da[0]) || 0;
       }
       const c = place(p ? p.x : 0, p ? p.y : 0);
-      // SVG rotate() is clockwise-positive; KiCad orients the pad CCW by
-      // (footprint + pad) angle, so we negate it - and flip the sign again on the
-      // back, where the board mirror reverses the handedness.
+      // SVG rotate() is clockwise-positive; KiCad orients the pad CCW by its own
+      // angle, which already includes the footprint's rotation, so we negate it -
+      // and flip the sign again on the back, where the board mirror reverses the
+      // handedness.
       pads.push({
         num: x[1], cx: c[0], cy: c[1], sx: numAt(size, 0), sy: numAt(size, 1),
-        rot: (flip ? 1 : -1) * (orot + padrot), shape: shapeWord || 'rect', type: shape,
+        rot: (flip ? 1 : -1) * padrot, shape: shapeWord || 'rect', type: shape,
         drill: drillX, drillY, layers: layerList,
         rratio: numAt(kid(x, 'roundrect_rratio'), 0, 0.25),   // per-pad corner ratio (default 0.25, 0..0.5)
         color: padColor(layerList),
@@ -576,7 +564,7 @@ function addGraphic(prims: any[], node: any[], kind: string, place: (lx: number,
     prims.push({ kind: 'arc', layer, x1: p1[0], y1: p1[1], xm: pm[0], ym: pm[1], x2: p2[0], y2: p2[1], w: width });
   } else if (kind === 'poly') {
     const pts = ptsOf(node).map((p) => place(p[0], p[1]));
-    prims.push({ kind: 'poly', layer, pts, w: width, filled: (args(kid(node, 'fill'))[0] === 'yes' || fillType(node) === 'solid') });
+    prims.push({ kind: 'poly', layer, pts, w: width, filled: ['yes', 'solid'].includes(args(kid(node, 'fill'))[0] || fillType(node)) });
   }
 }
 
@@ -704,10 +692,12 @@ function paintBoard(g: SVGElement, pcb: any, opts: any = {}) {
   }
   for (const p of pcb.prims) if (p.kind === 'poly' && p.zone) drawPrim(host, p, b);
   for (const p of pcb.prims) if (!(p.kind === 'poly' && p.zone)) drawPrim(host, p, b);
-  for (const tk of pcb.tracks) drawTrack(host, tk, b);
-  for (const pd of pcb.pads) drawPad(host, pd, b, holes, labels);
+  for (const tk of pcb.tracks) drawPrim(host, tk, b);
+  // Through-hole copper answers to the chip of the side being drawn.
+  const thru = pcb.side === 'bottom' ? 'B.Cu' : 'F.Cu';
+  for (const pd of pcb.pads) drawPad(host, pd, b, holes, labels, thru);
   for (const vi of pcb.vias) {
-    host.appendChild(svg('circle', { cx: vi.cx, cy: vi.cy, r: vi.r, fill: '#a87800', 'data-layer': 'F.Cu' }));
+    host.appendChild(svg('circle', { cx: vi.cx, cy: vi.cy, r: vi.r, fill: '#a87800', 'data-layer': thru }));
     holes.push({ cx: vi.cx, cy: vi.cy, rx: vi.drill / 2, ry: vi.drill / 2, rot: 0 });
     grow(b, vi.cx - vi.r, vi.cy - vi.r); grow(b, vi.cx + vi.r, vi.cy + vi.r);
   }
@@ -735,7 +725,7 @@ function pcbView(pcb: any) {
   // Build a layer->colour map for the toggle chips (only layers that drew).
   const layers = [...pcb.layersUsed].sort().map((ly) => ({ id: ly, name: ly, color: layerColor(ly) }));
 
-  const v = buildViewer((g) => paintBoard(g, pcb), { layers, padAdd: 0.5, clampDim: 0.001 });
+  const v = buildViewer((g) => paintBoard(g, pcb), { layers, padAdd: 0.5 });
 
   const at = new Map();
   for (const fp of pcb.footprints) at.set(fp.ref.toUpperCase(), { x: fp.cx, y: fp.cy });
@@ -770,7 +760,7 @@ function sidePcb(pcb: any, side: string) {
   for (const p of prims) layersUsed.add(p.layer);
   for (const t of tracks) layersUsed.add(t.layer);
   for (const pd of pads) for (const ly of pd.layers || []) if (ly !== '*.Mask' && ly !== '*.Paste') layersUsed.add(ly === '*.Cu' ? (side === 'bottom' ? 'B.Cu' : 'F.Cu') : ly);
-  return { prims, pads, tracks, vias: pcb.vias, footprints: pcb.footprints, zones: pcb.zones, layersUsed, thickness: pcb.thickness, version: pcb.version };
+  return { side, prims, pads, tracks, vias: pcb.vias, footprints: pcb.footprints, zones: pcb.zones, layersUsed, thickness: pcb.thickness, version: pcb.version };
 }
 // Mirror a board left-right (reflect every X about cx, negate pad rotation) so a
 // bottom side reads correctly (silk forward, left/right as physically flipped).
@@ -788,7 +778,7 @@ function mirrorXPcb(pcb: any, cx = 0) {
     return q;
   };
   return {
-    prims: pcb.prims.map(mp), tracks: pcb.tracks.map(mp),
+    side: pcb.side, prims: pcb.prims.map(mp), tracks: pcb.tracks.map(mp),
     pads: pcb.pads.map((pd: any) => ({ ...pd, cx: mx(pd.cx), rot: -pd.rot })),
     vias: pcb.vias.map((vi: any) => ({ ...vi, cx: mx(vi.cx) })),
     footprints: pcb.footprints.map((f: any) => ({ ...f, cx: mx(f.cx) })),
@@ -820,9 +810,9 @@ const HOME3D = { rx: -0.5 * 180 / Math.PI, ry: 0.6 * 180 / Math.PI };
 // face and the bottom side on the back (a real rotateY(180) flip, so it mirrors
 // physically and you can read the other side). Pure CSS 3D - no WebGL, vector
 // crisp at any angle. Reuses the same painter as the flat view.
-function buildBoard3D(pcb: any, opts: any = {}) {
-  const ss = opts.ss !== false;                  // supersampling toggle (Quality popup)
-  const view = opts.view || { rx: HOME3D.rx, ry: HOME3D.ry, zoom: 1, panX: 0, panY: 0, spin: false };   // preserved across rebuilds
+// `ss` is the supersampling toggle; `view` is the camera, kept by
+// the caller so it survives a rebuild.
+function buildBoard3D(pcb: any, ss: boolean, view: any, onToggleSS: () => void) {
   const front = staticFace(sidePcb(pcb, 'top'));
   // The back face is mirrored about the board centre so the physical flip reads
   // correctly (forward silk, sides as KiCad's 3D viewer) while staying aligned
@@ -860,7 +850,7 @@ function buildBoard3D(pcb: any, opts: any = {}) {
   // scale with RES too (below), or changing RES warps the projection (turning the
   // board orthographic when supersampling is off). PERSP keeps the on-state look
   // identical on every display and only compensates the off-state.
-  const RES_ON = (typeof window !== 'undefined' && (window.devicePixelRatio || 1) >= 2) ? 2 : 3;
+  const RES_ON = (window.devicePixelRatio || 1) >= 2 ? 2 : 3;
   const RES = ss ? RES_ON : 1;
   const PERSP = 2200 * RES / RES_ON;
   let W = MAXW, H = MAXW / aspect;
@@ -919,13 +909,12 @@ function buildBoard3D(pcb: any, opts: any = {}) {
   // rotates (board, inside the perspective); right/middle-drag pans and the wheel
   // zooms (cam, a plain 2D transform outside the perspective). 1/RES undoes the
   // supersample. Double-click/Reset returns home.
-  const HOME = { rx: HOME3D.rx, ry: HOME3D.ry, zoom: 1 };
   const applyCam = () => { cam.style.transform = `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`; };
   const applyBoard = () => { board.style.transform = `scale(${1 / RES}) rotateX(${view.rx}deg) rotateY(${view.ry}deg)`; };
   applyCam(); applyBoard();
   // Auto-rotate, off by default (unlike the STL / G-code viewers, which open
   // spinning - a board is something you read, so it should sit still until asked).
-  // The state lives on `view` so a Quality rebuild keeps it, and the per-frame step
+  // The state lives on `view` so a Supersampling rebuild keeps it, and the per-frame step
   // matches those viewers' 0.003 rad/frame. .is-spinning drops the board's eased
   // transform for the same reason a drag does: an ease per frame lags and rubbers.
   let spinRaf = 0;
@@ -953,7 +942,7 @@ function buildBoard3D(pcb: any, opts: any = {}) {
   const resetView = () => {
     setSpin(false);
     cam.classList.add('is-animating');
-    Object.assign(view, { rx: HOME.rx, ry: HOME.ry, zoom: HOME.zoom, panX: 0, panY: 0 });
+    Object.assign(view, HOME3D, { zoom: 1, panX: 0, panY: 0 });
     applyCam(); applyBoard();
     if (resetTimer) clearTimeout(resetTimer);
     resetTimer = setTimeout(() => cam.classList.remove('is-animating'), 480);
@@ -1053,37 +1042,16 @@ function buildBoard3D(pcb: any, opts: any = {}) {
   // ry to exactly 0 or 180, throwing the viewing angle away and landing the board
   // square-on.) Auto-rotate off first, or the half turn is just swallowed by it.
   flip.addEventListener('click', () => { setSpin(false); view.ry += 180; applyBoard(); });
-  spinBtn = el('button', { class: 'anr-btn', type: 'button', title: 'Turn the board slowly on the spot' }, 'Auto-rotate');
+  spinBtn = el('button', { class: 'anr-btn anr-board-mode', type: 'button', title: 'Turn the board slowly on the spot' }, 'Auto-rotate');
   spinBtn.classList.toggle('is-on', !!view.spin);
   spinBtn.addEventListener('click', () => setSpin(!view.spin));
   const reset = el('button', { class: 'anr-btn', type: 'button' }, 'Reset view');
   reset.addEventListener('click', resetView);
-  // Quality popup: supersampling toggle (rebuilds the slab via onToggleSS). MSAA
-  // is shown disabled - it is a WebGL feature, not available to this CSS/SVG board.
-  const qWrap = el('span', { class: 'anr-aa-wrap' });
-  const qBtn = el('button', { class: 'anr-btn', type: 'button' }, 'Quality');
-  const qPanel = el('div', { class: 'anr-aa-panel is-hidden' });
-  qPanel.appendChild(el('div', { class: 'anr-aa-title' }, 'Quality'));
-  const ssBtn = el('button', { class: 'anr-btn anr-aa-btn', type: 'button' }, 'Supersampling');
+  // Rebuilds the slab via onToggleSS.
+  const ssBtn = el('button', { class: 'anr-btn anr-board-mode', type: 'button' }, 'Supersampling');
   ssBtn.classList.toggle('is-on', ss);
-  ssBtn.addEventListener('click', () => { if (opts.onToggleSS) opts.onToggleSS(); });
-  qPanel.appendChild(ssBtn);
-  const msaaBtn = el('button', { class: 'anr-btn anr-aa-btn', type: 'button', title: 'Hardware MSAA needs WebGL - available on the 3D model viewer, not this vector board' }, 'Hardware MSAA - n/a');
-  msaaBtn.disabled = true;
-  qPanel.appendChild(msaaBtn);
-  // The outside-click closer is on document only while the panel is open, so a
-  // board that has been replaced leaves no page listener pinning it. (This node
-  // can leave the page and come back from the mode cache, so tying the listener
-  // to detachment would lose it on the round trip.)
-  const onDocClick = (e: MouseEvent) => { if (!qWrap.contains(e.target as Node)) closeQ(); };
-  const closeQ = () => { qPanel.classList.add('is-hidden'); document.removeEventListener('click', onDocClick); };
-  qBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (qPanel.classList.toggle('is-hidden')) document.removeEventListener('click', onDocClick);
-    else document.addEventListener('click', onDocClick);
-  });
-  qWrap.appendChild(qBtn); qWrap.appendChild(qPanel);
-  bar.appendChild(flip); bar.appendChild(spinBtn); bar.appendChild(reset); bar.appendChild(qWrap);
+  ssBtn.addEventListener('click', onToggleSS);
+  bar.appendChild(flip); bar.appendChild(spinBtn); bar.appendChild(reset); bar.appendChild(ssBtn);
   // The wheel only zooms once the scroll-zoom pill is armed (off until the user
   // switches it on, so the board doesn't trap the page scroll; then kept for the
   // visit - see wheelZoomOn in util.js), so the hint points at the pill rather than
@@ -1091,7 +1059,7 @@ function buildBoard3D(pcb: any, opts: any = {}) {
   bar.appendChild(el('span', { class: 'anr-hint anr-pcb3d-hint' }, 'Drag to rotate - pinch to zoom, or switch scroll zoom on for the wheel - two-finger or right-drag to pan - double-tap to reset.'));
 
   // The rotation loop stops itself whenever the stage leaves the document, which
-  // covers teardown but also the two ways this node comes back: a Quality rebuild
+  // covers teardown but also the two ways this node comes back: a Supersampling rebuild
   // (a new slab, same `view`) and a Top/Bottom round trip (the very same node, put
   // back from the mode cache). resumeSpin restarts it for both - called below for
   // the rebuild, and by boardView's show() for the cached node.
@@ -1120,13 +1088,13 @@ function boardView(pcb: any) {
   // 3D supersampling state + a camera shared across rebuilds, so toggling
   // supersampling keeps the view. onToggleSS flips it and rebuilds the 3D node.
   let ss3d = true;
-  const view3d = { rx: HOME3D.rx, ry: HOME3D.ry, zoom: 1, panX: 0, panY: 0, spin: false };
+  const view3d = { ...HOME3D, zoom: 1, panX: 0, panY: 0, spin: false };
   const build = (mode: string) => {
     if (cache[mode]) return cache[mode];
     let node;
     if (mode === 'top') { topV = pcbView(sidePcb(pcb, 'top')); node = topV.wrap; }
     else if (mode === 'bottom') node = pcbView(mirrorXPcb(sidePcb(pcb, 'bottom'))).wrap;
-    else node = buildBoard3D(pcb, { ss: ss3d, view: view3d, onToggleSS: () => { ss3d = !ss3d; cache['3d'] = null; show('3d'); } });
+    else node = buildBoard3D(pcb, ss3d, view3d, () => { ss3d = !ss3d; cache['3d'] = null; show('3d'); });
     return (cache[mode] = node);
   };
   const show = (mode: string) => {
@@ -1172,22 +1140,12 @@ function drawPrim(g: SVGElement, p: any, b: BBox) {
     for (const q of p.pts) grow(b, q[0], q[1]);
   }
 }
-function drawTrack(g: SVGElement, tk: any, b: BBox) {
-  const col = layerColor(tk.layer), W = Math.max(tk.w, 0.05);
-  if (tk.kind === 'line') {
-    g.appendChild(svg('line', { x1: tk.x1, y1: tk.y1, x2: tk.x2, y2: tk.y2, stroke: col, 'stroke-width': W, 'stroke-linecap': 'round', 'data-layer': tk.layer }));
-    grow(b, tk.x1, tk.y1); grow(b, tk.x2, tk.y2);
-  } else {
-    const arc = arc3(tk.x1, tk.y1, tk.xm, tk.ym, tk.x2, tk.y2);
-    if (arc) { g.appendChild(svg('path', { d: `M ${tk.x1} ${tk.y1} A ${arc.r} ${arc.r} 0 ${arc.large} ${arc.sweep} ${tk.x2} ${tk.y2}`, fill: 'none', stroke: col, 'stroke-width': W, 'stroke-linecap': 'round', 'data-layer': tk.layer })); grow(b, tk.x1, tk.y1); grow(b, tk.x2, tk.y2); }
-  }
-}
 // Draws a pad's copper and records its hole + number for the final passes. The
 // hole must be punched after ALL copper (some footprints stack a hole-less
 // "connect" pad over a drilled one - e.g. plated mounting holes - and drawing
 // the hole per-pad would let the larger pad paint over it).
-function drawPad(g: SVGElement, pd: any, b: BBox, holes: any[], labels: any[]) {
-  const layerKey = pd.layers.includes('*.Cu') ? 'F.Cu' : (pd.layers.find((l: string) => /\.Cu$/.test(l)) || pd.layers[0] || 'F.Cu');
+function drawPad(g: SVGElement, pd: any, b: BBox, holes: any[], labels: any[], thru: string) {
+  const layerKey = pd.layers.includes('*.Cu') || pd.layers.includes(thru) ? thru : (pd.layers.find((l: string) => /\.Cu$/.test(l)) || pd.layers[0] || 'F.Cu');
   // Copper only when the pad is on a copper layer AND is larger than its drill
   // (an annular ring). A pure hole - np_thru_hole, or a pad sized to its drill -
   // carries no copper and renders as a bare hole in the final pass.
@@ -1222,39 +1180,6 @@ function hexA(hex: string, a: number) {
 // ===========================================================================
 //  metadata helpers + single-file entry
 // ===========================================================================
-// Rows are [label, value] or [label, value, helpText]; a help string routes the
-// row through rowHelp so it gets a local [?] tooltip (kept out of the shared
-// LABEL_HELP map, which would mis-attach to same-named rows elsewhere).
-function metaCard(title: string, help: string, rows: any[][], file: File, extra?: Node) {
-  const card = el('div', { class: 'anr-card' });
-  const [h, hp] = h3help(title, help);
-  card.appendChild(h); card.appendChild(hp);
-  const tbl = el('table', { class: 'anr-readout' });
-  for (const [k, val, htxt] of rows) if (val != null && val !== '') tbl.appendChild(htxt ? rowHelp(k, String(val), htxt) : row(k, String(val)));
-  card.appendChild(tbl);
-  if (extra) card.appendChild(extra);
-  return card;
-}
-function miniMeta(rows: any[][]) {
-  const tbl = el('table', { class: 'anr-readout' });
-  for (const [k, val, htxt] of rows) if (val != null && val !== '') tbl.appendChild(htxt ? rowHelp(k, String(val), htxt) : row(k, String(val)));
-  return tbl;
-}
-// Local column-header [?] tooltip - helpTh is not exported from util.js, so this
-// mirrors it for the few table headers that need a plain-language note. Falls
-// back to a bare <th> when no help is supplied.
-let _thTipInit = false;
-function helpTh(label: string|null, help: ElChild | ElChild[]) {
-  const th = el('th', {});
-  if (!help) { th.textContent = label; return th; }
-  if (!_thTipInit) { _thTipInit = true; document.addEventListener('click', () => document.querySelectorAll('.anr-tip.is-active').forEach((t) => t.classList.remove('is-active'))); }
-  th.appendChild(document.createTextNode(label + ' '));
-  const btn = el('button', { type: 'button', class: 'anr-tip-btn', title: 'Info' }, '[?]');
-  const tip = el('div', { class: 'anr-tip' }, help);
-  btn.addEventListener('click', (e) => { e.stopPropagation(); const on = tip.classList.contains('is-active'); document.querySelectorAll('.anr-tip.is-active').forEach((t) => t.classList.remove('is-active')); if (!on) tip.classList.add('is-active'); });
-  th.appendChild(btn); th.appendChild(tip);
-  return th;
-}
 function padsTable(pads: any[]) {
   const tbl = el('table', { class: 'anr-readout anr-altium-pads' });
   tbl.appendChild(el('tr', {}, [
@@ -1299,7 +1224,7 @@ export async function renderKicad(file: File, resultsEl: HTMLElement) {
     if (ext === 'kicad_sch' || rootTag === 'kicad_sch') return renderSchDoc(file, node, resultsEl);
     if (ext === 'kicad_pcb' || rootTag === 'kicad_pcb') return renderPcbDoc(file, node, resultsEl);
     if (ext === 'kicad_mod' || rootTag === 'footprint') return renderMod(file, node, resultsEl);
-    if (ext === 'kicad_sym' || rootTag === 'kicad_symbol_lib' || ext === 'bak') return renderSymLib(file, node, resultsEl);
+    if (ext === 'kicad_sym' || rootTag === 'kicad_symbol_lib') return renderSymLib(file, node, resultsEl);
     resultsEl.appendChild(errorCard('This does not look like a recognised KiCad document.'));
   } catch (e) {
     resultsEl.appendChild(errorCard('Could not fully parse this KiCad file: ' + (e && e.message)));
@@ -1318,7 +1243,7 @@ function renderSchDoc(file: File, node: any[], resultsEl: HTMLElement) {
     ['Components', parsed.instances.filter((i) => i.ref && !/^#/.test(i.ref)).length],
     ['Wires', parsed.wires.length],
     ['Labels', parsed.labels.length],
-  ], file));
+  ]));
 
   const dcard = el('div', { class: 'anr-card' });
   dcard.appendChild(el('h3', {}, 'Schematic'));
@@ -1350,7 +1275,7 @@ function renderPcbDoc(file: File, node: any[], resultsEl: HTMLElement) {
     ['Tracks', pcb.tracks.length, 'The copper wires printed on the board that carry signals between components (also called traces).'],
     ['Vias', pcb.vias.length, 'Small plated holes that carry a connection from one layer of the board through to another.'],
     ['Copper zones', pcb.zones || null, 'Filled areas of copper, such as a ground plane, rather than thin wires.'],
-  ], file));
+  ]));
 
   const dcard = el('div', { class: 'anr-card' });
   dcard.appendChild(el('h3', {}, 'Board'));
@@ -1369,7 +1294,7 @@ function renderMod(file: File, node: any[], resultsEl: HTMLElement) {
     ['Description', fp.descr],
     ['Tags', fp.tags],
     ['Pads', fp.pads.length, 'The small metal contacts that a component’s pins solder to.'],
-  ], file));
+  ]));
   if (fp.pads.length) { const c = el('div', { class: 'anr-card' }); c.appendChild(el('h3', {}, 'Pads')); c.appendChild(padsTable(fp.pads)); resultsEl.appendChild(c); }
   const dcard = el('div', { class: 'anr-card' });
   dcard.appendChild(el('h3', {}, 'Footprint'));
@@ -1384,28 +1309,31 @@ function renderSymLib(file: File, node: any[], resultsEl: HTMLElement) {
     ['File', file.name],
     ['Size', fmtBytes(file.size)],
     ['Symbols', syms.length],
-  ], file));
+  ]));
   if (!syms.length) { resultsEl.appendChild(el('div', { class: 'anr-info' }, 'No symbols found.')); return; }
 
   const card = el('div', { class: 'anr-card' });
   card.appendChild(el('h3', {}, 'Symbol'));
+  card.append(...symbolPicker(syms));
+  resultsEl.insertBefore(card, resultsEl.firstChild);
+}
+// A symbol dropdown and the host the chosen symbol is drawn into. A part with
+// several units shows its first one.
+function symbolPicker(syms: any[][]) {
   const sel = el('select', { class: 'anr-btn anr-kicad-select' });
   for (const sym of syms) sel.appendChild(el('option', { value: sym[1] }, sym[1]));
-  card.appendChild(sel);
   const host = el('div', { class: 'anr-kicad-symhost' });
-  card.appendChild(host);
-  const drawSym = (symName: string) => {
-    const sym = syms.find((s) => s[1] === symName);
+  const draw = (name: string) => {
+    const sym = syms.find((s) => s[1] === name)!;
     host.innerHTML = '';
-    if (!sym) return;
-    const prims = symbolGraphics(sym);
-    const inst = { libId: symName, x: 0, y: 0, rot: 0, mirror: '', ref: '' };
-    const parsed = { libs: { [symName]: prims }, instances: [inst], wires: [], buses: [], junctions: [], labels: [], noconns: [], texts: [] };
-    host.appendChild(schView(parsed).wrap);
+    host.appendChild(schView({
+      libs: { [name]: symbolGraphics(sym) }, instances: [{ libId: name, x: 0, y: 0, rot: 0, mirror: '', ref: '', unit: 1, style: 1 }],
+      wires: [], buses: [], junctions: [], labels: [], noconns: [], texts: [], graphics: [],
+    }).wrap);
   };
-  sel.addEventListener('change', () => drawSym(sel.value));
-  drawSym(syms[0][1]);
-  resultsEl.insertBefore(card, resultsEl.firstChild);
+  sel.addEventListener('change', () => draw(sel.value));
+  draw(syms[0][1]);
+  return [sel, host];
 }
 
 function renderProjectJson(file: File, text: string, resultsEl: HTMLElement) {
@@ -1421,7 +1349,7 @@ function renderProjectJson(file: File, text: string, resultsEl: HTMLElement) {
     ['Size', fmtBytes(file.size)],
     ['Schema version', meta && meta.version],
     ['Net classes', nets ? nets.length : null, 'Groups of connections (nets) that share the same routing rules - such as the wire width, spacing and hole size the board must use for them.'],
-  ], file));
+  ]));
 
   if (nets && nets.length) {
     const card = el('div', { class: 'anr-card' });
@@ -1463,7 +1391,7 @@ function renderFpCache(file: File, text: string, resultsEl: HTMLElement) {
     ['File', file.name],
     ['Size', fmtBytes(file.size)],
     ['Cached footprints', items.length || null],
-  ], file));
+  ]));
   if (items.length) {
     const card = el('div', { class: 'anr-card' });
     card.appendChild(el('h3', {}, 'Cached footprints (first 200)'));
@@ -1485,16 +1413,19 @@ function renderLibTable(file: File, text: string, resultsEl: HTMLElement) {
     ['File', file.name],
     ['Size', fmtBytes(file.size)],
     ['Libraries', libs.length],
-  ], file));
+  ]));
   if (libs.length) {
     const card = el('div', { class: 'anr-card' });
     card.appendChild(el('h3', {}, 'Libraries'));
-    const tbl = el('table', { class: 'anr-readout' });
-    tbl.appendChild(el('tr', {}, ['Nickname', 'Type', 'URI'].map((h) => el('th', {}, h))));
-    for (const lib of libs) tbl.appendChild(el('tr', {}, [el('td', {}, args(kid(lib, 'name'))[0] || '—'), el('td', {}, args(kid(lib, 'type'))[0] || '—'), el('td', {}, args(kid(lib, 'uri'))[0] || '—')]));
-    card.appendChild(tbl);
+    card.appendChild(libTable(libs));
     resultsEl.appendChild(card);
   }
+}
+function libTable(libs: any[][]) {
+  const tbl = el('table', { class: 'anr-readout' });
+  tbl.appendChild(el('tr', {}, ['Nickname', 'Type', 'URI'].map((h) => el('th', {}, h))));
+  for (const lib of libs) tbl.appendChild(el('tr', {}, ['name', 'type', 'uri'].map((k) => el('td', {}, args(kid(lib, k))[0] || '—'))));
+  return tbl;
 }
 
 function renderWbk(file: File, text: string, resultsEl: HTMLElement) {
@@ -1508,18 +1439,10 @@ function renderWbk(file: File, text: string, resultsEl: HTMLElement) {
     ['Size', fmtBytes(file.size)],
     ['Analysis', directive ? directive.trim().replace(/\{return\}.*/, '') : null, 'The kind of simulation to run - for example transient (how signals change over time), AC (frequency response), DC sweep or operating point (the steady resting state).'],
     ['Probed signals', probes.length ? probes.map((p: string) => p.trim()).join(', ') : null, 'The voltages and currents the simulator is told to record and plot, written as V(node) for a voltage or I(part) for a current.'],
-  ], file));
+  ]));
   resultsEl.appendChild(sourceCard(text));
 }
 
-function sourceCard(text: string) {
-  const c = el('div', { class: 'anr-card' });
-  c.appendChild(el('h3', {}, 'Source'));
-  const pre = el('pre', { class: 'anr-pagetext anr-code-src' });
-  pre.textContent = text.slice(0, 8000);
-  c.appendChild(pre);
-  return c;
-}
 function jsonCard(text: string) {
   const c = el('div', { class: 'anr-card' });
   c.appendChild(el('h3', {}, 'Raw settings (JSON)'));
@@ -1581,9 +1504,6 @@ function bomCard(bom: any[], onSch: ((ref: string) => void)|null, onPcb: ((ref: 
 // ===========================================================================
 //  combined project view (folder drop)
 // ===========================================================================
-const base = (p: string) => p.split(/[\\/]/).pop()!;
-const extOfName = (n: string) => (n.split('.').pop() || '').toLowerCase();
-
 export async function buildKicadProjectCard(kiFiles: any[], folderName: string) {
   // Categorise.
   let proFile: any = null, schFile: any = null, pcbFile: any = null, symFile: any = null;
@@ -1667,15 +1587,12 @@ export async function buildKicadProjectCard(kiFiles: any[], folderName: string) 
 
     // library tables
     for (const tf of tableFiles) {
-      let libs = [];
-      // tables are tiny; read synchronously-ish via a promise into the table
-      const tbl = el('table', { class: 'anr-readout' });
-      tbl.appendChild(el('tr', {}, ['Nickname', 'Type', 'URI'].map((h) => el('th', {}, h))));
+      const tbl = libTable([]);
       panel.appendChild(el('h3', {}, base(tf.path)));
       panel.appendChild(tbl);
       tf.file.text().then((t: string) => {
-        const nd = parseSexpr(t); libs = nd ? kids(nd, 'lib') : [];
-        for (const lib of libs) tbl.appendChild(el('tr', {}, [el('td', {}, args(kid(lib, 'name'))[0] || '—'), el('td', {}, args(kid(lib, 'type'))[0] || '—'), el('td', {}, args(kid(lib, 'uri'))[0] || '—')]));
+        const nd = parseSexpr(t);
+        if (nd) tbl.replaceWith(libTable(kids(nd, 'lib')));
       }).catch(() => {});
     }
 
@@ -1693,14 +1610,7 @@ export async function buildKicadProjectCard(kiFiles: any[], folderName: string) 
       const syms = kids(parseSexpr(t)!, 'symbol');
       panel.appendChild(miniMeta([['Symbols', syms.length]]));
       if (!syms.length) return;
-      const sel = el('select', { class: 'anr-btn anr-kicad-select' });
-      for (const sym of syms) sel.appendChild(el('option', { value: sym[1] }, sym[1]));
-      panel.appendChild(sel);
-      const host = el('div', { class: 'anr-kicad-symhost' });
-      panel.appendChild(host);
-      const draw = (nm: string) => { const sym = syms.find((s) => s[1] === nm); host.innerHTML = ''; if (!sym) return; const parsed = { libs: { [nm]: symbolGraphics(sym) }, instances: [{ libId: nm, x: 0, y: 0, rot: 0, mirror: '', ref: '' }], wires: [], buses: [], junctions: [], labels: [], noconns: [], texts: [] }; host.appendChild(schView(parsed).wrap); };
-      sel.addEventListener('change', () => draw(sel.value));
-      draw(syms[0][1]);
+      panel.append(...symbolPicker(syms));
     }).catch(() => { panel.innerHTML = ''; panel.appendChild(el('div', { class: 'anr-info' }, 'Could not read the symbol library.')); });
   }
 
@@ -1740,11 +1650,8 @@ function roleOf(n: string) {
   if (ext === 'kicad_sym') return 'Symbol library';
   if (ext === 'kicad_mod') return 'Footprint';
   if (ext === 'wbk') return 'Simulation workbook';
-  if (ext === 'bak') return 'Backup';
-  if (ext === 'stp' || ext === 'step') return '3D model';
   if (lower === 'fp-lib-table') return 'Footprint lib table';
   if (lower === 'sym-lib-table') return 'Symbol lib table';
   if (lower === 'fp-info-cache') return 'Footprint cache';
-  if (ext === 'md') return 'Readme';
   return 'File';
 }

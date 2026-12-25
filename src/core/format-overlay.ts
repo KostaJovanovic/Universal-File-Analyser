@@ -7,7 +7,7 @@
    setupFormatOverlay() runs once per navigation from boot(); the window-level
    listeners guard on module-local flags so they bind only once. */
 
-import { el, openOverlayBack } from './util.js';
+import { el, openOverlayBack, spaGo } from './util.js';
 import { renderFmtOverlay, renderAboutFormats, formatCount, catalogGrouped, CATEGORIES } from './formats.js';
 import { setupFmtHeaderFx } from './effects.js';
 
@@ -25,7 +25,7 @@ function debounce(fn: (...a: any[]) => any, ms?: number) {
 }
 
 // Persist across SPA navigations (the module loads once) so the window listeners
-// below are added a single time, matching the old boot._hashWired / _fmtKeyWired guards.
+// below are added a single time.
 let hashWired = false;
 let fmtKeyWired = false;
 // The current boot's overlay handlers (see the trampolines in setupFormatOverlay).
@@ -39,7 +39,7 @@ export function setupFormatOverlay() {
   renderAboutFormats($('aboutFormats'));
   // Per-letter cursor-hover effect on the group headers in the popup, the about
   // list and the /formats hub (same feel as the site header / footer mark).
-  setupFmtHeaderFx(document);
+  setupFmtHeaderFx();
 
   // Drop the live format count into every element that asks for it (popup
   // header, feature bullets, and the clickable "N supported formats"
@@ -58,7 +58,8 @@ export function setupFormatOverlay() {
   // /about#ext-sldprt or #fmt-cad from a search result should expand the
   // dropdown and scroll to the target.
   function revealHashTarget() {
-    const id = decodeURIComponent((location.hash || '').slice(1));
+    let id = (location.hash || '').slice(1);
+    try { id = decodeURIComponent(id); } catch (_) { /* a stray % - use it as it is */ }
     if (!id) return;
     const target = document.getElementById(id);
     if (!target) return;
@@ -217,8 +218,6 @@ export function setupFormatOverlay() {
     }
     function closeFmt() { if (fmtOverlay._backClose) fmtOverlay._backClose(); else hideFmt(); }
 
-    buildChips();
-
     // The triggers and controls can outlive this boot (a restored home page puts
     // the same nodes back), so each is wired ONCE to a trampoline into `fmtCur` -
     // the LATEST boot's handlers - never a closure over an earlier boot's items.
@@ -300,8 +299,7 @@ export function setupFormatOverlay() {
   // ext list comes from the same catalog that drives the overlay, and the
   // full-wins routing mirrors tools/prerender-format-pages.mjs (a full row gets
   // /formats/<ext>, an id-only one /formats/id/<ext>), so it never points at a
-  // page that does not exist. A throwaway <a> click lets navigate.js do the SPA
-  // View Transition (and falls back to a plain navigation if it is absent).
+  // page that does not exist.
   document.querySelectorAll('[data-fmt-random]').forEach((trigger) => {
     if (trigger._fmtRandWired) return;
     trigger._fmtRandWired = true;
@@ -321,12 +319,7 @@ export function setupFormatOverlay() {
       const keys = [...all];
       if (!keys.length) return;
       const k = keys[Math.floor(Math.random() * keys.length)];
-      const path = full.has(k) ? `/formats/${k}` : `/formats/id/${k}`;
-      const a = document.createElement('a');
-      a.href = path;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      spaGo(full.has(k) ? `/formats/${k}` : `/formats/id/${k}`);
     });
   });
 
@@ -349,10 +342,8 @@ export function setupFormatOverlay() {
         const extsEl = it.querySelector<HTMLElement>('.fmt-item-exts')!;
         const descEl = it.querySelector<HTMLElement>('.fmt-item-desc')!;
         const hay = (
-          (labelEl ? labelEl.textContent : '') + ' ' +
-          (extsEl ? extsEl.textContent : '') + ' ' +
-          (it.dataset.tags || '') + ' ' +
-          (descEl ? descEl.textContent : '')
+          labelEl.textContent + ' ' + extsEl.textContent + ' ' +
+          (it.dataset.tags || '') + ' ' + descEl.textContent
         ).toLowerCase();
         const match = !tokens.length || tokens.every((t) => hay.includes(t));
         it.classList.toggle('is-hidden', !match);

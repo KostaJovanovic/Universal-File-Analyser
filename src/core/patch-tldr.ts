@@ -337,6 +337,10 @@ const PATCH_DIGEST = [
 // notes; small ranges stay at one or two. The archived /patch_old page carries
 // no marker, so it keeps the original PATCH_DIGEST above.
 const PATCH_DIGEST_NEW = [
+  { range: '9.64', notes: [
+    'A line-by-line check put right **more than 500 faults and leftovers**: **GIMP pictures** open, Word files show their missing text, more 3D models draw complete, and details across hundreds of formats are more accurate.',
+    'The **home page** loads with half the download, the **timestamp timeline** shows on the main page too, and **Back** and **offline downloads** work as they should.',
+  ] },
   { range: '9.60 - 9.63', notes: [
     '**Huge TIFF pictures**, BigTIFF included, open at any size: the picture paints in as it decodes, on every processor core, and zooms down to its real pixels.',
     'Every **full-screen view** is easier on a computer and a phone: one viewer for photos, comics, LUT frames and carved images with a counter, swipes and a tap to hide the controls; **documents** scroll as one column of pages; the **PDF view** zooms by pinch and keeps its zoom between pages; and **slides** step through like a slideshow.',

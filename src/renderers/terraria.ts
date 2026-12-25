@@ -102,7 +102,6 @@ interface TerrariaWorld {
   width: number;
   height: number;
   gameMode: number;
-  sectionPointers: number[];
   important: boolean[];
   tilesOffset: number;
 }
@@ -153,7 +152,7 @@ function parseHeader(r: Reader): TerrariaWorld | null {
   if (width <= 0 || height <= 0 || width > 20000 || height > 12000) return null;
   return {
     version, name, seed, width, height, gameMode,
-    sectionPointers, important, tilesOffset: sectionPointers[1],
+    important, tilesOffset: sectionPointers[1],
   };
 }
 

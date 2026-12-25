@@ -11,20 +11,6 @@ import { burst, destroyAsteroid } from './world.js';
 import { damageUfo } from './ufos.js';
 import { bossNodeVulnerable, bossNodePos, damageBossNode } from './boss.js';
 
-/** A round in flight, from the ship or a drone. `pierce` counts the extra
- *  asteroids it punches through before dying (sniper rounds only). */
-export interface Bullet {
-  x: number; y: number; vx: number; vy: number;
-  life: number; sniper: boolean; pierce: number;
-  [k: string]: any;
-}
-
-/** One frame of the laser beam flash - a segment that fades over `max` seconds. */
-export interface Laser {
-  x1: number; y1: number; x2: number; y2: number; life: number; max: number;
-  [k: string]: any;
-}
-
 /** A homing missile. `target` is whatever it has claimed (an asteroid, a reward
  *  UFO or a boss node - see the retarget pass below), or null while unassigned. */
 export interface Missile {
@@ -105,7 +91,6 @@ export function findLightningTarget() {
 // Fire the current weapon and set the cooldown to its cadence.
 export function fireWeapon() {
   const { ship, S } = g;
-  if (g.weapon === 'ram') return;                                               // contact weapon - no shot
   if (g.weapon === 'laser') { fireLaser(); g.fireCd = 0.18 / 0.25; return; }     // 25% of normal rate
   if (g.weapon === 'machine') {
     spawnBullet(ship.angle + rand(-3, 3) * Math.PI / 180, 1080 * S, 0.9, false);   // ±3° jitter
@@ -118,7 +103,7 @@ export function fireWeapon() {
     spawnBullet(ship.angle + spread, 540 * S, 0.9, false);
     g.fireCd = 0.18; return;
   }
-  if (g.weapon === 'sniper') { spawnBullet(ship.angle, 1080 * S, Infinity, true, 1); g.fireCd = 0.4; return; }   // punches through one into a second
+  if (g.weapon === 'sniper') { spawnBullet(ship.angle, 1080 * S, 3, true, 1); g.fireCd = 0.4; return; }   // punches through one into a second; 3 s, so misses don't fill the bullet cap
   spawnBullet(ship.angle, 540 * S, 0.9, false); g.fireCd = 0.18;                 // normal
 }
 
@@ -153,7 +138,6 @@ export function nearestSeekTarget(x: number, y: number) {
   }
   if (boss) for (const n of boss.nodes) {
     if (!bossNodeVulnerable(boss, n)) continue;
-    if (boss.type === 'megastructure' && n.kind === 'core') continue;   // core is ram-only
     const [nx, ny] = bossNodePos(boss, n);
     const [dx, dy] = wrapDelta(x, y, nx, ny);
     const d = dx * dx + dy * dy;
@@ -179,7 +163,7 @@ function targetAlive(t: any) {
   if (g.asteroids.includes(t)) return t.grace <= 0;
   if (g.ufos.includes(t)) return t.kind === 'reward' && t.appear >= 1 && t.hp > 0;
   const boss = g.boss;
-  if (boss && boss.nodes.includes(t)) return bossNodeVulnerable(boss, t) && !(boss.type === 'megastructure' && t.kind === 'core');
+  if (boss && boss.nodes.includes(t)) return bossNodeVulnerable(boss, t);
   return false;
 }
 
@@ -202,7 +186,6 @@ function collectTargets(): SeekSlot[] {
   const boss = g.boss;
   if (boss) for (const n of boss.nodes) {
     if (!bossNodeVulnerable(boss, n)) continue;
-    if (boss.type === 'megastructure' && n.kind === 'core') continue;   // core is ram-only
     const [nx, ny] = bossNodePos(boss, n);
     out.push({ obj: n, need: Math.max(1, Math.ceil(n.hp)), x: nx, y: ny, boss: true });
   }

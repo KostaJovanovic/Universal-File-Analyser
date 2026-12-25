@@ -11,14 +11,12 @@
                      layer names + palette colours. cssEsc() in the selector is a
                      no-op for numeric ids and correct for KiCad's dotted names.
      - opts.padAdd   constant added to the fit padding (altium 1, kicad 0.5).
-     - opts.clampDim floor for the bbox width/height before padding (altium 0,
-                     kicad 0.001 - guards a zero-span footprint/board).
 
    The returned object is EXACTLY { wrap, centerOn, flash, home }; callers (the
    project cross-probe views) augment it with a `.focus` method afterwards.
 */
 
-import { el, wheelZoomToggle } from '../core/util.js';
+import { el, row, rowHelp, h3help, wheelZoomToggle, svgEl as svg } from '../core/util.js';
 
 /** Data-space bounding box, the shape every EDA geometry builder accumulates
  *  and hands back to buildViewer(). */
@@ -30,17 +28,29 @@ export interface EdaLayer { id: string | number; name: string; color: string; }
 export interface ViewerOpts {
   layers?: EdaLayer[] | null;
   padAdd?: number;
-  clampDim?: number;
 }
-/** SVG attribute bag: values are stringified by setAttribute. */
-type SvgAttrs = Record<string, string | number>;
 
-const SVGNS = 'http://www.w3.org/2000/svg';
-const svg = (tag: string, attrs?: SvgAttrs | null): SVGElement => {
-  const n = document.createElementNS(SVGNS, tag);
-  if (attrs) for (const k in attrs) n.setAttribute(k, attrs[k] as string);
-  return n;
-};
+export const base = (p: string) => p.split(/[\\/]/).pop()!;
+export const extOfName = (n: string) => (n.split('.').pop() || '').toLowerCase();
+
+// Rows are [label, value] or [label, value, helpText]; a help string routes the
+// row through rowHelp so it gets a local [?] tooltip (kept out of the shared
+// LABEL_HELP map, which would mis-attach to same-named rows elsewhere).
+export function miniMeta(rows: any[][]) {
+  const tbl = el('table', { class: 'anr-readout' });
+  for (const [k, v, htxt] of rows) if (v != null && v !== '') tbl.appendChild(htxt ? rowHelp(k, String(v), htxt) : row(k, String(v)));
+  return tbl;
+}
+export function metaCard(title: string, helpText: string, rows: any[][]) {
+  return el('div', { class: 'anr-card' }, [...h3help(title, helpText), miniMeta(rows)]);
+}
+// The raw text of a small text-based design file.
+export function sourceCard(text: string) {
+  return el('div', { class: 'anr-card' }, [
+    el('h3', {}, 'Source'),
+    el('pre', { class: 'anr-pagetext anr-code-src' }, text.slice(0, 8000)),
+  ]);
+}
 
 // CSS.escape-lite for a [data-layer="..."] selector value: escape " and \.
 const cssEsc = (s: string | number) => String(s).replace(/["\\]/g, '\\$&');
@@ -66,8 +76,11 @@ function addPaperGrid(parent: SVGElement, bbox: BBox) {
   const g = svg('g', { class: 'anr-eda-grid' });
   const line = (x1_: number, y1_: number, x2_: number, y2_: number, major: boolean) => svg('line', { x1: x1_, y1: y1_, x2: x2_, y2: y2_,
     stroke: major ? 'rgba(36,50,80,0.26)' : 'rgba(36,50,80,0.12)', 'stroke-width': major ? 0.9 : 0.5, 'vector-effect': 'non-scaling-stroke' });
-  for (let x = x0, i = Math.round(x0 / step); x <= x1 + 1e-6; x += step, i++) g.appendChild(line(x, y0, x, y1, i % 5 === 0));
-  for (let y = y0, i = Math.round(y0 / step); y <= y1 + 1e-6; y += step, i++) g.appendChild(line(x0, y, x1, y, i % 5 === 0));
+  // Counted, not `x += step`: at a huge coordinate adding the step changes nothing
+  // and the loop would never end.
+  const nx = Math.round((x1 - x0) / step), ny = Math.round((y1 - y0) / step), ix = Math.round(x0 / step), iy = Math.round(y0 / step);
+  for (let i = 0; i <= nx; i++) { const x = x0 + i * step; g.appendChild(line(x, y0, x, y1, (ix + i) % 5 === 0)); }
+  for (let i = 0; i <= ny; i++) { const y = y0 + i * step; g.appendChild(line(x0, y, x1, y, (iy + i) % 5 === 0)); }
   parent.insertBefore(g, parent.firstChild);
 }
 
@@ -99,8 +112,8 @@ export function buildViewer(build: (root: SVGElement) => BBox, opts: ViewerOpts 
 
   const bbox = build(root);
   addPaperGrid(root, bbox);
-  const clampDim = opts.clampDim || 0, padAdd = opts.padAdd != null ? opts.padAdd : 1;
-  const W = Math.max(bbox.maxx - bbox.minx, clampDim), H = Math.max(bbox.maxy - bbox.miny, clampDim);
+  const padAdd = opts.padAdd != null ? opts.padAdd : 1;
+  const W = bbox.maxx - bbox.minx, H = bbox.maxy - bbox.miny;
   const pad = Math.max(W, H) * 0.06 + padAdd;
   const vb = { x: bbox.minx - pad, y: bbox.miny - pad, w: W + pad * 2, h: H + pad * 2 };
   const home = { ...vb };

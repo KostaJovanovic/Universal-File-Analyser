@@ -18,7 +18,7 @@
    (it adds the filesystem correlation) rather than replacing them. It stays hidden
    unless there are at least two independent timestamps or something is provably
    inconsistent, so it adds no noise to a file that has nothing to say. */
-import { el, row, wireInfoToggle, fmtDate, timeAnomalies } from '../core/util.js';
+import { el, row, h3help, fmtDate, timeAnomalies } from '../core/util.js';
 import { ascii } from '../core/binutil.js';
 const MAC_EPOCH = 2082844800; // seconds between 1904-01-01 and 1970-01-01 (UTC)
 const okDate = (d) => d instanceof Date && !isNaN(d.getTime()) && d.getTime() > 0;
@@ -133,7 +133,7 @@ async function zipDocDates(file) {
     return out;
 }
 // ---------- gather every timestamp ----------
-export async function collectTimestamps(file) {
+async function collectTimestamps(file) {
     // stamps: what we list. probe: the named dates fed to the anomaly detector.
     const stamps = [];
     const probe = {};
@@ -187,14 +187,8 @@ export async function forensicTimelineCard(file) {
     if (stamps.length < 2 && !anomalies.length)
         return null;
     const card = el('div', { class: 'anr-card' });
-    const head = el('div', { style: 'display:flex; align-items:center; gap:6px;' });
-    head.appendChild(el('h3', { style: 'margin:0;' }, 'Timestamp timeline'));
-    const infoBtn = el('button', { type: 'button', class: 'anr-info-btn', title: 'Info' }, '[?]');
-    const help = el('div', { class: 'anr-info-panel is-hidden', html: TL_HELP });
-    wireInfoToggle(infoBtn, help);
-    head.appendChild(infoBtn);
-    card.appendChild(head);
-    card.appendChild(help);
+    for (const n of h3help('Timestamp timeline', TL_HELP))
+        card.appendChild(n);
     const sorted = [...stamps].sort((a, b) => +a.date - +b.date);
     const tbl = el('table', { class: 'anr-readout' });
     for (const s of sorted)

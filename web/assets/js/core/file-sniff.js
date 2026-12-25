@@ -12,7 +12,7 @@ import { sniffGitObject } from '../renderers/gitobject.js';
 
    To teach Analyser a new magic: add the signature to the table in
    sniffFileType(), returning { kind, ext, label } where `kind` is a ROUTES key
-   and `ext` is what the proprietary/comic renderers key off.
+   and `ext` is what the proprietary renderer keys off.
 
    THE TRAP: anything that routes a file WITHOUT going through resolveKind() in
    app.js falls straight to the hex-dump renderer, because resolveKind is what
@@ -22,7 +22,7 @@ import { sniffGitObject } from '../renderers/gitobject.js';
 // Detect what a file ACTUALLY is from its leading bytes, independent of its name,
 // so a file with no extension (or an extension that lies) can still be analysed
 // correctly. Returns { kind, ext, label } where kind is a ROUTES key and ext
-// drives the proprietary/comic renderers, or null if nothing is recognised.
+// drives the proprietary renderer, or null if nothing is recognised.
 // Blob, not File: callers routinely sniff a *slice* of a file (the trailing-data
 // forensic card sniffs everything past the logical end), and only the bytes matter.
 export async function sniffFileType(file) {
@@ -58,7 +58,7 @@ export async function sniffFileType(file) {
     if (m([0x49, 0x49, 0x2B, 0x00, 0x08, 0x00, 0x00, 0x00]) || m([0x4D, 0x4D, 0x00, 0x2B, 0x00, 0x08, 0x00, 0x00]))
         return { kind: 'photo', ext: 'tiff', label: 'BigTIFF image' };
     if (m([0x38, 0x42, 0x50, 0x53]))
-        return { kind: 'proprietary', ext: 'psd', label: 'Photoshop PSD' };
+        return { kind: 'psd', ext: 'psd', label: 'Photoshop PSD' };
     if (a(0, 4) === 'RIFF') {
         const f = a(8, 4);
         if (f === 'WEBP')
@@ -80,15 +80,20 @@ export async function sniffFileType(file) {
             return { kind: 'video', ext: '3gp', label: '3GP video' };
         return { kind: 'video', ext: 'mp4', label: 'MP4 video' };
     }
+    // Classic QuickTime: no ftyp box, the file opens on one of these atoms. Their size
+    // word starts with a zero byte, which text never does (mdat can be larger).
+    if (a(4, 4) === 'mdat' || (b[0] === 0 && ['moov', 'wide', 'free', 'skip', 'pnot'].includes(a(4, 4))))
+        return { kind: 'video', ext: 'mov', label: 'QuickTime video' };
     if (m([0x1A, 0x45, 0xDF, 0xA3]))
         return { kind: 'video', ext: 'mkv', label: 'Matroska / WebM video' };
     if (a(0, 4) === 'OggS')
         return { kind: 'audio', ext: 'ogg', label: 'Ogg audio' };
-    if (a(0, 3) === 'ID3' || (b[0] === 0xFF && (b[1] & 0xE0) === 0xE0))
+    // FF FE is a UTF-16 byte-order mark, and a frame header never has all four bitrate bits set.
+    if (a(0, 3) === 'ID3' || (b[0] === 0xFF && (b[1] & 0xE0) === 0xE0 && b[1] !== 0xFE && (b[2] & 0xF0) !== 0xF0))
         return { kind: 'audio', ext: 'mp3', label: 'MP3 audio' };
     if (a(0, 4) === 'fLaC')
         return { kind: 'audio', ext: 'flac', label: 'FLAC audio' };
-    if (m([0x50, 0x4B, 0x03, 0x04]) || m([0x50, 0x4B, 0x05, 0x06]))
+    if (m([0x50, 0x4B, 0x03, 0x04]) || m([0x50, 0x4B, 0x05, 0x06]) || m([0x50, 0x4B, 0x07, 0x08]))
         return { kind: 'zip', ext: 'zip', label: 'ZIP archive' };
     if (a(0, 4) === 'Rar!')
         return { kind: 'proprietary', ext: 'rar', label: 'RAR archive' };
@@ -178,10 +183,6 @@ export async function resolveByContent(file) {
             kind = 'proprietary';
             sniffedExt = 'plist';
         }
-        else if (a(0, 4) === '%PDF')
-            kind = 'pdf';
-        else if (head[0] === 0x50 && head[1] === 0x4B)
-            kind = 'zip';
         else if (a(0, 12) === 'IDEA - MAKER' || a(0, 14) === 'IEDA - PROFILE') {
             kind = 'proprietary';
             sniffedExt = 'idea';
@@ -231,22 +232,17 @@ export async function resolveByContent(file) {
             kind = 'proprietary';
             sniffedExt = 'ab';
         }
-        else {
-            const headStr = a(0, Math.min(head.length, 128));
-            if (headStr.trimStart().startsWith('<svg') || (headStr.includes('<svg') && headStr.includes('xmlns')))
-                kind = 'svg';
-            else if (/^\s*(<!doctype html|<html[\s>])/i.test(headStr)) {
-                kind = 'proprietary';
-                sniffedExt = 'html';
-            }
+        else if (/^\s*(<!doctype html|<html[\s>])/i.test(a(0, 128))) {
+            kind = 'proprietary';
+            sniffedExt = 'html';
         }
-        // Broad magic table (images, audio, video, archives, PSD, ELF/EXE, DICOM, ...):
+        // Broad magic table (PDF, SVG, images, audio, video, archives, PSD, ELF/EXE, DICOM, ...):
         // routes a PNG saved as ".icon" or with no extension to the photo viewer, etc.
         if (kind === 'unknown') {
             const s = await sniffFileType(file);
             if (s && s.kind) {
                 kind = s.kind;
-                if (s.kind === 'proprietary' || s.kind === 'comic')
+                if (s.kind === 'proprietary')
                     sniffedExt = s.ext;
             }
         }

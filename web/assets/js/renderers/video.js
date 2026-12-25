@@ -2,27 +2,21 @@
    Handles video files: playback, container/codec detection, frame rate,
    frame capture (routed to photo analysis), audio track extraction
    (waveform + spectrogram via audio module). */
-import { makePlayer, renderAudio } from './audio.js';
+import { makePlayer } from './audio-player.js';
+import { renderAudio } from './audio.js';
+import { IS_IOS, aspectRatio, advPanel, progressBlock } from './media-ui.js';
 import { renderPhoto, revealPhotoSection, openLightbox } from './photo.js';
-import { el, keyOpen, row, rowHelp, fmtBytes, h3help, wireInfoToggle, sha256Row, integrityCard, roundFps, asciiBar, downloadBlob, inlineLoader, yieldToMain, setPlayerFill, desktopFileToken } from '../core/util.js';
-import { HASH_FILE_MAX, AVI_EXTRACT_MAX, FFMPEG_MEMFS_MAX, SCENE_AUTO_MAX, NATIVE_FFMPEG_CHUNK, FFMPEG_REMUX_MAX, TS_SEGMENT_BYTES, FFMPEG_FPS_PROBE_HEAD, PCM_COMPANION_MAX, VIDEO_AUDIO_DECODE_MAX, PCM_DECODE_SAMPLES_MAX, VIDEO_SHA_AUTO_MAX, VIDEO_SHA_BUTTON_MAX, MP4_MOOV_READ_MAX, MP4_AUDIO_READ_BATCH, MP4_AUDIO_READ_GAP, MP4_SAMPLE_TABLE_MAX, isLowMemoryDevice } from '../core/limits.js';
+import { el, keyOpen, row, rowHelp, fmtBytes, h3help, integrityCard, roundFps, asciiBar, downloadBlob, inlineLoader, yieldToMain, setPlayerFill, desktopFileToken } from '../core/util.js';
+import { AVI_EXTRACT_MAX, FFMPEG_MEMFS_MAX, SCENE_AUTO_MAX, NATIVE_FFMPEG_CHUNK, FFMPEG_REMUX_MAX, TS_SEGMENT_BYTES, FFMPEG_FPS_PROBE_HEAD, PCM_COMPANION_MAX, VIDEO_AUDIO_DECODE_MAX, PCM_DECODE_SAMPLES_MAX, MOOV_BOX_MAX, MP4_MOOV_READ_MAX, MP4_AUDIO_READ_BATCH, MP4_AUDIO_READ_GAP, MP4_SAMPLE_TABLE_MAX, isLowMemoryDevice } from '../core/limits.js';
 import { parseAviHeader, openAviData, encodeWav } from './video-avi.js';
 import { appendSonyGyroCard } from './sony-rtmd.js';
 import { registerSyncedVideo, registerExclusiveVideo, setAudioCompanion } from '../core/video-sync.js';
 import { detectMoovlessMp4, extractMp4ParamSets, findInbandParamSets, carveAvccToAnnexB } from './video-recover.js';
-import { analyzeMp4Structure, analyzeBitstream, BOX_GLOSS } from './video-forensics.js';
+import { analyzeMp4Structure, analyzeBitstream, BOX_GLOSS, CODEC_NAMES } from './video-forensics.js';
 import { appendTelemetryCards } from './video-telemetry.js';
 import { readC2pa, buildC2paCard } from './c2pa.js';
 import { buildAiSignalsCard } from './ai-signals.js';
 import { parseHvcC, parseAvcC, parseAnnexBStreamInfo, parseMatroskaTracks, COLOUR_PRIMARIES, TRANSFER_CHARS, MATRIX_COEFFS, isSpecifiedColourCode } from './video-bitstream.js';
-// iOS (iPhone/iPad) detection. On iOS the custom scrubber's touch handling is
-// unreliable, so we show the native <video> controls there; everywhere else the
-// styled makePlayer transport handles playback and native controls stay hidden.
-function isIOS() {
-    const ua = navigator.userAgent || '';
-    return /iPad|iPhone|iPod/.test(ua) ||
-        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-}
 // Render context - lets the same renderer run normally (targets the fixed photo/
 // audio/video section slots, syncs players, scrolls to the photo section) OR run
 // "inline" for the compare view's side-by-side panels, where every target is a
@@ -46,10 +40,11 @@ const DEFAULT_VCTX = {
 };
 let videoCtx = DEFAULT_VCTX;
 const curVctx = () => videoCtx;
-// Apply the right playback affordance to a visible <video>: native controls on
-// iOS, click-to-toggle play/pause elsewhere (the makePlayer scrubber does the rest).
+// Apply the right playback affordance to a visible <video>: native controls on iOS,
+// where the custom scrubber's touch handling is unreliable, and click-to-toggle
+// play/pause elsewhere (the makePlayer scrubber does the rest).
 function applyVideoControls(playerEl, opts = {}) {
-    if (isIOS()) {
+    if (IS_IOS) {
         playerEl.setAttribute('controls', '');
     }
     else {
@@ -144,8 +139,6 @@ function stepLoader(text) {
             label.textContent = t; bar.set(frac); },
     };
 }
-// Smooth-scroll to the photo section. Called after the user explicitly clicks an
-// "Analyse frame" button (not on the silent auto-analysis of the first frame).
 // The frame controls shown under a video player: an editable, button-styled
 // timecode (click to set hours/minutes/seconds/frame individually and seek
 // there) on top, then a 2×2 grid of Prev/Next frame and Analyse/Frame-grab.
@@ -271,40 +264,40 @@ function buildFrameControls(playerEl, getFps, file) {
     }
     const prevBtn = el('button', { type: 'button', class: 'anr-btn', onclick: () => stepFrame(-1) }, '← Prev frame');
     const nextBtn = el('button', { type: 'button', class: 'anr-btn', onclick: () => stepFrame(1) }, 'Next frame →');
-    const analyseBtn = el('button', { type: 'button', class: 'anr-btn', onclick: async () => {
+    // Hand the current frame to `use` as a PNG. A failure says so on the button for a
+    // moment, then the button gets its label back.
+    async function capture(btn, use) {
+        const label = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'Capturing…';
+        try {
             const cv = grabCanvas();
-            if (!cv)
-                return;
-            analyseBtn.disabled = true;
-            analyseBtn.textContent = 'Capturing…';
-            try {
-                const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
-                const frameFile = new File([blob], `frame_${playerEl.currentTime.toFixed(3)}s.png`, { type: 'image/png' });
-                const pr = ctx.photoTarget();
-                if (pr) {
-                    renderPhoto(frameFile, pr, ctx.photoOpts(undefined));
-                    ctx.afterPhoto();
-                }
+            const blob = cv && await new Promise((r) => cv.toBlob(r, 'image/png'));
+            if (!blob)
+                throw new Error('no frame');
+            use(blob);
+        }
+        catch (_) {
+            btn.textContent = 'Could not capture';
+            await new Promise((r) => setTimeout(r, 2000));
+        }
+        btn.disabled = false;
+        btn.textContent = label;
+    }
+    const analyseBtn = el('button', { type: 'button', class: 'anr-btn', onclick: () => capture(analyseBtn, (blob) => {
+            const frameFile = new File([blob], `frame_${playerEl.currentTime.toFixed(3)}s.png`, { type: 'image/png' });
+            const pr = ctx.photoTarget();
+            if (pr) {
+                renderPhoto(frameFile, pr, ctx.photoOpts(undefined));
+                ctx.afterPhoto();
             }
-            catch (_) { }
-            analyseBtn.disabled = false;
-            analyseBtn.textContent = 'Analyse frame';
-        } }, 'Analyse frame');
-    const grabBtn = el('button', { type: 'button', class: 'anr-btn', onclick: async () => {
-            const cv = grabCanvas();
-            if (!cv)
-                return;
-            grabBtn.disabled = true;
-            try {
-                const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
-                // Name the grab after the timecode (HH-MM-SS-FF; ':' is illegal in filenames).
-                const p = parts(playerEl.currentTime);
-                const tc = `${pad(p.h)}-${pad(p.m)}-${pad(p.s)}-${pad(p.f)}`;
-                downloadBlob((file.name || 'video').replace(/\.[^.]+$/, '') + `_${tc}.png`, blob);
-            }
-            catch (_) { }
-            grabBtn.disabled = false;
-        } }, 'Frame grab');
+        }) }, 'Analyse frame');
+    const grabBtn = el('button', { type: 'button', class: 'anr-btn', onclick: () => capture(grabBtn, (blob) => {
+            // Name the grab after the timecode (HH-MM-SS-FF; ':' is illegal in filenames).
+            const p = parts(playerEl.currentTime);
+            const tc = `${pad(p.h)}-${pad(p.m)}-${pad(p.s)}-${pad(p.f)}`;
+            downloadBlob((file.name || 'video').replace(/\.[^.]+$/, '') + `_${tc}.png`, blob);
+        }) }, 'Frame grab');
     // (No "Sonify frame" here. Sonifying a grabbed frame is still available from
     // the photo renderer once the frame has been sent there with "Analyse frame".)
     const grid = el('div', { class: 'anr-frame-grid' }, [prevBtn, nextBtn, analyseBtn, grabBtn]);
@@ -312,8 +305,6 @@ function buildFrameControls(playerEl, getFps, file) {
     refresh();
     return { wrap, refresh };
 }
-// "Download audio (WAV)" link for the extracted-audio cards. Reuses the blob URL
-// already created for the player so no re-encoding is needed.
 // Extracting and analysing a video's audio track (full decode + waveform +
 // spectrogram) is heavy, so it no longer runs automatically. Instead this drops
 // an "Analyse audio" prompt card into the Sound section; the supplied routine
@@ -360,6 +351,39 @@ function mountAudioAnalyseButton(audioResultsEl, run) {
             if (sec)
                 setTimeout(() => sec.classList.remove('is-opening'), 260);
         });
+    });
+}
+// A video's Sound section. The decoded PCM goes to the real audio renderer, so the
+// section is identical to a directly-dropped audio file - same cards, same order,
+// full forensics. renderAudio clears audioResultsEl, replacing the status card in
+// place; declaredLossless:false stops the WAV wrapper from being read as a
+// fake-lossless claim. `getBuffer` may report progress in the card it is handed.
+function mountVideoAudio(file, audioResultsEl, getBuffer) {
+    mountAudioAnalyseButton(audioResultsEl, async () => {
+        audioResultsEl.hidden = false;
+        const card = el('div', { class: 'anr-card' });
+        card.appendChild(el('h3', {}, 'Audio track'));
+        const status = el('p', { class: 'anr-info' }, 'Decoding audio from video…');
+        card.appendChild(status);
+        audioResultsEl.appendChild(card);
+        try {
+            const audioBuffer = await getBuffer(status, card);
+            status.remove();
+            const basename = (file.name || 'video').replace(/\.[^/.]+$/, '') + '_audio';
+            const audioFile = new File([encodeWav(audioBuffer)], basename + '.wav', { type: 'audio/wav' });
+            await renderAudio(audioFile, audioResultsEl, {
+                inline: true, audioBuffer, playbackFile: audioFile,
+                declaredLossless: false, download: true, downloadLabel: 'Download audio (WAV)',
+            });
+        }
+        catch (e) {
+            console.warn('Audio extraction failed:', e);
+            status.remove();
+            // Back in, if the failure came after renderAudio had cleared the section.
+            if (!card.isConnected)
+                audioResultsEl.appendChild(card);
+            card.appendChild(el('p', { class: 'anr-hint' }, 'Audio decode failed: ' + (e && e.message || 'unknown error') + '. Try converting to MP4 (H.264 + AAC).'));
+        }
     });
 }
 // Photo counterpart of mountAudioAnalyseButton: a video frame is no longer pushed
@@ -624,8 +648,6 @@ function canPlayHevc() {
 // which is what lets every existing call site below stay exactly as it was.
 // Returns null on the website, or in the desktop with no ffmpeg installed - and
 // then the WASM path below runs unchanged.
-let _nativeCaps = null;
-export function ffmpegAccelInfo() { return _nativeCaps; }
 async function loadNativeFFmpeg() {
     const d = window.anrDesktop;
     if (!d || !d.ffmpeg)
@@ -637,7 +659,6 @@ async function loadNativeFFmpeg() {
         const id = await d.ffmpeg.open();
         if (!id)
             return null;
-        _nativeCaps = caps;
         // ffmpeg.wasm's emitter hands 'log' a { type, message } and 'progress' a
         // { progress, time }. Mirror both shapes so existing handlers work.
         const sinks = { log: new Set(), progress: new Set() };
@@ -788,27 +809,19 @@ function ffmpegExtractAudio(file, container) {
     return queueFFmpeg(() => ffmpegExtractAudioJob(file, container));
 }
 async function ffmpegExtractAudioJob(file, container) {
-    const barEl = el('div', { class: 'anr-progress-bar' }, '[                    ]');
-    const labelEl = el('div', { class: 'anr-progress-label' }, 'loading ffmpeg');
-    const wrap = el('div', { class: 'anr-progress' }, [barEl, labelEl]);
+    const { bar, label: labelEl, wrap } = progressBlock('loading ffmpeg');
     container.appendChild(wrap);
-    function setBar(frac) {
-        const ch = parseFloat(getComputedStyle(barEl).fontSize) * 0.6 || 8;
-        const total = Math.max(10, Math.floor((barEl.parentElement.clientWidth - ch * 2) / ch));
-        const filled = Math.round(Math.max(0, Math.min(1, frac)) * total);
-        barEl.innerHTML = '[<span class="anr-bar-fill">' + '/'.repeat(filled) + '</span>' + ' '.repeat(total - filled) + ']';
-    }
     let data;
     try {
-        const ff = await loadFFmpeg((p) => { setBar(p); });
+        const ff = await loadFFmpeg((p) => { bar.set(p); });
         labelEl.textContent = 'extracting audio';
-        setBar(1);
+        bar.set(1);
         const pre = ffJobPrefix();
         const outName = pre + 'output.wav';
         if (ff.writeFileFrom)
             labelEl.textContent = 'copying the video';
         const src = await ffInputFile(ff, file, pre + 'input', FFMPEG_MEMFS_MAX, (frac) => {
-            setBar(frac);
+            bar.set(frac);
             labelEl.textContent = 'copying the video ' + Math.round(frac * 100) + '%';
         });
         if (!src)
@@ -881,16 +894,11 @@ async function ffmpegReverseVideo(file, onLoad, onEnc, signal) {
         ff.off('progress', onProg);
     }
     catch (_) { } };
-    // `crashed` distinguishes a hard wasm abort (ff.exec rejects - instance is now
-    // dead) from a clean non-zero exit (ff.exec resolves, output just isn't there).
-    // On a crash we tear the instance down so the next attempt reloads fresh.
-    let crashed = false;
+    // True when the command succeeded. ffExec drops an instance that died.
     const exec = async (args) => { log = ''; try {
-        await ffExec(ff, args);
-        return true;
+        return (await ffExec(ff, args)) === 0;
     }
     catch (_) {
-        crashed = true;
         return false;
     } };
     const read = async (name) => { try {
@@ -926,17 +934,14 @@ async function ffmpegReverseVideo(file, onLoad, onEnc, signal) {
     // segment and as the single-segment fast path.
     const reverseWhole = async (inName, outName, audio) => {
         const a = audio ? ['-af', 'areverse', '-c:a', 'aac'] : ['-an'];
-        await exec(['-i', inName, '-vf', 'reverse', ...a,
-            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-y', outName]);
-        if (await read(outName))
+        if (await exec(['-i', inName, '-vf', 'reverse', ...a,
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-y', outName]))
             return true;
-        if (audio) { // areverse fails when there is no audio track
-            await rm(outName);
-            await exec(['-i', inName, '-vf', 'reverse', '-an',
-                '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-y', outName]);
-            return !!(await read(outName));
-        }
-        return false;
+        if (!audio)
+            return false;
+        await rm(outName); // areverse fails when there is no audio track
+        return exec(['-i', inName, '-vf', 'reverse', '-an',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-y', outName]);
     };
     try {
         // Probe resolution/fps from the demux log (a bare `-i` errors out fast without
@@ -953,7 +958,7 @@ async function ffmpegReverseVideo(file, onLoad, onEnc, signal) {
         const w = res ? +res[1] : 1920, h = res ? +res[2] : 1080;
         const fps = fpsM ? Math.min(120, Math.max(1, parseFloat(fpsM[1]))) : 30;
         const perSec = w * h * 1.5 * fps;
-        const SEG = Math.max(0.5, Math.min(5, 96e6 / Math.max(1, perSec))) || 2;
+        const SEG = Math.max(0.5, Math.min(5, 96e6 / Math.max(1, perSec)));
         const hadAudio = /Audio:/.test(log);
         if (aborted()) {
             await dropSrc();
@@ -965,20 +970,18 @@ async function ffmpegReverseVideo(file, onLoad, onEnc, signal) {
         const kf = 'expr:gte(t,n_forced*' + SEG + ')';
         let audio = hadAudio;
         phase(0, 0.30);
-        await exec(['-i', src, '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+        let ready = await exec(['-i', src, '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
             '-force_key_frames', kf, '-c:a', 'aac', '-y', norm]);
-        if (!await read(norm)) { // no audio / unsupported audio -> video only
+        if (!ready) { // no audio / unsupported audio -> video only
             audio = false;
             await rm(norm);
-            await exec(['-i', src, '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+            ready = await exec(['-i', src, '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
                 '-force_key_frames', kf, '-an', '-y', norm]);
         }
         await dropSrc();
-        if (aborted() || !await read(norm)) {
+        if (aborted() || !ready) {
             await rm(norm);
             detachAll();
-            if (crashed)
-                killFFmpeg();
             return null;
         }
         // 2) Split losslessly at those keyframes (near-instant; hold the bar at 30%).
@@ -1020,8 +1023,6 @@ async function ffmpegReverseVideo(file, onLoad, onEnc, signal) {
             await rm(norm);
             await rm(out);
             detachAll();
-            if (!data && crashed)
-                killFFmpeg();
             return data ? new Blob([data.buffer || data], { type: 'video/mp4' }) : null;
         }
         await rm(norm);
@@ -1043,8 +1044,6 @@ async function ffmpegReverseVideo(file, onLoad, onEnc, signal) {
                 for (const n of [...segs.slice(i + 1), ...revs, rev])
                     await rm(n);
                 detachAll();
-                if (crashed)
-                    killFFmpeg();
                 return null;
             }
             revs.push(rev);
@@ -1057,8 +1056,7 @@ async function ffmpegReverseVideo(file, onLoad, onEnc, signal) {
         await ff.writeFile(listName, new TextEncoder().encode(ordered.map((n) => "file '" + n + "'").join('\n') + '\n'));
         const out = pre + 'rev_out.mp4';
         phase(0.92, 0.08);
-        await exec(['-f', 'concat', '-safe', '0', '-i', listName, '-c', 'copy', '-y', out]);
-        if (!await read(out)) {
+        if (!await exec(['-f', 'concat', '-safe', '0', '-i', listName, '-c', 'copy', '-y', out])) {
             await rm(out);
             const a = audio ? ['-c:a', 'aac'] : ['-an'];
             await exec(['-f', 'concat', '-safe', '0', '-i', listName,
@@ -1078,8 +1076,6 @@ async function ffmpegReverseVideo(file, onLoad, onEnc, signal) {
         await dropSrc();
         for (const n of [pre + 'rev_norm.mp4', pre + 'rev_list.txt', pre + 'rev_out.mp4', ...segsMade, ...revsMade])
             await rm(n);
-        if (crashed)
-            killFFmpeg();
         return null;
     }
 }
@@ -1246,16 +1242,8 @@ function buildConvertVideoCard(file, signal) {
         (window.anrDesktop ? 'The desktop app uses your graphics card for this where it can.' : 'This runs in your browser with FFmpeg and can take a while.')));
     const { convSettings, advToggle, opts } = convertSettingsControls();
     const btn = el('button', { type: 'button', class: 'anr-btn' }, 'Compress video');
-    const barEl = el('div', { class: 'anr-progress-bar' }, '[                    ]');
-    const labelEl = el('div', { class: 'anr-progress-label' }, 'loading ffmpeg');
-    const wrap = el('div', { class: 'anr-progress', style: 'display:none;' }, [barEl, labelEl]);
+    const { bar, label: labelEl, wrap } = progressBlock('loading ffmpeg', true);
     const out = el('div');
-    const setBar = (frac) => {
-        const ch = parseFloat(getComputedStyle(barEl).fontSize) * 0.6 || 8;
-        const total = Math.max(10, Math.floor((barEl.parentElement.clientWidth - ch * 2) / ch));
-        const filled = Math.round(Math.max(0, Math.min(1, frac)) * total);
-        barEl.innerHTML = '[<span class="anr-bar-fill">' + '/'.repeat(filled) + '</span>' + ' '.repeat(total - filled) + ']';
-    };
     let url = null;
     if (signal)
         signal.addEventListener('abort', () => { if (url) {
@@ -1276,7 +1264,7 @@ function buildConvertVideoCard(file, signal) {
             blob = await queueFFmpeg(() => {
                 btn.textContent = 'Compressing…';
                 started = performance.now();
-                return ffmpegTranscodeToH264(file, (p) => { labelEl.textContent = 'loading ffmpeg'; setBar(p); }, (p) => { labelEl.textContent = 'compressing'; setBar(p); }, signal, Object.assign(opts(), { onLog: (m) => { if (m && m.message && log.length < 65536)
+                return ffmpegTranscodeToH264(file, (p) => { labelEl.textContent = 'loading ffmpeg'; bar.set(p); }, (p) => { labelEl.textContent = 'compressing'; bar.set(p); }, signal, Object.assign(opts(), { onLog: (m) => { if (m && m.message && log.length < 65536)
                         log += m.message; } }));
             }, () => { btn.textContent = 'Queued…'; labelEl.textContent = 'waiting for another FFmpeg job to finish…'; });
         }
@@ -1323,7 +1311,7 @@ function buildConvertVideoCard(file, signal) {
             const compFile = new File([blob], name, { type: 'video/mp4' });
             if (window._anrPushNav)
                 window._anrPushNav(file.name || 'video', () => { if (window._anrHandleFile)
-                    window._anrHandleFile(file, {}); });
+                    window._anrHandleFile(file, { nested: true, restore: true }); });
             if (window._anrHandleFile)
                 window._anrHandleFile(compFile, { nested: true });
         });
@@ -1347,15 +1335,7 @@ function buildReverseVideoCard(file, signal) {
     card.appendChild(el('p', { class: 'anr-hint' }, 'Re-encode this video playing backwards - picture and sound - in your browser with FFmpeg. This can take a while.'));
     const btn = el('button', { type: 'button', class: 'anr-btn' }, '↺ Reverse video');
     const out = el('div');
-    const barEl = el('div', { class: 'anr-progress-bar' }, '[                    ]');
-    const labelEl = el('div', { class: 'anr-progress-label' }, 'loading ffmpeg');
-    const wrap = el('div', { class: 'anr-progress', style: 'display:none;' }, [barEl, labelEl]);
-    const setBar = (frac) => {
-        const ch = parseFloat(getComputedStyle(barEl).fontSize) * 0.6 || 8;
-        const total = Math.max(10, Math.floor((barEl.parentElement.clientWidth - ch * 2) / ch));
-        const filled = Math.round(Math.max(0, Math.min(1, frac)) * total);
-        barEl.innerHTML = '[<span class="anr-bar-fill">' + '/'.repeat(filled) + '</span>' + ' '.repeat(total - filled) + ']';
-    };
+    const { bar, label: labelEl, wrap } = progressBlock('loading ffmpeg', true);
     btn.addEventListener('click', async () => {
         btn.disabled = true;
         btn.textContent = 'Reversing…';
@@ -1364,7 +1344,7 @@ function buildReverseVideoCard(file, signal) {
         try {
             blob = await queueFFmpeg(() => {
                 btn.textContent = 'Reversing…';
-                return ffmpegReverseVideo(file, (p) => { labelEl.textContent = 'loading ffmpeg'; setBar(p); }, (p) => { labelEl.textContent = 'reversing'; setBar(p); }, signal);
+                return ffmpegReverseVideo(file, (p) => { labelEl.textContent = 'loading ffmpeg'; bar.set(p); }, (p) => { labelEl.textContent = 'reversing'; bar.set(p); }, signal);
             }, () => { btn.textContent = 'Queued…'; labelEl.textContent = 'waiting for another FFmpeg job to finish…'; });
         }
         catch (_) {
@@ -1401,7 +1381,7 @@ function buildReverseVideoCard(file, signal) {
             const revFile = new File([blob], revName, { type: 'video/mp4' });
             if (window._anrPushNav)
                 window._anrPushNav(file.name || 'video', () => { if (window._anrHandleFile)
-                    window._anrHandleFile(file, {}); });
+                    window._anrHandleFile(file, { nested: true, restore: true }); });
             if (window._anrHandleFile)
                 window._anrHandleFile(revFile, { nested: true });
         });
@@ -2082,6 +2062,36 @@ async function remuxRawSegmentJob(file, start, end, paramSets, h265, signal, loa
     }
     return blob;
 }
+// What scene detection found: a count, a clickable timeline and the thumbnails.
+// `suffix` qualifies the count when only part of the video was scanned.
+function renderSceneResults(out, changes, dur, playerEl, suffix = '') {
+    out.innerHTML = '';
+    out.appendChild(el('p', { class: 'anr-hint', style: 'margin-bottom:10px;' }, (changes.length
+        ? changes.length + ' scene change' + (changes.length > 1 ? 's' : '') + ' detected'
+        : 'No scene changes detected') + suffix));
+    if (!changes.length || !isFinite(dur) || dur <= 0)
+        return;
+    const jump = (t) => { playerEl.currentTime = t; playerEl.pause(); };
+    const timeline = el('div', { class: 'anr-scene-timeline' });
+    const grid = el('div', { class: 'anr-scene-grid' });
+    for (const sc of changes) {
+        timeline.appendChild(el('div', {
+            class: 'anr-scene-marker',
+            style: 'left:' + (sc.time / dur) * 100 + '%;',
+            title: formatDuration(sc.time) + '  ·  ' + sc.confidence + '% confidence',
+            onclick: () => jump(sc.time)
+        }));
+        grid.appendChild(el('div', { class: 'anr-scene-thumb', onclick: () => jump(sc.time) }, [
+            el('img', { src: sc.thumbnail, alt: 'Scene change at ' + formatDuration(sc.time) }),
+            el('span', { class: 'anr-scene-meta' }, formatDuration(sc.time) + ' · ' + sc.confidence + '%'),
+        ]));
+    }
+    out.appendChild(timeline);
+    const details = el('details', { class: 'anr-scene-details' });
+    details.appendChild(el('summary', {}, 'Thumbnails (' + changes.length + ')'));
+    details.appendChild(grid);
+    out.appendChild(details);
+}
 // Opt-in scene-change detection scoped to the part currently loaded in the player
 // (it scrubs the <video>, so it can only see the segment that's loaded). Mirrors
 // the main player's scene card. Rebuildable so it can be run on each part.
@@ -2107,7 +2117,7 @@ function buildRawSceneCard(playerEl, signal) {
         // path used for the very largest files - never got a Content timeline at all.
         const contentSamples = [];
         try {
-            changes = await detectSceneChanges(playerEl, 55, signal, contentSamples, (f) => prog.set(f, 'Scanning for scene changes… ' + Math.round(f * 100) + '%'));
+            changes = await detectSceneChanges(playerEl, signal, contentSamples, (f) => prog.set(f, 'Scanning for scene changes… ' + Math.round(f * 100) + '%'));
         }
         catch (_) { }
         try {
@@ -2117,28 +2127,7 @@ function buildRawSceneCard(playerEl, signal) {
         catch (_) { }
         if (signal && signal.aborted)
             return;
-        out.innerHTML = '';
-        out.appendChild(el('p', { class: 'anr-hint', style: 'margin-bottom:10px;' }, changes.length ? changes.length + ' scene change' + (changes.length > 1 ? 's' : '') + ' detected in this part' : 'No scene changes detected in this part'));
-        if (changes.length && isFinite(dur) && dur > 0) {
-            const timeline = el('div', { class: 'anr-scene-timeline' });
-            for (const sc of changes) {
-                const marker = el('div', { class: 'anr-scene-marker', style: 'left:' + (sc.time / dur) * 100 + '%;', title: formatDuration(sc.time) + '  ·  ' + sc.confidence + '%' });
-                marker.addEventListener('click', () => { playerEl.currentTime = sc.time; playerEl.pause(); });
-                timeline.appendChild(marker);
-            }
-            out.appendChild(timeline);
-            const details = el('details', { class: 'anr-scene-details' });
-            details.appendChild(el('summary', {}, 'Thumbnails (' + changes.length + ')'));
-            const grid = el('div', { class: 'anr-scene-grid' });
-            for (const sc of changes) {
-                const w = el('div', { class: 'anr-scene-thumb', onclick: () => { playerEl.currentTime = sc.time; playerEl.pause(); } });
-                w.appendChild(el('img', { src: sc.thumbnail, alt: 'Scene at ' + formatDuration(sc.time) }));
-                w.appendChild(el('span', { class: 'anr-scene-meta' }, formatDuration(sc.time) + ' · ' + sc.confidence + '%'));
-                grid.appendChild(w);
-            }
-            details.appendChild(grid);
-            out.appendChild(details);
-        }
+        renderSceneResults(out, changes, dur, playerEl, ' in this part');
         const again = el('button', { type: 'button', class: 'anr-btn', style: 'margin-top:10px;' }, 'Run again (current part)');
         again.addEventListener('click', () => {
             // Drop this run's timeline before the card is swapped out, or the stale one
@@ -2206,6 +2195,7 @@ async function renderSegmentedPlayer(file, header, resultsEl, signal, src) {
     const N = boundaries.length - 1;
     const streamFps = src.fps;
     resultsEl.innerHTML = '';
+    clearVideoPreviewBoot(); // the parts play here, so the section preview never mounts
     const playerCard = el('div', { class: 'anr-card', style: 'position:relative;' });
     playerCard.appendChild(el('h3', {}, 'Player'));
     const playerEl = el('video', { playsinline: '' });
@@ -2264,41 +2254,39 @@ async function renderSegmentedPlayer(file, header, resultsEl, signal, src) {
     infoCard.appendChild(el('p', { class: 'anr-hint' }, 'Too big to convert in one piece, so it’s split at keyframes into ' + N + ' parts, each remuxed to MP4 on demand and '
         + 'played back-to-back.'));
     resultsEl.appendChild(infoCard);
-    // Integrity: hashing a multi-GB file reads the whole thing, so keep it on-demand.
-    const hashCard = el('div', { class: 'anr-card' });
-    const [hashH, hashHelp] = h3help('Integrity', '<strong>SHA-256</strong> is a cryptographic fingerprint of the file’s exact contents. Computing it reads the whole file (' + fmtBytes(file.size) + '), so for a video this size it is left to a button rather than run automatically.');
-    hashCard.appendChild(hashH);
-    hashCard.appendChild(hashHelp);
-    const hashBtn = el('button', { type: 'button', class: 'anr-btn' }, 'Compute SHA-256');
-    hashBtn.addEventListener('click', () => { hashCard.replaceWith(integrityCard(file)); });
-    hashCard.appendChild(el('div', { class: 'anr-btn-row', style: 'margin-top:8px;' }, [hashBtn]));
-    resultsEl.appendChild(hashCard);
+    resultsEl.appendChild(integrityCard(file));
     resultsEl.appendChild(buildRawSceneCard(playerEl, signal));
-    const cache = new Map(); // i -> { url, bytes }
+    // Parts by index, held as promises from the moment they are asked for: Next pressed
+    // while that part is still being prefetched waits for it instead of remuxing it twice.
+    const cache = new Map();
     let cur = -1;
     let gen = 0;
     let measured = false; // whether a part has yielded a real bitrate yet
-    async function ensureSegment(i, loaderLabel) {
-        if (i < 0 || i >= N)
-            return null;
-        if (cache.has(i))
-            return cache.get(i);
-        const blob = await src.remux(i, loaderLabel);
-        if (!blob)
-            return null;
-        const entry = { url: URL.createObjectURL(blob), bytes: boundaries[i + 1] - boundaries[i] };
-        cache.set(i, entry);
-        // Keep only the neighbours of the current part so memory stays bounded.
-        for (const key of [...cache.keys()]) {
-            if (Math.abs(key - i) > 1) {
-                try {
-                    URL.revokeObjectURL(cache.get(key).url);
-                }
-                catch (_) { }
-                cache.delete(key);
-            }
+    const dropSegment = (i) => {
+        cache.get(i).then((entry) => { if (entry)
+            URL.revokeObjectURL(entry.url); });
+        cache.delete(i);
+    };
+    function ensureSegment(i, loaderLabel) {
+        let part = cache.get(i);
+        if (!part) {
+            part = prepareSegment(i, loaderLabel);
+            cache.set(i, part);
         }
-        return entry;
+        return part;
+    }
+    async function prepareSegment(i, loaderLabel) {
+        const blob = await src.remux(i, loaderLabel).catch(() => null);
+        // Failed, or the user has moved elsewhere and nobody is waiting for it.
+        if (!blob || signal.aborted || Math.abs(i - cur) > 1) {
+            cache.delete(i);
+            return null;
+        }
+        // Keep only the neighbours of the current part so memory stays bounded.
+        for (const key of [...cache.keys()])
+            if (Math.abs(key - cur) > 1)
+                dropSegment(key);
+        return { url: URL.createObjectURL(blob), bytes: boundaries[i + 1] - boundaries[i] };
     }
     async function goTo(i, autoplay) {
         if (i < 0 || i >= N || signal.aborted)
@@ -2309,13 +2297,7 @@ async function renderSegmentedPlayer(file, header, resultsEl, signal, src) {
         prevBtn.disabled = i === 0;
         nextBtn.disabled = i === N - 1;
         status.textContent = 'Preparing part ' + (i + 1) + ' / ' + N + '…';
-        let entry = null;
-        try {
-            entry = await ensureSegment(i, 'Preparing part ' + (i + 1) + ' / ' + N + '…');
-        }
-        catch (_) {
-            entry = null;
-        }
+        const entry = await ensureSegment(i, 'Preparing part ' + (i + 1) + ' / ' + N + '…');
         if (myGen !== gen || signal.aborted)
             return;
         if (!entry) {
@@ -2345,23 +2327,16 @@ async function renderSegmentedPlayer(file, header, resultsEl, signal, src) {
         if (autoplay)
             playerEl.play().catch(() => { });
         if (i + 1 < N)
-            ensureSegment(i + 1).catch(() => { }); // prefetch the next part
+            ensureSegment(i + 1); // prefetch the next part
     }
     playerEl.addEventListener('ended', () => { if (cur + 1 < N)
         goTo(cur + 1, true); });
-    signal.addEventListener('abort', () => {
-        for (const v of cache.values()) {
-            try {
-                URL.revokeObjectURL(v.url);
-            }
-            catch (_) { }
-        }
-        cache.clear();
-    });
+    signal.addEventListener('abort', () => { for (const key of [...cache.keys()])
+        dropSegment(key); });
     await goTo(0, false);
 }
 // Grab the very first frame of a video the browser itself can't decode (ProRes,
-// DNxHD, HEVC-in-MKV, ...) using the FFmpeg WASM fallback, as { blob, time }.
+// DNxHD, HEVC-in-MKV, ...) using the FFmpeg WASM fallback, as a JPEG blob.
 // Decodes a SINGLE frame only - it no longer scans a ladder of timestamps for a
 // non-black frame - so even a large or slow-to-decode master pays for just one
 // decode. The input goes in through ffInputFile, so the desktop's native ffmpeg
@@ -2405,8 +2380,7 @@ async function ffmpegFirstFrameJob(file, signal) {
         catch (_) { }
         if (!data || !data.length)
             return null;
-        const blob = new Blob([data.buffer || data], { type: 'image/jpeg' });
-        return { blob, time: 0 };
+        return new Blob([data.buffer || data], { type: 'image/jpeg' });
     }
     catch (_) {
         return null;
@@ -2420,24 +2394,18 @@ async function ffmpegFirstFrameJob(file, signal) {
     }
 }
 // ---------- helpers ----------
-function gcd(a, b) { return b ? gcd(b, a % b) : a; }
-function aspectRatio(w, h) {
-    if (!w || !h)
-        return '-';
-    const d = gcd(w, h);
-    return `${w / d}:${h / d}  (${(w / h).toFixed(4)})`;
-}
+// Rounds to the precision shown before it splits, or 119.97 s reads 1:60.0.
 function formatDuration(sec) {
     if (!isFinite(sec))
         return '-';
-    if (sec < 60)
+    if (sec < 59.995)
         return sec.toFixed(2) + 's';
-    const h = Math.floor(sec / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const s = sec % 60;
-    if (h > 0)
-        return h + ':' + String(m).padStart(2, '0') + ':' + s.toFixed(0).padStart(2, '0');
-    return m + ':' + s.toFixed(1).padStart(4, '0');
+    if (sec < 3599.95) {
+        const tenths = Math.round(sec * 10);
+        return Math.floor(tenths / 600) + ':' + ((tenths % 600) / 10).toFixed(1).padStart(4, '0');
+    }
+    const t = Math.round(sec);
+    return Math.floor(t / 3600) + ':' + String(Math.floor((t % 3600) / 60)).padStart(2, '0') + ':' + String(t % 60).padStart(2, '0');
 }
 function fmtDate(d) {
     if (!d)
@@ -2452,7 +2420,7 @@ function getAudioCtx() {
         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     return audioCtx;
 }
-// ---------- MP4 PCM audio extraction ----------
+// ---------- MP4 box walking ----------
 function parseBoxes(view, start, end) {
     const boxes = [];
     let pos = start;
@@ -2550,221 +2518,21 @@ function boxPayload(view, box, limit) {
         return null;
     return new Uint8Array(view.buffer, view.byteOffset + start, end - start);
 }
-function extractPcmFromMp4(arrayBuffer) {
-    const view = new DataView(arrayBuffer);
-    const fileEnd = arrayBuffer.byteLength;
-    const traks = findAllBoxes(view, 0, fileEnd, 'trak');
-    for (const trak of traks) {
-        const trakEnd = trak.offset + trak.size;
-        const trakStart = trak.offset + trak.headerSize;
-        const stsdBoxes = findAllBoxes(view, trakStart, trakEnd, 'stsd');
-        if (!stsdBoxes.length)
-            continue;
-        const stsd = stsdBoxes[0];
-        const stsdData = stsd.offset + stsd.headerSize + 8;
-        if (stsdData + 8 > fileEnd)
-            continue;
-        const codecFcc = String.fromCharCode(view.getUint8(stsdData + 4), view.getUint8(stsdData + 5), view.getUint8(stsdData + 6), view.getUint8(stsdData + 7));
-        const pcmCodecs = new Set(['twos', 'sowt', 'lpcm', 'in16', 'in24', 'in32', 'raw ', 'NONE', 'ulaw', 'alaw']);
-        if (!pcmCodecs.has(codecFcc))
-            continue;
-        const base = stsdData + 8;
-        const channels = view.getUint16(base + 16);
-        const bitsPerSample = view.getUint16(base + 18);
-        const sampleRate = view.getUint16(base + 24);
-        const stszBoxes = findAllBoxes(view, trakStart, trakEnd, 'stsz');
-        const stcoBoxes = findAllBoxes(view, trakStart, trakEnd, 'stco');
-        const co64Boxes = findAllBoxes(view, trakStart, trakEnd, 'co64');
-        const stscBoxes = findAllBoxes(view, trakStart, trakEnd, 'stsc');
-        if (!stcoBoxes.length && !co64Boxes.length)
-            continue;
-        const chunkOffsets = [];
-        if (stcoBoxes.length) {
-            const box = stcoBoxes[0];
-            const d = box.offset + box.headerSize;
-            // Entry count bounded by what the box can actually hold.
-            const count = Math.min(view.getUint32(d + 4), Math.max(0, Math.floor((box.offset + box.size - d - 8) / 4)));
-            for (let i = 0; i < count; i++)
-                chunkOffsets.push(view.getUint32(d + 8 + i * 4));
-        }
-        else {
-            const box = co64Boxes[0];
-            const d = box.offset + box.headerSize;
-            const count = Math.min(view.getUint32(d + 4), Math.max(0, Math.floor((box.offset + box.size - d - 8) / 8)));
-            for (let i = 0; i < count; i++)
-                chunkOffsets.push(Number(view.getBigUint64(d + 8 + i * 8)));
-        }
-        let samplesPerChunk = 1;
-        let chunkSampleSize = 0;
-        if (stscBoxes.length) {
-            const box = stscBoxes[0];
-            const d = box.offset + box.headerSize;
-            const count = view.getUint32(d + 4);
-            if (count > 0)
-                samplesPerChunk = view.getUint32(d + 8 + 4);
-        }
-        if (stszBoxes.length) {
-            const box = stszBoxes[0];
-            const d = box.offset + box.headerSize;
-            chunkSampleSize = view.getUint32(d + 4);
-        }
-        const bytesPerSample = bitsPerSample / 8;
-        const frameSize = bytesPerSample * channels;
-        const bigEndian = codecFcc === 'twos' || codecFcc === 'in16' || codecFcc === 'in24' || codecFcc === 'in32';
-        // Only these widths decode below; anything else produced no samples in the
-        // old code and fell through to the next trak, so bail here and keep the
-        // sample-count arithmetic below honest (a 0 would divide by zero).
-        if (bytesPerSample !== 2 && bytesPerSample !== 3 && bytesPerSample !== 4)
-            continue;
-        // Pass 1: how many samples does the chunk plan yield? Pure arithmetic - no
-        // decoding, no allocation. Knowing the total up front is what lets pass 2
-        // write straight into the AudioBuffer.
-        //
-        // This used to push every sample into a plain JS array and then walk that
-        // array AGAIN to de-interleave into the channel data: two full passes over
-        // ~817k samples for eight seconds of 48kHz stereo, plus a multi-megabyte
-        // temporary that grows by reallocation throughout. It ran on the main thread
-        // at the exact moment the player was starting, which is what chopped playback
-        // in the first second or two on a PCM-audio clip - and it scaled with clip
-        // length, so a longer take stuttered where a shorter one did not.
-        const plan = [];
-        let totalSamples = 0;
-        // Chunk offsets are file data: overlapping stco entries can name the same
-        // bytes thousands of times over. A genuine track can't hold more samples than
-        // the file has bytes for, so stop there - and at the absolute decode ceiling.
-        const sampleCap = Math.min(Math.floor(fileEnd / bytesPerSample), PCM_DECODE_SAMPLES_MAX);
-        for (const offset of chunkOffsets) {
-            const chunkBytes = samplesPerChunk * (chunkSampleSize || frameSize);
-            if (offset + chunkBytes > fileEnd)
-                break;
-            let n = Math.floor(Math.min(chunkBytes, fileEnd - offset) / bytesPerSample);
-            if (n <= 0)
-                continue;
-            if (totalSamples + n > sampleCap)
-                n = sampleCap - totalSamples;
-            if (n <= 0)
-                break;
-            plan.push(offset, n);
-            totalSamples += n;
-        }
-        const totalFrames = Math.floor(totalSamples / channels);
-        if (totalFrames <= 0)
-            continue;
-        // Build the buffer via the shared context (createBuffer accepts any rate,
-        // regardless of the context's own). Avoids a per-file OfflineAudioContext -
-        // which needs a webkit fallback on old Safari and throws RangeError on an
-        // out-of-range rate - and guards a mis-parsed/zero rate that would still throw.
-        const sr = (sampleRate >= 3000 && sampleRate <= 384000) ? sampleRate : 44100;
-        const audioBuf = getAudioCtx().createBuffer(channels, totalFrames, sr);
-        const chans = [];
-        for (let ch = 0; ch < channels; ch++)
-            chans.push(audioBuf.getChannelData(ch));
-        // Pass 2: decode each sample once, straight into its channel. `s` is the
-        // running interleaved index, so frame = s / channels and channel = s % channels.
-        let s = 0;
-        for (let p = 0; p < plan.length; p += 2) {
-            const offset = plan[p], n = plan[p + 1];
-            for (let i = 0; i < n; i++, s++) {
-                const frame = (s / channels) | 0;
-                if (frame >= totalFrames)
-                    break;
-                const pos = offset + i * bytesPerSample;
-                let val;
-                if (bytesPerSample === 2) {
-                    val = (bigEndian ? view.getInt16(pos) : view.getInt16(pos, true)) / 0x8000;
-                }
-                else if (bytesPerSample === 3) {
-                    const b0 = view.getUint8(pos), b1 = view.getUint8(pos + 1), b2 = view.getUint8(pos + 2);
-                    val = (bigEndian ? ((b0 << 24 | b1 << 16 | b2 << 8) >> 8) : ((b2 << 24 | b1 << 16 | b0 << 8) >> 8)) / 0x800000;
-                }
-                else {
-                    val = (bigEndian ? view.getInt32(pos) : view.getInt32(pos, true)) / 0x80000000;
-                }
-                chans[s % channels][frame] = val;
-            }
-        }
-        return audioBuf;
-    }
-    return null;
-}
-// Encode a decoded AudioBuffer to a 16-bit PCM WAV blob URL for <audio> playback.
-function audioBufferToWavUrl(audioBuf) {
-    const channels = audioBuf.numberOfChannels;
-    const sr = audioBuf.sampleRate;
-    const samples = audioBuf.length;
-    const block = channels * 2;
-    const dataSize = samples * block;
-    const buf = new ArrayBuffer(44 + dataSize);
-    const view = new DataView(buf);
-    let o = 0;
-    const ws = (s) => { for (let i = 0; i < s.length; i++)
-        view.setUint8(o++, s.charCodeAt(i)); };
-    ws('RIFF');
-    view.setUint32(o, 36 + dataSize, true);
-    o += 4;
-    ws('WAVEfmt ');
-    view.setUint32(o, 16, true);
-    o += 4;
-    view.setUint16(o, 1, true);
-    o += 2;
-    view.setUint16(o, channels, true);
-    o += 2;
-    view.setUint32(o, sr, true);
-    o += 4;
-    view.setUint32(o, sr * block, true);
-    o += 4;
-    view.setUint16(o, block, true);
-    o += 2;
-    view.setUint16(o, 16, true);
-    o += 2;
-    ws('data');
-    view.setUint32(o, dataSize, true);
-    o += 4;
-    const ch = [];
-    for (let c = 0; c < channels; c++)
-        ch.push(audioBuf.getChannelData(c));
-    for (let i = 0; i < samples; i++) {
-        for (let c = 0; c < channels; c++) {
-            let s = Math.max(-1, Math.min(1, ch[c][i]));
-            view.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-            o += 2;
-        }
-    }
-    return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
-}
 // Audio sample-entry fourCCs the browser can't play in <video> - uncompressed PCM
 // (twos/sowt/lpcm/in16/in24/in32/raw /NONE/fl32/fl64) plus companded mu-law/A-law.
 // Browsers decode the VIDEO of such a clip but silently drop this audio (Sony
 // cameras use 'twos').
 const BROWSER_UNPLAYABLE_AUDIO = new Set(['twos', 'sowt', 'lpcm', 'in16', 'in24', 'in32', 'raw ', 'NONE', 'ulaw', 'alaw', 'fl32', 'fl64']);
-// Cheaply find the audio track's codec fourCC by walking only box HEADERS over the
-// File (seeking past mdat by size, never reading its bytes), so it's fast even on a
-// multi-GB clip whose moov sits at the tail. Returns the lowercase-ish fourCC or ''.
+// The audio track's codec fourCC, or ''.
 async function sniffMp4AudioCodec(file) {
     try {
-        const moov = await findMp4Moov(file);
-        if (!moov)
-            return '';
-        const moovBuf = await file.slice(moov.off, moov.off + moov.size).arrayBuffer();
-        const view = new DataView(moovBuf);
-        // Reuse the box walker (offsets relative to the moov slice).
-        for (const trak of findAllBoxes(view, 0, moovBuf.byteLength, 'trak')) {
-            const ts = trak.offset + trak.headerSize, te = trak.offset + trak.size;
-            const hdlr = findAllBoxes(view, ts, te, 'hdlr')[0];
-            if (!hdlr)
-                continue;
-            const handler = String.fromCharCode(view.getUint8(hdlr.offset + hdlr.headerSize + 8), view.getUint8(hdlr.offset + hdlr.headerSize + 9), view.getUint8(hdlr.offset + hdlr.headerSize + 10), view.getUint8(hdlr.offset + hdlr.headerSize + 11));
-            if (handler !== 'soun')
-                continue;
-            const stsd = findAllBoxes(view, ts, te, 'stsd')[0];
-            if (!stsd)
-                continue;
-            const d = stsd.offset + stsd.headerSize + 8;
-            return String.fromCharCode(view.getUint8(d + 4), view.getUint8(d + 5), view.getUint8(d + 6), view.getUint8(d + 7));
-        }
+        const view = await readMoov(file, MP4_MOOV_READ_MAX);
+        const t = view && mp4AudioTrackInfo(view, file.size);
+        return t ? t.codec : '';
     }
-    catch (_) { }
-    return '';
+    catch (_) {
+        return '';
+    }
 }
 // Locate the top-level moov box by reading 8-16 byte box headers over the File
 // and jumping by size - mdat is skipped, never read, so this is fast even on a
@@ -2792,15 +2560,22 @@ async function findMp4Moov(file) {
     }
     return null;
 }
+// The moov's bytes (header included, so the moov box sits at offset 0), or null when
+// there is none or it is larger than `cap`.
+async function readMoov(file, cap) {
+    const moov = await findMp4Moov(file);
+    if (!moov || moov.size > cap)
+        return null;
+    return new DataView(await file.slice(moov.off, moov.off + moov.size).arrayBuffer());
+}
 // ---------- MP4 audio, read in pieces ----------
 //
-// extractPcmFromMp4 takes the whole file as one ArrayBuffer, and that is what put
-// a size ceiling on "Analyse audio": a 5 GB camera clip cannot be read whole. Its
-// audio is a small fraction of those bytes, and the moov index says exactly where
-// every piece of it sits - so this reads the moov alone, then only the audio, a
-// batch at a time with File.slice. Memory follows the length of the audio, not
-// the size of the file, and File.slice is plain browser API, so this works on the
-// website as well as in the apps.
+// A 5 GB camera clip cannot be read whole to get at its sound. Its audio is a
+// small fraction of those bytes, and the moov index says exactly where every piece
+// of it sits - so this reads the moov alone, then only the audio, a batch at a time
+// with File.slice. Memory follows the length of the audio, not the size of the
+// file, and File.slice is plain browser API, so this works on the website as well
+// as in the apps.
 //
 // Two decoders sit behind the one reader. Uncompressed PCM (what Sony and most
 // pro cameras record) is converted here. AAC and MP3 go through WebCodecs'
@@ -3189,11 +2964,8 @@ async function decodeMp4Compressed(file, t, onProgress, signal) {
 // caller then falls back to its whole-file paths.
 async function readMp4AudioTrack(file, onProgress, signal) {
     try {
-        const moov = await findMp4Moov(file);
-        if (!moov || moov.size > MP4_MOOV_READ_MAX)
-            return null;
-        const dv = new DataView(await file.slice(moov.off, moov.off + moov.size).arrayBuffer());
-        const t = mp4AudioTrackInfo(dv, file.size);
+        const dv = await readMoov(file, MP4_MOOV_READ_MAX);
+        const t = dv && mp4AudioTrackInfo(dv, file.size);
         if (!t)
             return null;
         if (MP4_PCM_BE.has(t.codec) || MP4_PCM_LE.has(t.codec))
@@ -3223,23 +2995,17 @@ async function attachPcmAudioCompanion(file, playerCard, signal) {
         let audioBuf = !isLowMemoryDevice() || file.size <= PCM_COMPANION_MAX ? await readMp4AudioTrack(file, null, signal) : null;
         if (signal && signal.aborted)
             return;
-        // The whole-file fallback reads all of it (plus an FFmpeg copy of it), so it
-        // stops at a device-tiered ceiling in limits.ts.
+        // A codec that reader can't decode (mu-law, A-law) goes to FFmpeg. It may have to
+        // copy the whole file, so it stops at a device-tiered ceiling in limits.ts.
         if (!audioBuf && file.size <= PCM_COMPANION_MAX) {
-            const buf = await file.arrayBuffer();
-            if (signal && signal.aborted)
-                return;
-            audioBuf = extractPcmFromMp4(buf);
-            if (!audioBuf) {
-                try {
-                    audioBuf = await ffmpegExtractAudio(file, playerCard);
-                }
-                catch (_) { }
+            try {
+                audioBuf = await ffmpegExtractAudio(file, playerCard);
             }
+            catch (_) { }
         }
         if (!audioBuf || (signal && signal.aborted))
             return;
-        const wavUrl = audioBufferToWavUrl(audioBuf);
+        const wavUrl = URL.createObjectURL(encodeWav(audioBuf));
         const companion = el('audio', { src: wavUrl, preload: 'auto' });
         companion.style.display = 'none';
         playerCard.appendChild(companion);
@@ -3294,10 +3060,9 @@ function retireCompanionIfVideoHasSound(video, companion, ctx, signal) {
 // "Analyse audio": decode the soundtrack for the Sound section. An MP4/MOV's
 // audio is read in pieces first (readMp4AudioTrack), which has no file-size
 // ceiling. Anything that leaves - another container, or a codec that reader
-// can't decode in this browser - falls to the whole-file paths: Web Audio and
-// the PCM walker both need the whole file in memory (twice, since
-// decodeAudioData detaches its buffer), so they only run up to
-// VIDEO_AUDIO_DECODE_MAX; past it, or when they fail, FFmpeg extracts the track.
+// can't decode in this browser - falls to Web Audio, which needs the whole file in
+// memory, so it only runs up to VIDEO_AUDIO_DECODE_MAX; past it, or when it fails,
+// FFmpeg extracts the track.
 // It gets the file mounted (WORKERFS) or, in the desktop app, copied in pieces,
 // so no ceiling applies; only the whole-copy last resort stops at the MEMFS
 // ceiling (ffInputFile).
@@ -3306,15 +3071,10 @@ async function decodeVideoAudio(file, audioStatus, audioCard) {
         audioStatus.textContent = 'Reading the audio track… ' + Math.round(frac * 100) + '%';
     });
     if (!audioBuf && file.size <= VIDEO_AUDIO_DECODE_MAX) {
-        const ac = getAudioCtx();
-        const buf = await file.arrayBuffer();
         try {
-            audioBuf = await ac.decodeAudioData(buf.slice(0));
+            audioBuf = await getAudioCtx().decodeAudioData(await file.arrayBuffer());
         }
-        catch (_) {
-            audioStatus.textContent = 'Trying PCM extraction…';
-            audioBuf = extractPcmFromMp4(buf);
-        }
+        catch (_) { }
     }
     if (!audioBuf) {
         audioStatus.textContent = file.size > VIDEO_AUDIO_DECODE_MAX ? 'Large video - extracting the audio with FFmpeg…' : 'Web Audio failed, using FFmpeg…';
@@ -3493,32 +3253,10 @@ async function detectFpsFromContainer(file) {
     const ftyp = String.fromCharCode(hv.getUint8(4), hv.getUint8(5), hv.getUint8(6), hv.getUint8(7));
     if (ftyp !== 'ftyp')
         return null;
-    // Walk top-level boxes to find moov (handles 64-bit extended sizes)
-    let moovOffset = -1, moovSize = 0, pos = 0;
-    while (pos < file.size) {
-        const headerBuf = await file.slice(pos, pos + 16).arrayBuffer();
-        const dv = new DataView(headerBuf);
-        if (headerBuf.byteLength < 8)
-            break;
-        let boxSize = dv.getUint32(0);
-        const type = String.fromCharCode(dv.getUint8(4), dv.getUint8(5), dv.getUint8(6), dv.getUint8(7));
-        if (boxSize === 1 && headerBuf.byteLength >= 16) {
-            const hi = dv.getUint32(8), lo = dv.getUint32(12);
-            boxSize = hi * 0x100000000 + lo;
-        }
-        if (boxSize < 8)
-            break;
-        if (type === 'moov') {
-            moovOffset = pos;
-            moovSize = boxSize;
-            break;
-        }
-        pos += boxSize;
-    }
-    if (moovOffset < 0 || moovSize > 20 * 1024 * 1024)
+    const view = await readMoov(file, MOOV_BOX_MAX);
+    if (!view)
         return null;
-    const moovBuf = await file.slice(moovOffset, moovOffset + moovSize).arrayBuffer();
-    const view = new DataView(moovBuf);
+    const moovSize = view.byteLength;
     const traks = findAllBoxes(view, 8, moovSize, 'trak');
     for (const trak of traks) {
         const trakStart = trak.offset + trak.headerSize;
@@ -3561,24 +3299,6 @@ async function detectFpsFromContainer(file) {
 // presence), and audio codec + channel count. Purely additive and best-effort:
 // any failure is swallowed so the existing fps/preview/frame-stepping path is
 // never affected.
-const VIDEO_CODEC_NAMES = {
-    avc1: 'H.264 / AVC', avc3: 'H.264 / AVC',
-    hvc1: 'H.265 / HEVC', hev1: 'H.265 / HEVC',
-    av01: 'AV1', vp09: 'VP9', vp08: 'VP8',
-    mp4v: 'MPEG-4 Visual', 'dvh1': 'Dolby Vision (HEVC)', 'dvhe': 'Dolby Vision (HEVC)',
-    s263: 'H.263', 'mjpg': 'Motion JPEG', jpeg: 'Motion JPEG',
-    // Professional / intermediate codecs. Browsers ship no decoder for these, so
-    // they never play in <video>; we still name them for identification and to
-    // explain why playback fails (see PRO_VIDEO_CODECS / renderUnplayableVideoInfo).
-    apco: 'Apple ProRes 422 Proxy', apcs: 'Apple ProRes 422 LT',
-    apcn: 'Apple ProRes 422', apch: 'Apple ProRes 422 HQ',
-    ap4h: 'Apple ProRes 4444', ap4x: 'Apple ProRes 4444 XQ',
-    AVdn: 'Avid DNxHD / DNxHR', AVdh: 'Avid DNxHR',
-    cfhd: 'GoPro CineForm', CFHD: 'GoPro CineForm',
-    dvc: 'DV', dvcp: 'DV (PAL)', dvpp: 'DVCPRO', dv5p: 'DVCPRO50', dvh5: 'DVCPRO HD',
-    icod: 'Apple Intermediate Codec', 'rle ': 'QuickTime Animation (RLE)',
-    png: 'PNG (video track)', 'v210': 'Uncompressed 10-bit 4:2:2', '2vuy': 'Uncompressed 8-bit 4:2:2'
-};
 // Codecs that are professional/intermediate/uncompressed - identifiable but never
 // playable in a browser. Used to tailor the "can't play this codec" explanation.
 const PRO_VIDEO_CODECS = new Set([
@@ -3586,12 +3306,7 @@ const PRO_VIDEO_CODECS = new Set([
     'cfhd', 'CFHD', 'dvc', 'dvcp', 'dvpp', 'dv5p', 'dvh5', 'icod',
     'rle ', 'v210', '2vuy'
 ]);
-const AUDIO_CODEC_NAMES = {
-    mp4a: 'AAC', alac: 'Apple Lossless (ALAC)', 'ac-3': 'Dolby Digital (AC-3)',
-    'ec-3': 'Dolby Digital Plus (E-AC-3)', 'Opus': 'Opus', sowt: 'PCM', twos: 'PCM',
-    lpcm: 'PCM', 'in24': 'PCM (24-bit)', 'in32': 'PCM (32-bit)', samr: 'AMR'
-};
-// Profile / chroma / colour code-point tables live in video-bitstream.js, which
+// Codec names (CODEC_NAMES) live in video-forensics.js. Profile / chroma / colour code-point tables live in video-bitstream.js, which
 // also owns the avcC / hvcC / SPS parsing they describe - see the imports above.
 function fcc(view, p) {
     return String.fromCharCode(view.getUint8(p), view.getUint8(p + 1), view.getUint8(p + 2), view.getUint8(p + 3));
@@ -3624,31 +3339,10 @@ async function detectIsobmffTracks(file) {
     const hv = new DataView(headBuf);
     if (fcc(hv, 4) !== 'ftyp')
         return null;
-    // Find the moov box (same top-level walk as detectFpsFromContainer).
-    let moovOffset = -1, moovSize = 0, pos = 0;
-    while (pos < file.size) {
-        const headerBuf = await file.slice(pos, pos + 16).arrayBuffer();
-        const dv = new DataView(headerBuf);
-        if (headerBuf.byteLength < 8)
-            break;
-        let boxSize = dv.getUint32(0);
-        const type = fcc(dv, 4);
-        if (boxSize === 1 && headerBuf.byteLength >= 16) {
-            boxSize = dv.getUint32(8) * 0x100000000 + dv.getUint32(12);
-        }
-        if (boxSize < 8)
-            break;
-        if (type === 'moov') {
-            moovOffset = pos;
-            moovSize = boxSize;
-            break;
-        }
-        pos += boxSize;
-    }
-    if (moovOffset < 0 || moovSize > 20 * 1024 * 1024)
+    const view = await readMoov(file, MOOV_BOX_MAX);
+    if (!view)
         return null;
-    const moovBuf = await file.slice(moovOffset, moovOffset + moovSize).arrayBuffer();
-    const view = new DataView(moovBuf);
+    const moovSize = view.byteLength;
     const result = { video: null, audio: null };
     const traks = findAllBoxes(view, 8, moovSize, 'trak');
     for (const trak of traks) {
@@ -3668,7 +3362,7 @@ async function detectIsobmffTracks(file) {
         const sampleEntryBox = view.getUint32(entryStart);
         const codecFcc = fcc(view, entryStart + 4);
         if (isVideo && !result.video) {
-            const v = { codec: codecFcc, codecName: VIDEO_CODEC_NAMES[codecFcc] || codecFcc };
+            const v = { codec: codecFcc, codecName: CODEC_NAMES[codecFcc] || codecFcc };
             // Stored pixel dimensions from the VisualSampleEntry: box hdr(8) +
             // SampleEntry(8) + 16 pre-defined/reserved, then width(2) height(2).
             try {
@@ -3766,7 +3460,8 @@ async function detectIsobmffTracks(file) {
                         const b2 = view.getUint8(d + 2), b3 = view.getUint8(d + 3);
                         v.dvProfile = (b2 >> 1) & 0x7f;
                         v.dvLevel = ((b2 & 0x01) << 5) | ((b3 >> 3) & 0x1f);
-                        v.dvBlCompatible = !!((b3 >> 1) & 0x01);
+                        // dv_bl_signal_compatibility_id: 0 means the base layer needs Dolby Vision.
+                        v.dvBlCompatible = d + 5 <= moovSize && (view.getUint8(d + 4) >> 4) !== 0;
                     }
                 }
             }
@@ -3844,13 +3539,19 @@ async function detectIsobmffTracks(file) {
             result.video = v;
         }
         else if (isAudio && !result.audio) {
-            const a = { codec: codecFcc, codecName: AUDIO_CODEC_NAMES[codecFcc] || codecFcc };
+            const a = { codec: codecFcc, codecName: CODEC_NAMES[codecFcc] || codecFcc };
             try {
                 // AudioSampleEntry: box hdr(8) + reserved(6) + data_ref_index(2) +
                 // version(2) + revision(2) + vendor(4), then channelcount(2),
                 // samplesize(2), compressionID(2), packetsize(2) and a 16.16 sample rate.
                 const base = entryStart + 24;
-                if (base + 12 <= moovSize) {
+                // QuickTime v2 keeps placeholders there and the real values further on.
+                if (view.getUint16(entryStart + 16) === 2 && entryStart + 60 <= moovSize) {
+                    a.sampleRate = view.getFloat64(entryStart + 40);
+                    a.channels = view.getUint32(entryStart + 48);
+                    a.bitDepth = view.getUint32(entryStart + 56) || undefined;
+                }
+                else if (base + 12 <= moovSize) {
                     const channels = view.getUint16(base);
                     if (channels > 0 && channels <= 64)
                         a.channels = channels;
@@ -4063,20 +3764,10 @@ function appendTrackRows(tbl, tracks) {
     }
 }
 // ---------- broken / unfinalised MP4-MOV recovery ----------
-// A byte-range reader over a File for the recovery helpers (which are source-
-// agnostic: the same code runs over Node fs in tests).
+// A byte-range reader over a File for the recovery helpers.
 function fileRangeReader(file) {
     return async (start, end) => new Uint8Array(await file.slice(start, end).arrayBuffer());
 }
-// Recover playable video from a moov-less (truncated / unfinalised) MP4-MOV. The
-// moov index is gone, so we carve the encoded video straight out of the mdat: each
-// NAL is stored length-prefixed and interleaved with audio/metadata we can't index,
-// so video-recover.js walks the length-prefixed NAL chain (validating each against
-// the next so audio bytes can't pose as video) and re-emits Annex B. Cameras like
-// Sony keep the SPS/PPS only in the lost moov, so we look for them in-band first
-// and otherwise borrow them from a healthy reference clip shot on the same camera.
-// The carved Annex B stream then plays through the existing raw-H.264 segmented
-// player. Audio (often LPCM, with no recoverable timing) is dropped.
 // Clear the "decoding" bar that renderVideo drops into the #videoPreview panel
 // while it works. Only ever removes OUR loader (checked by class), so it can be
 // called freely on paths that mounted a real preview or never showed a bar at all.
@@ -4087,6 +3778,15 @@ function clearVideoPreviewBoot() {
     if (pv && pv.querySelector('.anr-inline-loader'))
         pv.innerHTML = '';
 }
+// Recover playable video from a moov-less (truncated / unfinalised) MP4-MOV. The
+// moov index is gone, so we carve the encoded video straight out of the mdat: each
+// NAL is stored length-prefixed and interleaved with audio/metadata we can't index,
+// so video-recover.js walks the length-prefixed NAL chain (validating each against
+// the next so audio bytes can't pose as video) and re-emits Annex B. Cameras like
+// Sony keep the SPS/PPS only in the lost moov, so we look for them in-band first
+// and otherwise borrow them from a healthy reference clip shot on the same camera.
+// The carved Annex B stream then plays through the existing raw-H.264 segmented
+// player. Audio (often LPCM, with no recoverable timing) is dropped.
 async function renderMoovlessRecovery(file, header, det, resultsEl, signal) {
     const mctx = curVctx(); // preserve inline/compare when re-rendering the carved stream
     clearVideoPreviewBoot();
@@ -4094,7 +3794,6 @@ async function renderMoovlessRecovery(file, header, det, resultsEl, signal) {
     const reader = fileRangeReader(file);
     const brandStr = (header.brand || '') + ' ' + (header.container || '');
     const codec = /hvc1|hev1|hevc|h\.?265/i.test(brandStr) ? 'h265' : 'h264';
-    const codecName = codec === 'h265' ? 'HEVC (H.265)' : 'H.264 / AVC';
     // ---- diagnosis ----
     const diag = el('div', { class: 'anr-card' });
     diag.appendChild(el('h3', {}, 'Broken video - missing index'));
@@ -4166,18 +3865,33 @@ async function renderMoovlessRecovery(file, header, det, resultsEl, signal) {
     }
     // Prefer the stream's own in-band SPS/PPS (correct ids, no reference needed);
     // cameras like Sony don't embed them, so fall back to a reference clip.
-    let inband = null;
-    try {
-        inband = await findInbandParamSets(reader, det.mdatStart, det.mdatEnd, { codec, scanBytes: 128 * 1024 * 1024 });
+    // The brand rarely names HEVC, so when the guessed codec finds nothing the other
+    // one gets a look too.
+    const findInband = async (c) => {
+        let sets = null;
+        try {
+            sets = await findInbandParamSets(reader, det.mdatStart, det.mdatEnd, { codec: c, scanBytes: 128 * 1024 * 1024 });
+        }
+        catch (_) { }
+        // A chance match in sound or metadata bytes doesn't parse to a real picture size.
+        const info = sets && parseAnnexBStreamInfo(sets, c === 'h265');
+        const real = (n) => n >= 64 && n <= 16384;
+        return info && real(info.width) && real(info.height) ? sets : null;
+    };
+    let inbandCodec = codec;
+    let inband = await findInband(codec);
+    if (!inband && !signal.aborted) {
+        inbandCodec = codec === 'h265' ? 'h264' : 'h265';
+        inband = await findInband(inbandCodec);
     }
-    catch (_) { }
     if (signal.aborted)
         return;
     action.innerHTML = '';
     if (inband) {
-        action.appendChild(el('p', {}, 'Codec setup (' + codecName + ') found inside the file - ready to salvage.'));
+        const paramSets = inband;
+        action.appendChild(el('p', {}, 'Codec setup (' + (inbandCodec === 'h265' ? 'HEVC (H.265)' : 'H.264 / AVC') + ') found inside the file - ready to salvage.'));
         const btn = el('button', { type: 'button', class: 'anr-btn anr-btn--cta' }, 'Salvage video');
-        btn.addEventListener('click', () => { btn.disabled = true; startSalvage(inband, { codec }); });
+        btn.addEventListener('click', () => { btn.disabled = true; startSalvage(paramSets, { codec: inbandCodec }); });
         action.appendChild(el('div', { class: 'anr-btn-row' }, [btn]));
         return;
     }
@@ -4330,15 +4044,7 @@ async function renderUnplayableVideoInfo(file, header, resultsEl, signal, rawInf
     // Advanced button is pressed (convertSettingsControls).
     const { convSettings, advToggle, opts: convSettingsOpts } = convertSettingsControls();
     const convBtn = el('button', { type: 'button', class: 'anr-btn' }, 'Convert to H.264 and play');
-    const convBar = el('div', { class: 'anr-progress-bar' }, '[                    ]');
-    const convLabel = el('div', { class: 'anr-progress-label' }, 'loading ffmpeg');
-    const convWrap = el('div', { class: 'anr-progress', style: 'display:none;' }, [convBar, convLabel]);
-    const convSetBar = (frac) => {
-        const ch = parseFloat(getComputedStyle(convBar).fontSize) * 0.6 || 8;
-        const total = Math.max(10, Math.floor((convBar.parentElement.clientWidth - ch * 2) / ch));
-        const filled = Math.round(Math.max(0, Math.min(1, frac)) * total);
-        convBar.innerHTML = '[<span class="anr-bar-fill">' + '/'.repeat(filled) + '</span>' + ' '.repeat(total - filled) + ']';
-    };
+    const { bar: convBar, label: convLabel, wrap: convWrap } = progressBlock('loading ffmpeg', true);
     const convErr = el('div');
     convBtn.addEventListener('click', async () => {
         convBtn.disabled = true;
@@ -4354,7 +4060,7 @@ async function renderUnplayableVideoInfo(file, header, resultsEl, signal, rawInf
             // this job actually starts, so it never claims to be converting while it waits.
             blob = await queueFFmpeg(() => {
                 convBtn.textContent = 'Converting…';
-                return ffmpegTranscodeToH264(file, (p) => { convLabel.textContent = 'loading ffmpeg'; convSetBar(p); }, (p) => { convLabel.textContent = 'converting'; convSetBar(p); }, signal, convOpts);
+                return ffmpegTranscodeToH264(file, (p) => { convLabel.textContent = 'loading ffmpeg'; convBar.set(p); }, (p) => { convLabel.textContent = 'converting'; convBar.set(p); }, signal, convOpts);
             }, () => { convBtn.textContent = 'Queued…'; convLabel.textContent = 'waiting for the other conversion to finish…'; });
         }
         catch (_) {
@@ -4421,7 +4127,7 @@ async function renderUnplayableVideoInfo(file, header, resultsEl, signal, rawInf
             }
             status.remove();
             prevHint.remove();
-            const frameUrl = URL.createObjectURL(frame.blob);
+            const frameUrl = URL.createObjectURL(frame);
             if (signal)
                 signal.addEventListener('abort', () => { try {
                     URL.revokeObjectURL(frameUrl);
@@ -4434,7 +4140,7 @@ async function renderUnplayableVideoInfo(file, header, resultsEl, signal, rawInf
             }));
             prevCard.appendChild(el('p', { class: 'anr-hint' }, 'First frame (decoded with FFmpeg).'));
             const basename = (file.name || 'video').replace(/\.[^/.]+$/, '');
-            const frameFile = new File([frame.blob], basename + '_frame.jpg', { type: 'image/jpeg' });
+            const frameFile = new File([frame], basename + '_frame.jpg', { type: 'image/jpeg' });
             const analyseBtn = el('button', { type: 'button', class: 'anr-btn', onclick: () => {
                     const pr = ctx.inline ? ctx.photoTarget() : revealPhotoSection();
                     renderPhoto(frameFile, pr, ctx.photoOpts({ sourceNote: 'First frame extracted from ' + file.name + ' (the video itself can’t be decoded in the browser).' }));
@@ -4447,20 +4153,7 @@ async function renderUnplayableVideoInfo(file, header, resultsEl, signal, rawInf
         }
     });
     resultsEl.appendChild(prevCard);
-    // SHA-256 reads the whole file, so compute it automatically only for small
-    // videos; for big ones put it behind a button so the page isn't held up.
-    if (file.size <= VIDEO_SHA_AUTO_MAX) {
-        resultsEl.appendChild(integrityCard(file));
-    }
-    else if (file.size <= VIDEO_SHA_BUTTON_MAX) {
-        const hashCard = el('div', { class: 'anr-card' });
-        hashCard.appendChild(el('h3', {}, 'Integrity'));
-        hashCard.appendChild(el('p', { class: 'anr-hint' }, 'SHA-256 reads the whole file (' + fmtBytes(file.size) + '), so it isn’t computed automatically for large videos.'));
-        const hashBtn = el('button', { type: 'button', class: 'anr-btn' }, 'Compute SHA-256');
-        hashBtn.addEventListener('click', () => { hashCard.replaceWith(integrityCard(file)); });
-        hashCard.appendChild(el('div', { class: 'anr-btn-row', style: 'margin-top:8px;' }, [hashBtn]));
-        resultsEl.appendChild(hashCard);
-    }
+    resultsEl.appendChild(integrityCard(file));
     // Advanced sits last, below every other card.
     if (unplayableAdvCard && !(signal && signal.aborted))
         resultsEl.appendChild(unplayableAdvCard);
@@ -4555,11 +4248,13 @@ async function detectFps(file, fpsCell, signal) {
     return probe;
 }
 // ---------- scene change detection ----------
+// Mean difference per colour channel (0-255) between two samples that reads as a cut.
+const SCENE_DIFF = 55;
 // Walk the video at a fixed interval, comparing each sampled frame to the
 // previous one by mean per-channel pixel difference. When the difference crosses
-// `threshold` it's marked as a scene change, with a thumbnail and a confidence
-// score (how decisively it cleared the threshold). `signal` lets an in-progress
-// run bail when a new file is loaded.
+// SCENE_DIFF it's marked as a scene change, with a thumbnail and a confidence
+// score (how decisively it cleared that). `signal` lets an in-progress run bail
+// when a new file is loaded.
 // `collect`, if given an array, is filled with one { time, r, g, b, luma, diff }
 // entry per sampled frame - the raw material for the content-timeline card (movie
 // barcode + brightness/black-frame/freeze read). Computed in the same seek loop so
@@ -4571,7 +4266,7 @@ async function detectFps(file, fpsCell, signal) {
 // ffmpeg pass (nativeSceneFrames) instead of hundreds of player seeks. The
 // scoring below is shared, so both routes give the same kind of answer, and any
 // failure on the native route falls back to the seeks.
-async function detectSceneChanges(video, threshold, signal, collect, onProgress, file) {
+async function detectSceneChanges(video, signal, collect, onProgress, file) {
     if (!isFinite(video.duration) || video.duration <= 0)
         return [];
     const dur = video.duration;
@@ -4658,7 +4353,7 @@ async function detectSceneChanges(video, threshold, signal, collect, onProgress,
                 sum += Math.abs(d[off + 2] - p[off + 2]);
             }
             meanDiff = sum / (px * 3);
-            if (meanDiff > threshold) {
+            if (meanDiff > SCENE_DIFF) {
                 if (native)
                     thumbCtx.putImageData(frame, 0, 0);
                 else
@@ -4668,7 +4363,7 @@ async function detectSceneChanges(video, threshold, signal, collect, onProgress,
                     diff: meanDiff,
                     // How decisively the difference cleared the threshold, as a 0-99%
                     // confidence (at the threshold ≈ 50%, twice the threshold ≈ 99%).
-                    confidence: Math.min(99, Math.round((meanDiff / threshold) * 50)),
+                    confidence: Math.min(99, Math.round((meanDiff / SCENE_DIFF) * 50)),
                     thumbnail: thumbCanvas.toDataURL('image/jpeg', 0.8)
                 });
             }
@@ -4858,17 +4553,17 @@ function buildContentTimelineCard(samples, dur, playerEl) {
         ? blackSegs.length + ' stretch' + (blackSegs.length > 1 ? 'es' : '')
         : 'none', 'Sampled frames that are almost completely dark (brightness under ' + BLACK_LUMA + ' out of 255) - usually fades to black, cuts between shots, or black at the start or end.'));
     if (blackSegs.length)
-        tbl.appendChild(row('', segList(blackSegs, dur)));
+        tbl.appendChild(row('', segList(blackSegs)));
     tbl.appendChild(rowHelp('Freeze / still', freezeSegs.length
         ? freezeSegs.length + ' segment' + (freezeSegs.length > 1 ? 's' : '')
         : 'none', 'Stretches where the picture barely changes from one sampled frame to the next - a frozen frame, a held title card, or a motionless shot. Only stretches longer than the sampling gap show up.'));
     if (freezeSegs.length)
-        tbl.appendChild(row('', segList(freezeSegs, dur)));
+        tbl.appendChild(row('', segList(freezeSegs)));
     card.appendChild(tbl);
     return card;
 }
-// Compact "0:03 - 0:07 (n)" list of timeline segments, joined for a readout cell.
-function segList(segs, dur) {
+// Compact "3.00s - 7.50s" list of timeline segments, joined for a readout cell.
+function segList(segs) {
     return segs.map((s) => {
         const a = formatDuration(s.from), b = formatDuration(s.to);
         return (a === b ? a : a + ' - ' + b);
@@ -4945,13 +4640,13 @@ function seekAndPaint(video, t, timeoutMs = 12000) {
     });
 }
 // ---------- visible-player fallback (iOS Safari) ----------
-// The hidden probe above is parked 1px/near-invisible/z-index:-1 so it stays
+// The hidden probe in renderVideo is parked 1px/near-invisible/z-index:-1 so it stays
 // out of the layout, but iOS Safari refuses to allocate a decode surface for a
 // video that small/hidden, so `loadeddata` never fires and even ordinary H.264
 // files time out into the "could not load" error. A real, *visible* <video>
 // element plays those same files. When the probe fails (and it isn't an AVI we
-// can decode ourselves), we render this player instead: native controls,
-// container/resolution/duration read straight off the loaded element, an
+// can decode ourselves), we render this player instead: controls
+// (native ones on iOS), container/resolution/duration read straight off the loaded element, an
 // on-demand frame grab into the photo section, and a SHA-256. Returns true if
 // the player loaded (so the caller skips the error), false otherwise.
 async function renderVisibleVideoFallback(file, url, header, resultsEl, signal) {
@@ -5145,7 +4840,7 @@ async function renderVisibleVideoFallback(file, url, header, resultsEl, signal) 
             let changes = [];
             const contentSamples = [];
             try {
-                changes = await detectSceneChanges(playerEl, 55, signal, contentSamples, (f) => prog.set(f, 'Scanning for scene changes… ' + Math.round(f * 100) + '%'), file);
+                changes = await detectSceneChanges(playerEl, signal, contentSamples, (f) => prog.set(f, 'Scanning for scene changes… ' + Math.round(f * 100) + '%'), file);
             }
             catch (_) { }
             try {
@@ -5156,37 +4851,13 @@ async function renderVisibleVideoFallback(file, url, header, resultsEl, signal) 
             sceneBadge.remove();
             if (signal && signal.aborted)
                 return;
-            sceneOut.innerHTML = '';
-            sceneOut.appendChild(el('p', { class: 'anr-hint', style: 'margin-bottom:10px;' }, changes.length ? changes.length + ' scene change' + (changes.length > 1 ? 's' : '') + ' detected' : 'No scene changes detected'));
+            renderSceneResults(sceneOut, changes, dur, playerEl);
             try {
                 const ctCard = buildContentTimelineCard(contentSamples, dur, playerEl);
                 if (ctCard)
                     sceneCard.after(ctCard);
             }
             catch (_) { }
-            if (changes.length && isFinite(dur) && dur > 0) {
-                const timeline = el('div', { class: 'anr-scene-timeline' });
-                for (const sc of changes) {
-                    const marker = el('div', { class: 'anr-scene-marker',
-                        style: 'left:' + (sc.time / dur) * 100 + '%;',
-                        title: formatDuration(sc.time) + '  ·  ' + sc.confidence + '% confidence' });
-                    marker.addEventListener('click', () => { playerEl.currentTime = sc.time; playerEl.pause(); });
-                    timeline.appendChild(marker);
-                }
-                sceneOut.appendChild(timeline);
-                const details = el('details', { class: 'anr-scene-details' });
-                details.appendChild(el('summary', {}, 'Thumbnails (' + changes.length + ')'));
-                const grid = el('div', { class: 'anr-scene-grid' });
-                for (const sc of changes) {
-                    const wrap = el('div', { class: 'anr-scene-thumb',
-                        onclick: () => { playerEl.currentTime = sc.time; playerEl.pause(); } });
-                    wrap.appendChild(el('img', { src: sc.thumbnail, alt: 'Scene at ' + formatDuration(sc.time) }));
-                    wrap.appendChild(el('span', { class: 'anr-scene-meta' }, formatDuration(sc.time) + ' · ' + sc.confidence + '%'));
-                    grid.appendChild(wrap);
-                }
-                details.appendChild(grid);
-                sceneOut.appendChild(details);
-            }
         };
         // Large videos don't auto-run scene detection (it scrubs the player and can be
         // slow); offer a manual trigger instead.
@@ -5207,72 +4878,39 @@ async function renderVisibleVideoFallback(file, url, header, resultsEl, signal) 
     // Audio extraction (into Sound section) - gated behind an "Analyse audio" button.
     const audioResultsEl = ctx.audioTarget();
     if (audioResultsEl)
-        mountAudioAnalyseButton(audioResultsEl, async () => {
-            audioResultsEl.hidden = false;
-            const audioCard = el('div', { class: 'anr-card' });
-            audioCard.appendChild(el('h3', {}, 'Audio track'));
-            const audioStatus = el('p', { class: 'anr-info' }, 'Decoding audio from video…');
-            audioCard.appendChild(audioStatus);
-            audioResultsEl.appendChild(audioCard);
-            try {
-                const audioBuf = await decodeVideoAudio(file, audioStatus, audioCard);
-                audioStatus.remove();
-                // Hand the decoded PCM to the real audio renderer so the Sound section here
-                // is identical to a directly-dropped audio file - same cards, same order, and
-                // the full forensic set (File info, the EBU R128 / spectral Advanced card,
-                // channel picker, ...). renderAudio clears audioResultsEl, replacing the
-                // status card above in place. declaredLossless:false stops the WAV wrapper
-                // from being read as a fake-lossless claim.
-                const basename = (file.name || 'video').replace(/\.[^/.]+$/, '') + '_audio';
-                const wavBlob = new Blob([encodeWav(audioBuf)], { type: 'audio/wav' });
-                const audioFile = new File([wavBlob], basename + '.wav', { type: 'audio/wav' });
-                await renderAudio(audioFile, audioResultsEl, {
-                    inline: true, audioBuffer: audioBuf, playbackFile: audioFile,
-                    declaredLossless: false, download: true, downloadLabel: 'Download audio (WAV)',
-                });
-            }
-            catch (e) {
-                audioStatus.remove();
-                // renderAudio clears audioResultsEl, so re-attach the status card if the
-                // failure happened after that (the common decode failures happen before it,
-                // where the card is still in place).
-                if (!audioCard.isConnected)
-                    audioResultsEl.appendChild(audioCard);
-                audioCard.appendChild(el('p', { class: 'anr-hint' }, 'Audio decode failed: ' + (e && e.message || 'unknown error')));
-            }
-        });
+        mountVideoAudio(file, audioResultsEl, (status, card) => decodeVideoAudio(file, status, card));
     // ---- Optional compress, then reverse playback (both on demand) ----
     // Sit just above Integrity, below the scene-change card.
     resultsEl.appendChild(buildConvertVideoCard(file, signal));
     resultsEl.appendChild(buildReverseVideoCard(file, signal));
-    // ---- Content Credentials + AI-generation signals ----
-    // The same pair photo.js mounts, and for the same reason: a generative video
-    // tool (Veo, Sora, ...) signs a C2PA manifest into a top-level uuid box saying
-    // what made the file. Both cards read that manifest, so parse it once here and
-    // share it rather than reading and re-parsing twice. readC2pa reads only the
-    // file's two ends above C2PA_SCAN_EDGE, so this stays cheap on a large video.
-    // Both are best-effort: no manifest and no indicators means no card.
     await yieldToMain();
-    {
-        const c2paManifests = await readC2pa(file).catch(() => null);
-        try {
-            const c2paCard = await buildC2paCard(file, c2paManifests);
-            if (c2paCard && !signal.aborted)
-                resultsEl.appendChild(c2paCard);
-        }
-        catch (_) { /* no C2PA / unparsable - show nothing */ }
-        try {
-            const aiCard = await buildAiSignalsCard(file, null, c2paManifests);
-            if (aiCard && !signal.aborted)
-                resultsEl.appendChild(aiCard);
-        }
-        catch (_) { /* no AI indicators - show nothing */ }
-    }
-    // SHA-256
-    if (file.size <= HASH_FILE_MAX) {
-        resultsEl.appendChild(integrityCard(file));
-    }
+    await mountProvenanceCards(file, resultsEl, signal);
+    if (signal.aborted)
+        return true;
+    resultsEl.appendChild(integrityCard(file));
     return true;
+}
+// ---- Content Credentials + AI-generation signals ----
+// The same pair photo.js mounts, and for the same reason: a generative video
+// tool (Veo, Sora, ...) signs a C2PA manifest into a top-level uuid box saying
+// what made the file. Both cards read that manifest, so parse it once here and
+// share it rather than reading and re-parsing twice. readC2pa reads only the
+// file's two ends above C2PA_SCAN_EDGE, so this stays cheap on a large video.
+// Both are best-effort: no manifest and no indicators means no card.
+async function mountProvenanceCards(file, resultsEl, signal) {
+    const manifests = await readC2pa(file).catch(() => null);
+    try {
+        const c2paCard = buildC2paCard(manifests);
+        if (c2paCard && !signal.aborted)
+            resultsEl.appendChild(c2paCard);
+    }
+    catch (_) { /* unparsable - show nothing */ }
+    try {
+        const aiCard = await buildAiSignalsCard(file, null, manifests);
+        if (aiCard && !signal.aborted)
+            resultsEl.appendChild(aiCard);
+    }
+    catch (_) { /* no AI indicators - show nothing */ }
 }
 // ---------- Advanced: container structure / forensics (ISOBMFF) ----------
 // Card chrome for the UI-free parser in video-forensics.js. Mirrors the photo
@@ -5280,26 +4918,6 @@ async function renderVisibleVideoFallback(file, url, header, resultsEl, signal) 
 // tracks, a frames/bitrate map, bitstream & authenticity, and the full box tree
 // last. All read from the MP4/MOV boxes with zero decoding. Returns null for
 // non-ISOBMFF files or any failure, so callers just skip it.
-// A collapsible <details> panel with a plain summary label (no info button) -
-// the same idiom photo.js's advPanel uses.
-// One part of the Advanced card - a flat labelled block, not a disclosure of its
-// own (the card is the single dropdown). The legacy `open` argument is accepted and
-// ignored: with no per-part folding there is no headline part to pre-open.
-function vAdvPanel(title, helpHtml, _open) {
-    const det = el('div', { class: 'anr-adv-part' });
-    const head = el('div', { class: 'anr-adv-parthead' }, title + (helpHtml ? ' ' : ''));
-    const body = el('div');
-    if (helpHtml) {
-        const btn = el('button', { type: 'button', class: 'anr-info-btn', title: 'Info' }, '[?]');
-        const panel = el('div', { class: 'anr-info-panel is-hidden', html: helpHtml });
-        wireInfoToggle(btn, panel);
-        head.appendChild(btn);
-        body.appendChild(panel);
-    }
-    det.appendChild(head);
-    det.appendChild(body);
-    return { det, body };
-}
 // Render the atom tree. Container nodes become nested <details> (the top level
 // open by default); leaves are single indented rows. Monospace, hairline-indented.
 function renderBoxTree(nodes, container, depth) {
@@ -5365,10 +4983,10 @@ async function buildVideoAdvancedCard(file) {
     if (!s)
         return null;
     const card = el('div', { class: 'anr-card anr-adv anr-collapsible is-collapsed' });
-    const [advH, advHelp] = h3help('Advanced', 'Container structure and stream forensics read straight from the MP4/MOV boxes, with nothing decoded. The headline provenance signs are shown up top; the deeper panels fold open when you want them.');
+    const [advH, advHelp] = h3help('Advanced', 'Container structure and stream forensics read straight from the MP4/MOV boxes, with nothing decoded. The headline provenance signs are shown up top; the deeper parts follow below them.');
     card.appendChild(advH);
     card.appendChild(advHelp);
-    // -- Provenance tells (the forensic headline - shown open, on top) --
+    // -- Provenance tells (the forensic headline, on top) --
     {
         const rows = [];
         if (s.faststart !== null) {
@@ -5393,7 +5011,7 @@ async function buildVideoAdvancedCard(file) {
         if (s.trailing)
             rows.push(rowHelp('Trailing data', s.trailing.type + '  (' + fmtBytes(s.trailing.size) + ')', 'Extra data sitting after the main media. Sometimes a marker added by an editor or app (a uuid box), sometimes leftover data tacked on after the file was first written.'));
         if (rows.length) {
-            const { det, body } = vAdvPanel('Provenance tells', 'Structural signs of how the file was produced - camera-original, re-muxed, edited or streamed.', true);
+            const { det, body } = advPanel('Provenance tells', 'Structural signs of how the file was produced - camera-original, re-muxed, edited or streamed.');
             const pt = el('table', { class: 'anr-readout' });
             for (const r of rows)
                 pt.appendChild(r);
@@ -5403,7 +5021,7 @@ async function buildVideoAdvancedCard(file) {
     }
     // -- Tracks --
     if (s.tracks.length) {
-        const { det, body } = vAdvPanel('Tracks (' + s.tracks.length + ')', 'Every track in the file, not just the first video and audio - including timecode and timed-metadata streams (GoPro, CAMM, Sony gyro).');
+        const { det, body } = advPanel('Tracks (' + s.tracks.length + ')', 'Every track in the file, not just the first video and audio - including timecode and timed-metadata streams (GoPro, CAMM, Sony gyro).');
         const tt = el('table', { class: 'anr-readout' });
         for (const t of s.tracks) {
             const parts = [];
@@ -5432,7 +5050,7 @@ async function buildVideoAdvancedCard(file) {
     // -- Frames & bitrate --
     if (s.gop) {
         const g = s.gop;
-        const { det, body } = vAdvPanel('Frames & bitrate', 'Keyframe structure and data-rate over time, computed from the sample tables (sizes, sync samples and durations) - no frames are decoded.');
+        const { det, body } = advPanel('Frames & bitrate', 'Keyframe structure and data-rate over time, computed from the sample tables (sizes, sync samples and durations) - no frames are decoded.');
         const ft = el('table', { class: 'anr-readout' });
         ft.appendChild(rowHelp('Frame rate', g.cfr ? g.avgFps.toFixed(3).replace(/\.?0+$/, '') + ' fps (constant)'
             : 'Variable - avg ' + g.avgFps.toFixed(2) + ' fps (' + g.minFps.toFixed(2) + ' - ' + g.maxFps.toFixed(2) + ')', 'How many frames play each second, added up from the timing of every frame. One steady value means a constant frame rate; several means it varies (variable frame rate), which is common in screen recordings and phone footage.'));
@@ -5452,7 +5070,7 @@ async function buildVideoAdvancedCard(file) {
     // -- Bitstream & authenticity (deep SPS parse, encoder fingerprint, HDR, C2PA) --
     let bs = null;
     try {
-        bs = await analyzeBitstream(file);
+        bs = await analyzeBitstream(file, s);
     }
     catch (_) { }
     if (bs)
@@ -5462,7 +5080,7 @@ async function buildVideoAdvancedCard(file) {
     // the least often read, so keeping it above the findings pushed everything else
     // down behind a wall of four-character codes.
     {
-        const { det, body } = vAdvPanel('Box tree (' + s.tree.length + ' top-level box' + (s.tree.length === 1 ? '' : 'es') + ')', 'Every atom (box) in the file: its 4-character type, size and byte offset. Expand a container to see what it holds.');
+        const { det, body } = advPanel('Box tree (' + s.tree.length + ' top-level box' + (s.tree.length === 1 ? '' : 'es') + ')', 'Every atom (box) in the file: its 4-character type, size and byte offset. Expand a container to see what it holds.');
         const tree = el('div', { class: 'anr-boxtree' });
         renderBoxTree(s.tree, tree, 0);
         body.appendChild(tree);
@@ -5472,7 +5090,7 @@ async function buildVideoAdvancedCard(file) {
 }
 // The Advanced > "Bitstream & authenticity" panel, built from analyzeBitstream().
 function appendBitstreamPanel(card, bs) {
-    const { det, body } = vAdvPanel('Bitstream & authenticity', 'Read from the actual H.264/H.265 stream, not just the container: the codec’s own SPS, an encoder fingerprint, HDR mastering values and any Content Credentials.');
+    const { det, body } = advPanel('Bitstream & authenticity', 'Read from the actual H.264/H.265 stream, not just the container: the codec’s own SPS, an encoder fingerprint, HDR mastering values and any Content Credentials.');
     // Stream (SPS)
     if (bs.sps) {
         const p = bs.sps;
@@ -5533,6 +5151,29 @@ function appendBitstreamPanel(card, bs) {
     card.appendChild(det);
 }
 // ---------- main render ----------
+// What the container says about itself, plus the authoring software it records
+// (Matroska WritingApp/MuxingApp, AVI ISFT). Best-effort, never throws.
+async function readVideoHeader(file) {
+    let header = {};
+    try {
+        header = await peekVideoContainer(file);
+    }
+    catch (_) { }
+    try {
+        Object.assign(header, await readContainerSoftware(file, header.container));
+    }
+    catch (_) { }
+    return header;
+}
+// WHY a remux produced nothing, instead of failing silently: FFmpeg's log (or the
+// load error) makes a genuine failure diagnosable.
+function appendRemuxLog(resultsEl, remuxLog) {
+    const tail = remuxLog.split('\n').map((s) => s.trim()).filter(Boolean).slice(-14).join('\n');
+    const diag = el('details', { class: 'anr-card' });
+    diag.appendChild(el('summary', { style: 'cursor:pointer;' }, 'In-browser remux to MP4 didn’t produce a file - details'));
+    diag.appendChild(el('pre', { style: 'white-space:pre-wrap; word-break:break-word; font-size:12px; margin:8px 0 0; overflow:auto;' }, tail || 'FFmpeg produced no output and emitted no log (it may be offline or blocked).'));
+    resultsEl.appendChild(diag);
+}
 // Tears down the previous video's persistent listeners/observers when a new
 // file is analysed.
 let videoRenderAbort = null;
@@ -5634,17 +5275,7 @@ export async function renderVideo(file, resultsEl, opts = {}) {
             bootPv.appendChild(inlineLoader('Decoding video…'));
         }
     }
-    let header = {};
-    try {
-        header = await peekVideoContainer(file);
-    }
-    catch (_) { }
-    // Enrich with the authoring software recorded in the container (Matroska
-    // WritingApp/MuxingApp, AVI ISFT). header is reused by every render path below.
-    try {
-        Object.assign(header, await readContainerSoftware(file, header.container));
-    }
-    catch (_) { /* ignore */ }
+    const header = await readVideoHeader(file); // reused by every render path below
     if (renderSignal.aborted)
         return;
     // Broken / unfinalised MP4-MOV: an ftyp + mdat with no moov index. An interrupted
@@ -5734,15 +5365,8 @@ export async function renderVideo(file, resultsEl, opts = {}) {
         }
         resultsEl.innerHTML = '';
         await renderUnplayableVideoInfo(file, header, resultsEl, renderSignal, rawInfo);
-        // Surface WHY the remux produced nothing instead of failing silently - the
-        // FFmpeg log (or load error) makes a genuine failure diagnosable.
-        if (!renderSignal.aborted) {
-            const tail = remuxLog.split('\n').map((s) => s.trim()).filter(Boolean).slice(-14).join('\n');
-            const diag = el('details', { class: 'anr-card' });
-            diag.appendChild(el('summary', { style: 'cursor:pointer;' }, 'In-browser remux to MP4 didn’t produce a file - details'));
-            diag.appendChild(el('pre', { style: 'white-space:pre-wrap; word-break:break-word; font-size:12px; margin:8px 0 0; overflow:auto;' }, tail || 'FFmpeg produced no output and emitted no log (it may be offline or blocked).'));
-            resultsEl.appendChild(diag);
-        }
+        if (!renderSignal.aborted)
+            appendRemuxLog(resultsEl, remuxLog);
         return;
     }
     // MPEG-TS / AVCHD camcorder files (.mts / .m2ts / .ts). The transport-stream
@@ -5792,13 +5416,8 @@ export async function renderVideo(file, resultsEl, opts = {}) {
         // Remux produced nothing - fall back to the unplayable card and surface why.
         resultsEl.innerHTML = '';
         await renderUnplayableVideoInfo(file, header, resultsEl, renderSignal);
-        if (!renderSignal.aborted) {
-            const tail = remuxLog.split('\n').map((s) => s.trim()).filter(Boolean).slice(-14).join('\n');
-            const diag = el('details', { class: 'anr-card' });
-            diag.appendChild(el('summary', { style: 'cursor:pointer;' }, 'In-browser remux to MP4 didn’t produce a file - details'));
-            diag.appendChild(el('pre', { style: 'white-space:pre-wrap; word-break:break-word; font-size:12px; margin:8px 0 0; overflow:auto;' }, tail || 'FFmpeg produced no output and emitted no log (it may be offline or blocked).'));
-            resultsEl.appendChild(diag);
-        }
+        if (!renderSignal.aborted)
+            appendRemuxLog(resultsEl, remuxLog);
         return;
     }
     // Up-front gate for codecs that load their metadata cleanly but can never
@@ -5892,7 +5511,7 @@ export async function renderVideo(file, resultsEl, opts = {}) {
         // Every other platform can draw frame 0 straight from `loadeddata`, so we
         // skip the playback there - no need to spin the video up just to grab a frame
         // (this is why videos used to briefly "play" while being analysed on desktop).
-        if (isIOS()) {
+        if (IS_IOS) {
             try {
                 await probe.play();
             }
@@ -5945,7 +5564,7 @@ export async function renderVideo(file, resultsEl, opts = {}) {
             if (avi.codec)
                 tbl.appendChild(row('Video codec', avi.codec.toUpperCase()));
             if (avi.audioCodec)
-                tbl.appendChild(row('Audio codec', avi.audioCodec.toUpperCase()));
+                tbl.appendChild(row('Audio codec', avi.audioCodec));
             tbl.appendChild(row('Resolution', `${avi.width} × ${avi.height} px`));
             tbl.appendChild(row('Aspect ratio', aspectRatio(avi.width, avi.height)));
             if (avi.duration)
@@ -6072,7 +5691,6 @@ export async function renderVideo(file, resultsEl, opts = {}) {
                 const lastIdx = frameCount - 1;
                 const fps = (avi.fps && avi.fps > 0 && avi.fps <= 120) ? avi.fps : 15;
                 const frameMs = 1000 / fps;
-                const fmtTc = (sec) => formatDuration(sec);
                 // The AVI's own PCM audio (when present) plays in sync with the frames -
                 // it becomes the master clock and the frames follow it. Same decoded PCM
                 // the Sound section offers; encoded to a WAV the <audio> element can play.
@@ -6193,7 +5811,7 @@ export async function renderVideo(file, resultsEl, opts = {}) {
                     const playBtn = el('button', { type: 'button', class: 'anr-player-play', 'aria-label': 'Play' }, '▶');
                     const fillEl = el('div', { class: 'anr-player-fill' });
                     const trackEl = el('div', { class: 'anr-player-track' }, [fillEl]);
-                    const timeEl = el('span', { class: 'anr-player-time' }, `${fmtTc(0)} / ${fmtTc(totalTime)}`);
+                    const timeEl = el('span', { class: 'anr-player-time' }, `${formatDuration(0)} / ${formatDuration(totalTime)}`);
                     const playerBar = el('div', { class: 'anr-player', style: 'margin-top:10px;' }, [playBtn, trackEl, timeEl]);
                     let playing = false;
                     let rafId = 0;
@@ -6312,7 +5930,7 @@ export async function renderVideo(file, resultsEl, opts = {}) {
                     onFrameShown = (idx) => {
                         const t = frameTimeOf(idx);
                         setPlayerFill(fillEl, totalTime > 0 ? t / totalTime : 0);
-                        timeEl.textContent = `${fmtTc(t)} / ${fmtTc(totalTime)}`;
+                        timeEl.textContent = `${formatDuration(t)} / ${formatDuration(totalTime)}`;
                     };
                     // Tearing down the render (new file / navigation) must kill the loop.
                     renderSignal.addEventListener('abort', stop);
@@ -6379,24 +5997,8 @@ export async function renderVideo(file, resultsEl, opts = {}) {
             // Audio from direct PCM extraction - gated behind an "Analyse audio" button.
             const audioResultsEl = vctx.audioTarget();
             if (audioResultsEl && aviData && aviData.audioBuffer)
-                mountAudioAnalyseButton(audioResultsEl, async () => {
-                    audioResultsEl.hidden = false;
-                    const audioBuf = aviData.audioBuffer;
-                    // The AVI's PCM is already decoded (aviData.audioBuffer), so wrap it in a WAV
-                    // and hand it straight to the real audio renderer - same full Sound section
-                    // as a dropped audio file (see the MP4 path above for the rationale).
-                    const basename = (file.name || 'video').replace(/\.[^/.]+$/, '') + '_audio';
-                    const wavBlob = new Blob([encodeWav(audioBuf)], { type: 'audio/wav' });
-                    const audioFile = new File([wavBlob], basename + '.wav', { type: 'audio/wav' });
-                    await renderAudio(audioFile, audioResultsEl, {
-                        inline: true, audioBuffer: audioBuf, playbackFile: audioFile,
-                        declaredLossless: false, download: true, downloadLabel: 'Download audio (WAV)',
-                    });
-                });
-            // SHA-256
-            if (file.size <= HASH_FILE_MAX) {
-                resultsEl.appendChild(integrityCard(file));
-            }
+                mountVideoAudio(file, audioResultsEl, () => aviData.audioBuffer);
+            resultsEl.appendChild(integrityCard(file));
             return;
         }
         // Not an AVI we can decode - but the probe may simply have failed on iOS.
@@ -6438,9 +6040,9 @@ export async function renderVideo(file, resultsEl, opts = {}) {
         mini.setAttribute('webkit-playsinline', '');
         mini.muted = true; // muted: it's a silent preview - only the main Player makes sound
         applyVideoControls(mini, { exclusive: true }); // click-to-play + standalone one-at-a-time playback
-        // Site-styled transport (no volume control), overlaid on the video and shown on hover.
-        // mutedPreview keeps it out of the shared-volume registry so it stays muted.
-        const miniPlayer = el('div', { class: 'section-meta-player anr-video-hoverui' }, [mini, makePlayer(mini, undefined, { noVolume: true, mutedPreview: true })]);
+        // Site-styled transport, overlaid on the video and shown on hover. mutedPreview
+        // keeps it out of the shared-volume registry so it stays muted.
+        const miniPlayer = el('div', { class: 'section-meta-player anr-video-hoverui' }, [mini, makePlayer(mini, undefined, { mutedPreview: true })]);
         thumb.appendChild(miniPlayer);
         thumb.appendChild(el('p', { class: 'section-meta-preview-caption' }, `${vw} × ${vh} · ${formatDuration(dur)} · ${fmtBytes(file.size)}`));
         previewSlot.appendChild(thumb);
@@ -6551,7 +6153,8 @@ export async function renderVideo(file, resultsEl, opts = {}) {
         tbl.appendChild(row('Container', (opts.sourceFile && opts.converted ? (opts.sourceCodec || 'Original') + ' → H.264 / MP4 (converted)'
             : opts.sourceFile ? 'Raw ' + (opts.sourceKind || 'H.264') + ' → MP4 (remuxed)'
                 : header.container + (header.brand ? '  (' + header.brand + ')' : ''))));
-    appendCreatorRows(tbl, header);
+    // Our proxy names FFmpeg as its creator; the user's file names its own.
+    appendCreatorRows(tbl, opts.sourceFile ? await readVideoHeader(opts.sourceFile) : header);
     // Codec / dimensions / rotation / HDR from the container walk of the ORIGINAL
     // file - the moov for MP4/MOV, the EBML tracks for Matroska/WebM. Best-effort
     // and guarded so it never affects fps/preview.
@@ -6809,61 +6412,26 @@ export async function renderVideo(file, resultsEl, opts = {}) {
         // Detection seeks a video element around, so it runs on an off-screen element
         // (never the visible player - the user can scrub/play while it runs). Large
         // videos can be slow to walk, so they don't auto-run: a button triggers them.
-        function renderSceneResults(changes) {
-            sceneOut.innerHTML = '';
-            sceneOut.appendChild(el('p', { class: 'anr-hint', style: 'margin-bottom:10px;' }, changes.length
-                ? changes.length + ' scene change' + (changes.length > 1 ? 's' : '') + ' detected'
-                : 'No scene changes detected'));
-            if (changes.length && isFinite(dur) && dur > 0) {
-                const timeline = el('div', { class: 'anr-scene-timeline' });
-                for (const sc of changes) {
-                    const marker = el('div', {
-                        class: 'anr-scene-marker',
-                        style: 'left:' + (sc.time / dur) * 100 + '%;',
-                        title: formatDuration(sc.time) + '  ·  ' + sc.confidence + '% confidence'
-                    });
-                    marker.addEventListener('click', () => { playerEl.currentTime = sc.time; playerEl.pause(); });
-                    timeline.appendChild(marker);
-                }
-                sceneOut.appendChild(timeline);
-                const details = el('details', { class: 'anr-scene-details' });
-                details.appendChild(el('summary', {}, 'Thumbnails (' + changes.length + ')'));
-                const grid = el('div', { class: 'anr-scene-grid' });
-                for (const sc of changes) {
-                    const wrap = el('div', {
-                        class: 'anr-scene-thumb',
-                        onclick: () => { playerEl.currentTime = sc.time; playerEl.pause(); }
-                    });
-                    wrap.appendChild(el('img', { src: sc.thumbnail, alt: 'Scene change at ' + formatDuration(sc.time) }));
-                    wrap.appendChild(el('span', { class: 'anr-scene-meta' }, formatDuration(sc.time) + ' · ' + sc.confidence + '%'));
-                    grid.appendChild(wrap);
-                }
-                details.appendChild(grid);
-                sceneOut.appendChild(details);
-            }
-        }
-        async function detectAndRender(videoEl, removeAfter) {
+        async function detectAndRender(videoEl) {
             const prog = stepLoader('Scanning for scene changes…');
             sceneOut.innerHTML = '';
             sceneOut.appendChild(prog.node);
             let changes = [];
             const contentSamples = [];
             try {
-                changes = await detectSceneChanges(videoEl, 55, renderSignal, contentSamples, (f) => prog.set(f, 'Scanning for scene changes… ' + Math.round(f * 100) + '%'), file);
+                changes = await detectSceneChanges(videoEl, renderSignal, contentSamples, (f) => prog.set(f, 'Scanning for scene changes… ' + Math.round(f * 100) + '%'), file);
             }
             catch (_) { }
-            if (removeAfter) {
-                try {
-                    videoEl.removeAttribute('src');
-                    videoEl.load();
-                }
-                catch (_) { }
-                videoEl.remove();
+            try {
+                videoEl.removeAttribute('src');
+                videoEl.load();
             }
+            catch (_) { }
+            videoEl.remove();
             sceneBadge.remove();
             if (renderSignal.aborted)
                 return;
-            renderSceneResults(changes);
+            renderSceneResults(sceneOut, changes, dur, playerEl);
             ctSlot.innerHTML = '';
             try {
                 const ctCard = buildContentTimelineCard(contentSamples, dur, playerEl);
@@ -6886,7 +6454,6 @@ export async function renderVideo(file, resultsEl, opts = {}) {
             renderSignal.addEventListener('abort', () => v.remove());
             return v;
         }
-        const BIG_VIDEO_BYTES = 150 * 1024 * 1024;
         // Bitrate gates the auto-run as well as size, because bitrate is what the scan
         // actually costs. Every sample is a seek, and a seek makes the decoder rebuild
         // a whole GOP - so on camera-original footage (a Sony XAVC-S clip runs 50+ Mbps
@@ -6898,10 +6465,10 @@ export async function renderVideo(file, resultsEl, opts = {}) {
         const AUTO_SCAN_MAX_BPS = 10e6;
         const bitrate = (isFinite(dur) && dur > 0) ? (file.size * 8) / dur : 0;
         const hotBitrate = bitrate > AUTO_SCAN_MAX_BPS;
-        const bigVideo = file.size > BIG_VIDEO_BYTES || (isFinite(dur) && dur > 600) || hotBitrate;
+        const bigVideo = file.size > SCENE_AUTO_MAX || (isFinite(dur) && dur > 600) || hotBitrate;
         // Say which of the two actually stopped it, so the notice matches the file in
         // front of you rather than claiming a short 40 MB clip is "large".
-        const skipWhy = (hotBitrate && file.size <= BIG_VIDEO_BYTES && !(isFinite(dur) && dur > 600))
+        const skipWhy = (hotBitrate && file.size <= SCENE_AUTO_MAX && !(isFinite(dur) && dur > 600))
             ? 'high-bitrate videos (' + (bitrate / 1e6).toFixed(0) + ' Mbps)'
             : 'large videos (' + (file.size / 1048576).toFixed(0) + ' MB)';
         if (bigVideo) {
@@ -6935,7 +6502,7 @@ export async function renderVideo(file, resultsEl, opts = {}) {
                 // timeline built from them) with its own mangled set.
                 let started = false;
                 const go = () => { if (started)
-                    return; started = true; detectAndRender(v, true); };
+                    return; started = true; detectAndRender(v); };
                 if (isFinite(v.duration) && v.duration > 0)
                     go();
                 else {
@@ -6965,7 +6532,7 @@ export async function renderVideo(file, resultsEl, opts = {}) {
                     probe.remove();
                     return;
                 }
-                await detectAndRender(probe, true);
+                await detectAndRender(probe);
             })();
         }
     }
@@ -6975,59 +6542,18 @@ export async function renderVideo(file, resultsEl, opts = {}) {
     // (Skipped for raw H.264/H.265, which is a video-only elementary stream.)
     const audioResultsEl = vctx.audioTarget();
     if (audioResultsEl && !opts.noAudio)
-        mountAudioAnalyseButton(audioResultsEl, async () => {
-            audioResultsEl.hidden = false;
-            // (No scroll compensation here: clicking "Analyse audio" deliberately scrolls
-            // to the top of the Sound section, so keeping the video section pinned in view
-            // - the old behaviour - would fight that and leave the view drifting down past
-            // the audio heading as the heavy spectrogram content loads in.)
-            const audioCard = el('div', { class: 'anr-card' });
-            audioCard.appendChild(el('h3', {}, 'Audio track'));
-            const audioStatus = el('p', { class: 'anr-info' }, 'Decoding audio from video…');
-            audioCard.appendChild(audioStatus);
-            audioResultsEl.appendChild(audioCard);
-            try {
-                const audioBuf = await decodeVideoAudio(file, audioStatus, audioCard);
-                audioStatus.remove();
-                // Hand the decoded PCM to the real audio renderer so this Sound section is
-                // identical to a directly-dropped audio file - same cards, same order, full
-                // forensics (see the primary MP4 path above for the rationale). renderAudio
-                // clears audioResultsEl, replacing the status card in place.
-                const basename = (file.name || 'video').replace(/\.[^/.]+$/, '') + '_audio';
-                const wavBlob = new Blob([encodeWav(audioBuf)], { type: 'audio/wav' });
-                const audioFile = new File([wavBlob], basename + '.wav', { type: 'audio/wav' });
-                await renderAudio(audioFile, audioResultsEl, {
-                    inline: true, audioBuffer: audioBuf, playbackFile: audioFile,
-                    declaredLossless: false, download: true, downloadLabel: 'Download audio (WAV)',
-                });
-            }
-            catch (e) {
-                console.warn('Audio extraction failed:', e);
-                audioStatus.remove();
-                // renderAudio clears audioResultsEl, so re-attach the status card if the
-                // failure landed after that (decode failures happen before it).
-                if (!audioCard.isConnected)
-                    audioResultsEl.appendChild(audioCard);
-                audioCard.appendChild(el('p', { class: 'anr-hint' }, 'Audio decode failed: ' + (e && e.message || 'unknown error') + '. Try converting to MP4 (H.264 + AAC).'));
-            }
-        });
+        mountVideoAudio(file, audioResultsEl, (status, card) => decodeVideoAudio(file, status, card));
     // ---- Optional compress, then reverse playback (both on demand) ----
     // Sit just above Integrity, below the scene-change card.
     resultsEl.appendChild(buildConvertVideoCard(file, renderSignal));
     resultsEl.appendChild(buildReverseVideoCard(file, renderSignal));
-    // ---- SHA-256 ----
-    // Hash the ORIGINAL bytes (the raw .h264), not the remuxed MP4 wrapper.
-    const hashFile = opts.sourceFile || file;
-    if (hashFile.size <= HASH_FILE_MAX) {
-        const hashCard = el('div', { class: 'anr-card' });
-        const [vhH, vhHelp] = h3help('Integrity', '<strong>SHA-256</strong> is a cryptographic hash - a short fingerprint calculated from the file’s exact contents. Change even a single bit and the fingerprint comes out completely different, which makes it a reliable way to check a file has not been tampered with.');
-        hashCard.appendChild(vhH);
-        hashCard.appendChild(vhHelp);
-        const hashTbl = el('table', { class: 'anr-readout' });
-        hashTbl.appendChild(sha256Row(hashFile));
-        hashCard.appendChild(hashTbl);
-        resultsEl.appendChild(hashCard);
-    }
+    // Provenance and the hash read the ORIGINAL bytes (the raw .h264, or the file
+    // before a conversion), not the MP4 this page plays.
+    await yieldToMain();
+    await mountProvenanceCards(analysisFile, resultsEl, renderSignal);
+    if (renderSignal.aborted)
+        return;
+    resultsEl.appendChild(integrityCard(analysisFile));
     // ---- Advanced (ISOBMFF container structure + stream forensics) ----
     // Box tree, full track list, provenance tells, frames/bitrate map and
     // bitstream/authenticity. Reads the ORIGINAL file so the SPS, codec and structure
@@ -7048,18 +6574,5 @@ export async function renderVideo(file, resultsEl, opts = {}) {
         }
         catch (_) { /* structure parse failed - skip the Advanced card */ }
     }
-}
-// ---------- setup ----------
-export function initVideo({ dropEl, inputEl, resultsEl, onFile }) {
-    const handle = onFile || ((file) => renderVideo(file, resultsEl));
-    inputEl.addEventListener('change', (e) => {
-        const t = e.target;
-        const file = t.files && t.files[0];
-        if (file)
-            handle(file);
-        inputEl.value = '';
-    });
-    ['dragenter', 'dragover'].forEach((ev) => dropEl.addEventListener(ev, () => dropEl.classList.add('is-dragover')));
-    ['dragleave', 'drop'].forEach((ev) => dropEl.addEventListener(ev, () => dropEl.classList.remove('is-dragover')));
 }
 //# sourceMappingURL=video.js.map

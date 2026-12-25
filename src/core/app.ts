@@ -44,7 +44,7 @@
    `npm run build` recompiles.
    ============================================================================ */
 
-const COMMIT_COUNT = 368;
+const COMMIT_COUNT = 369;
 // Versioning: every commit is its own version. Pre-1.0 commits read 0.01, 0.02,
 // 0.03 … (the part after the dot is the commit's 1-based position, zero-padded to
 // two digits - 0.09, 0.10, 0.11). Each commit listed in RELEASE_COMMITS bumps the
@@ -68,28 +68,25 @@ function analyserVersion(n: number, releases: number[]) {
 
 // photo/audio/video are the heaviest renderers and pull the largest dependency
 // chains (spectrogram, codecs, frame tools, recovery, ...). They are imported
-// DYNAMICALLY - their routes via lazy() below, their dropzone init via import() in
-// boot() - so that whole subtree stays out of the initial critical module graph and
-// the page becomes interactive sooner. See the media-init block in boot().
+// DYNAMICALLY, via lazy() below, so that whole subtree is fetched only when a file
+// needs it. Their dropzones are wired in boot() without them.
 import { renderArchive, renderArchiveEmbedded } from '../renderers/archive.js';
 import type { Kind, RouteTable } from './types.js';
 import { renderUnknown } from '../renderers/unknown.js';
 import { renderProprietary, plaintextExt, extractPeIcon } from '../renderers/proprietary.js';
 import { renderSpiceRaw, sniffSpiceRaw } from '../renderers/spice.js';
 import { initSearch } from './search.js';
-import { fileExt, el, row, fmtBytes, probeReadable, cloudFileWarning, emptyFileWarning, integrityCard, errorCard, desktopFile } from './util.js';
+import { fileExt, el, fmtBytes, probeReadable, cloudFileWarning, emptyFileWarning, integrityCard, errorCard, desktopFile, spaGo } from './util.js';
 import { walkItems, renderFolder } from '../renderers/folder.js';
 import { setupHeaderFx, setupSectionFx, setupFooterFx } from './effects.js';
-import { setupStatsPage } from './stats-page.js';
 import { sniffFileType, resolveByContent, isReadableText, isAppleDoubleName } from './file-sniff.js';
 import { signatureCheck, signatureCard, trailingDataCheck, trailingCard, findIntegrityCard, setReanalyse } from './forensics.js';
 import { showDropLoader, hideDropLoader, setDropLoaderLabel, showTypeSuggestion, hideTypeSuggestion, showLinkConfirm } from './overlays.js';
-import { setupPatchTldr } from './patch-tldr.js';
 import { setupOfflineTiers } from './offline-tiers.js';
 import { setupFormatOverlay } from './format-overlay.js';
 import { classifyFile } from './classify.js';
 import { recordAnalysed, recordHistory, recordFolderHistory, renderHistoryPanel, recordVisit, clearHistory } from './history.js';
-import { showSuggestPopup, hideSuggestPopup, scheduleShareNudge, hideShareNudge, wireShareButtons, wireFooterContact, updateNetStatus } from './popups.js';
+import { showSuggestPopup, hideSuggestPopup, scheduleShareNudge, hideShareNudge, wireShareButtons, wireFooterContact, updateNetStatus, wireThemeToggle, sizeFooterLinkback } from './popups.js';
 import { wireExportButton } from './export-data.js';
 import {
   PHOTO_EXTS,
@@ -98,22 +95,13 @@ import {
 
 function $<T extends HTMLElement = HTMLElement>(id: string): T { return document.getElementById(id) as T; }
 
-// Transient overlay UI (anrConfirm, drop loader, type-suggestion, link-confirm)
+// Transient overlay UI (drop loader, type-suggestion, link-confirm)
 // lives in ./overlays.js - imported at the top of this file.
 
 // ---------- file classification ----------
 // Extension sets live in formats.js (the central catalog). See that file to
 // add a new type - the overlay, about page, and search update automatically.
 
-// Lightweight-markup / source document formats rendered as selectable text.
-// Extensions that name more than one unrelated format and whose classifyFile()
-// route (by extension alone) is tuned for the COMMON variant - so a file that is
-// actually the OTHER variant would be fed to the wrong viewer (TypeScript .ts to
-// the video player, NetCDF .nc to the G-code viewer). For each, `primary` is the
-// variant the default renderer handles (from EXT_VARIANTS) and `to` is the safe
-// fallback kind when the bytes prove a different variant: 'plaintext' for a
-// text/source variant, 'unknown' for a binary one (hex + identify). detectVariant()
-// (in formats.js) is the single source of truth for which variant the bytes are.
 // One extension, two unrelated formats. The variants themselves are declared in
 // EXT_VARIANTS in core/formats.ts (the single source of truth, which also drives
 // the /formats/<ext> page); this table is only the drop-time consequence: when
@@ -128,7 +116,7 @@ const VARIANT_REROUTE: Record<string, { primary: string; to: Kind }> = {
   obj: { primary: 'Wavefront 3D model',         to: 'unknown' },   // compiled object (binary)
   nc:  { primary: 'CNC G-code',                 to: 'unknown' },   // NetCDF (binary)
   md:  { primary: 'Markdown document',          to: 'unknown' },   // Mega Drive ROM (binary)
-  mat: { primary: 'Unity material',             to: 'unknown' },   // MATLAB MAT-file (binary)
+  mat: { primary: 'Unity material',             to: 'proprietary' }, // MATLAB MAT-file (binary)
   mod: { primary: 'Tracker module',             to: 'unknown' },   // JVC camcorder video (MPEG-2)
   ase: { primary: 'Aseprite sprite',            to: 'proprietary' }, // Adobe Swatch Exchange
   wld: { primary: 'Esri world file',            to: 'terraria' },     // Terraria world save
@@ -178,7 +166,7 @@ const SNIFF_FIRST = new Set(['bin', 'out']);
 // this (e.g. the compare view) would fall to the hex-dump renderer. Async;
 // returns the kind key, and the extension sniffed from the bytes when that is
 // what decided it (the proprietary/comic renderers need it, as in handleFile).
-async function resolveKind(file: File): Promise<{ kind: string; sniffedExt: string | null }> {
+async function resolveKind(file: File): Promise<{ kind: Kind; sniffedExt: string | null }> {
   let sniffedExt: string | null = null;
   let kind = classifyFile(file);
   if (kind === 'photo' && fileExt(file.name) === 'raw') {
@@ -223,6 +211,17 @@ function pickArchiveEmbed(ext: string) {
   return null;
 }
 
+// The timestamp timeline, hidden unless the file carries two or more dates or a
+// provably impossible one. Lazy, so its zip.js dependency stays off the critical
+// module graph. Slotted in above the Integrity card.
+async function mountTimeline(file: File, container: HTMLElement, stale: () => boolean) {
+  try {
+    const { forensicTimelineCard } = await import('../renderers/timeline-forensic.js');
+    const card = await forensicTimelineCard(file);
+    if (card && !stale()) container.insertBefore(card, findIntegrityCard(container));
+  } catch (_) { /* timeline is best-effort */ }
+}
+
 // The per-file "extras" handleFile renders AROUND the core renderer: the dotenv
 // secrets warning, the signature-vs-extension and trailing-data forensic cards,
 // and the browse-as-archive tree for files that are physically a zip/rar/7z (APK,
@@ -251,20 +250,13 @@ async function renderFileExtras(file: File, container: HTMLElement, kind: string
       const embed = pickArchiveEmbed(sniff.ext);
       if (embed) await renderArchiveEmbedded(file, container, embed);
     }
-    // Shared forensic timestamp timeline (all file types) - hidden unless the file
-    // carries two or more timestamps or a provably inconsistent one. Lazy so its
-    // zip.js dependency stays off the critical module graph.
-    try {
-      const { forensicTimelineCard } = await import('../renderers/timeline-forensic.js');
-      const tlCard = await forensicTimelineCard(file);
-      if (tlCard) container.appendChild(tlCard);
-    } catch (_) { /* timeline is best-effort */ }
+    await mountTimeline(file, container, () => false);
   } catch (_) { /* extras are best-effort - never break the core analysis */ }
 }
 
 // kind → how to route it. `results` names the container (the three media kinds
-// get their own section + nav flash + scroll; everything else funnels into
-// unknownResults). `nav`/`analysed` list the nav links and sections to mark.
+// get their own section; everything else funnels into
+// unknownResults). `analysed` lists the sections to mark.
 //
 // ADDING A NEW TOP-LEVEL KIND - the full checklist, in order:
 //   1. renderers/newtype.ts exporting
@@ -285,19 +277,18 @@ async function renderFileExtras(file: File, container: HTMLElement, kind: string
 // Skipping 4 or 5 leaves no build-time error, which is exactly why they are here.
 // Each kind maps to a renderer. `results` names the on-page section the renderer
 // draws into; it defaults to 'unknown' (the generic #unknownResults block) in the
-// dispatch, so only photo/audio/video - which target their own sections and light
-// up their own nav links - need the full config. Everything else is just a render fn.
+// dispatch, so only photo/audio/video - which target their own sections - need the
+// full config. Everything else is just a render fn.
 // Lazily import a renderer module on first dispatch and call its export, so the
 // long-tail viewers (office, CAD, EDA, NLE, 3D, e-book, ...) are NOT in the initial
 // module graph - only the file type actually dropped is fetched. The hot-path
-// renderers (photo/audio/video/archive/proprietary/unknown/folder/compare) stay
-// statically imported above. import() of an already-cached module is instant offline.
+// renderers (archive/proprietary/unknown) stay statically imported above. import() of an already-cached module is instant offline.
 const lazy = (p: string, name: string) => (...args: any[]) => import(p).then((m) => m[name](...args));
 
 const ROUTES: RouteTable = {
-  photo:       { render: lazy('../renderers/photo.js', 'renderPhoto'), results: 'photo', nav: ['#photo'],                     analysed: ['photo'] },
-  audio:       { render: lazy('../renderers/audio.js', 'renderAudio'), results: 'audio', nav: ['#audio'],                     analysed: ['audio'] },
-  video:       { render: lazy('../renderers/video.js', 'renderVideo'), results: 'video', nav: ['#video', '#audio', '#photo'], analysed: ['video', 'photo'] },
+  photo:       { render: lazy('../renderers/photo.js', 'renderPhoto'), results: 'photo', analysed: ['photo'] },
+  audio:       { render: lazy('../renderers/audio.js', 'renderAudio'), results: 'audio', analysed: ['audio'] },
+  video:       { render: lazy('../renderers/video.js', 'renderVideo'), results: 'video', analysed: ['video', 'photo'] },
   docx:        { render: lazy('../renderers/docx.js', 'renderDocx') },
   xlsx:        { render: lazy('../renderers/xlsx.js', 'renderXlsx') },
   xlsb:        { render: lazy('../renderers/xlsb.js', 'renderXlsb') },
@@ -361,7 +352,7 @@ const ROUTES: RouteTable = {
   aseprite:    { render: lazy('../renderers/aseprite.js', 'renderAseprite') },
   xcf:         { render: lazy('../renderers/xcf.js', 'renderXcf') },
   sketch:      { render: lazy('../renderers/sketch.js', 'renderSketch') },
-  tracker:     { render: lazy('../renderers/tracker.js', 'renderTrackerModule'), results: 'audio', nav: ['#audio'], analysed: ['audio'] },
+  tracker:     { render: lazy('../renderers/tracker.js', 'renderTrackerModule'), results: 'audio', analysed: ['audio'] },
   terraria:    { render: lazy('../renderers/terraria.js', 'renderTerraria') },
   ai:          { render: lazy('../renderers/illustrator.js', 'renderAi') },
   font:        { render: lazy('../renderers/font.js', 'renderFont') },
@@ -409,7 +400,6 @@ let _supersedeLoad: (() => void) | null = null;
 let _resetNav: (() => void) | null = null;
 let _enterLoadedUI: (() => void) | null = null;
 let _scrollHandler: (() => void) | null = null;
-let _alignSoundNav: (() => void) | null = null;
 
 /* ----- the docked bar -----
    Dropping a file docks the home header as a slim bar at the top edge, for as
@@ -711,11 +701,6 @@ function mountTouchScrollbar() {
 }
 
 
-
-
-// Changelog "tl;dr" digest (PATCH_DIGEST + setupPatchTldr) lives in
-// ./patch-tldr.js - imported at the top of this file.
-
 // exifr (74 KB) is only needed when a photo or video is actually analysed, which
 // only ever happens on the home page. Rather than ship a static <script> tag on
 // every page (about/patch/formats and the 100+ per-format landing pages never
@@ -745,9 +730,7 @@ function ensureExifr() {
  *  which is out of reach of TypeScript's expando inference for functions. */
 type BootGuards = {
   _once?: boolean;
-  _stuckResizeWired?: boolean;
   _cardToggleWired?: boolean;
-  _soundNavResizeWired?: boolean;
 };
 
 // Token for the load currently in flight. Cancelling marks it so the
@@ -755,6 +738,14 @@ type BootGuards = {
 // Module scope, not per boot: a new load - on this boot or a later one after SPA
 // navigation - must be able to see, and supersede, the one before it.
 let _currentToken: { cancelled: boolean; settled?: boolean } | null = null;
+
+// Whether the top-level file on the page is a /samples demo. Everything opened from
+// it (an archive member, a type suggestion, appended data) is part of the same demo.
+let _sampleRun = false;
+
+// A view drawn without handleFile (a folder or archive listing) is not the last
+// analysed file: without this the export names, and hashes, the wrong one.
+function forgetLastFile() { window._anrLastFile = null; window._anrLastAnalysis = null; }
 
 function boot() {
 
@@ -785,11 +776,12 @@ function boot() {
   // is simply there. Anywhere else, or with nothing loaded, the header is whole.
   stopDockAnims();
   document.body.classList.remove('anr-prepaint', 'anr-staging');
-  const restored = rootEl.dataset.page === 'home' && document.body.classList.contains('anr-has-file');
+  // The class alone can be left over from /samples, over an empty home page.
+  const restored = rootEl.dataset.page === 'home' && !!window._anrHomeRestored && document.body.classList.contains('anr-has-file');
+  if (rootEl.dataset.page === 'home' && !restored) document.body.classList.remove('anr-has-file');
   setDocked(document.querySelector<HTMLElement>('.site-header'), restored);
 
   let firstFileLoaded = false;
-  let dragCounter = 0;
   // A load still in flight from the previous page belongs to a boot that is gone:
   // left alone, its continuations would dock the header, set anr-has-file or
   // append cards on whatever page this is now. Cancel it and take down its loader.
@@ -871,13 +863,16 @@ function boot() {
     const frame = navStack.pop();
     refreshBackBar();
     if (!frame) return;
+    supersedeLoad();     // Back pressed while the child was still loading
+    hideDropLoader();
+    forgetLastFile();
     clearResultsUI();
     try { frame.restore(); } catch (_) {}
     const sec = unknownResults.closest('.section') || unknownResults;
     requestAnimationFrame(() => sec.scrollIntoView({ behavior: 'smooth', block: 'start' }));
   }
   // Exposed for the container renderers, which run in their own modules.
-  window._anrPushNav = (label: string, restore: () => void) => { navStack.push({ label, restore }); refreshBackBar(); };
+  window._anrPushNav = (label: string, restore: () => void) => { navStack.push({ label, restore }); forgetLastFile(); refreshBackBar(); };
   window._anrResetNav = resetNav;
   const backBarEl = $('anrBackBar');
   if (backBarEl && !backBarEl._wired) { backBarEl._wired = true; backBarEl.addEventListener('click', popNav); }
@@ -910,6 +905,8 @@ function boot() {
   // overview.
   function enterLoadedUI() {
     firstFileLoaded = true;
+    _sampleRun = false;
+    forgetLastFile();
     document.body.classList.add('anr-has-file');
     if (pageDropEl) pageDropEl.hidden = true;
     showAnalyseNext();
@@ -955,7 +952,8 @@ function boot() {
     // Sandboxed sample (clicked from the /samples gallery): analyse it fully, but
     // never count it in the public stats and never log it to the local history -
     // samples are a demo, kept completely separate from real user analyses.
-    const isSample = !!(opts && opts.sample);
+    if (!nested) _sampleRun = !!(opts && opts.sample);
+    const isSample = _sampleRun;
     // Replaying an already-counted analysis after an SPA round trip back to home
     // (see window._anrRestore below) - must not re-count stats/history or re-nudge.
     const isRestore = !!(opts && opts.restore);
@@ -1071,7 +1069,7 @@ function boot() {
       return;
     }
 
-    let kind = force ? force.kind : classifyFile(file);
+    let kind: Kind = force ? force.kind : classifyFile(file);
     // An extension sniffed from the file's bytes (not its name) when it has none -
     // e.g. a git blob holding an HTML page. Threaded into extOverride below so the
     // proprietary renderer knows the real type.
@@ -1173,7 +1171,8 @@ function boot() {
     // doesn't recognise, recorded as unsupported.
     // Sandboxed samples are excluded from both the public tally and the local
     // history - the /api/analysed POST is the only thing that bumps the global
-    // files_total and per-extension counts, so this single gate fully isolates them.
+    // files_total and per-extension counts. Files opened from a sample count as
+    // part of it (_sampleRun), so this single gate isolates them too.
     if (!isSample && !isRestore) {
       recordAnalysed(fileExt(file.name), kind !== 'unknown');
       // On-device "Recently analysed" snapshot (metadata only, never the bytes).
@@ -1185,7 +1184,7 @@ function boot() {
     // moves its heading up into the numbered card and hides the lede.
     function markAnalysed(id: string) { const sec = $(id); if (sec) sec.classList.add('is-analysed'); }
 
-    const route = ROUTES[kind as Kind] || ROUTES.unknown;
+    const route = ROUTES[kind] || ROUTES.unknown;
     // Most routes render into the generic #unknownResults block, so 'unknown' is
     // the default target - only photo/audio/video name their own section.
     const results = route.results || 'unknown';
@@ -1314,11 +1313,17 @@ function boot() {
         if (integ) resultEl.insertBefore(tCard, integ);
         else resultEl.appendChild(tCard);
       }
+      // A file taken out of an archive, or a fetched sample, has no modified date of
+      // its own (the browser reports now), so there is nothing true to line up.
+      if (resultEl && !nested && !isSample && !renderFailed) mountTimeline(file, resultEl, stale);
       // The analysis is complete, cards and all: if it was built out of sight, the
       // glide shows it now (a no-op if the REVEAL_MAX_MS net got there first).
       reveal();
       if (suggestion) {
-        showTypeSuggestion(suggestion, () => handleFile(file, { kind: suggestion.kind, ext: suggestion.ext }));
+        showTypeSuggestion(suggestion, () => handleFile(file, {
+          // The same file again: same place in the breadcrumb, not counted twice.
+          ...opts, kind: suggestion.kind, ext: suggestion.ext, restore: true,
+        }));
       }
       // Append the browse-as-archive view under the primary analysis for files
       // that are physically a zip/rar/7z container (APK, DOCX, JAR, RAR, …).
@@ -1486,48 +1491,44 @@ window._anrReadableText = isReadableText;
     requestAnimationFrame(() => ur.scrollIntoView({ behavior: 'smooth', block: 'start' }));
   }
 
-  // Wire the photo/audio/video dropzones by DYNAMICALLY importing their (heavy)
-  // renderer modules, so their subtree loads in parallel without blocking the
-  // initial critical graph. Until each import resolves the zones are unwired, but a
-  // file dropped on one still bubbles to the window drop handler below (which calls
-  // handleFile), so there is no dead window; once wired, each zone stopPropagation's
-  // its own drops. import() is served from cache after the first visit, so on a warm
-  // load the zones are wired within a frame or two. The hero layout (single "any
-  // file" zone + Record / Live buttons) and the classic grid both live in the DOM
-  // (CSS shows one), so wiring both is harmless - the hidden one can't be clicked.
-  // Skipped when navigate.js just reinserted a preserved home main (window.
-  // _anrHomeRestored): those nodes are the exact same ones from before the SPA
-  // round trip and are already wired - redoing it here would double-bind every
-  // listener below (initPhoto/initAudio/initVideo have no _wired guard of their
-  // own, unlike most of the rest of this file).
+  // Wire the dropzones. They need only handleFile, so no renderer is fetched until a
+  // file (or a Record / Live click) asks for one. The hero layout and the classic grid
+  // both live in the DOM (CSS shows one), so both are wired. Skipped when navigate.js
+  // just reinserted a preserved home main (window._anrHomeRestored): those nodes are
+  // already wired, and doing it again would double-bind every listener.
   if (!window._anrHomeRestored) {
-    if ($('photoDrop')) {
-      import('../renderers/photo.js').then(({ initPhoto }) => initPhoto({
-        dropEl: $('photoDrop'), inputEl: $('photoInput'), resultsEl: photoResults, onFile: handleFile,
-      }));
-    }
-    if ($('audioDrop') || $('heroRecord') || $('heroLive')) {
-      import('../renderers/audio.js').then(({ initAudio }) => {
-        if ($('audioDrop')) initAudio({
-          dropEl: $('audioDrop'), inputEl: $('audioInput'), recordBtn: $('audioRecord'),
-          liveBtn: $('audioLive'), resultsEl: audioResults, onFile: handleFile,
-        });
-        if ($('heroRecord') || $('heroLive')) initAudio({
-          recordBtn: $('heroRecord'), liveBtn: $('heroLive'), resultsEl: audioResults, onFile: handleFile,
-        });
+    // The drop itself is handled at the window level; the zone only lights up.
+    const wireZone = (dropEl: HTMLElement | null, inputEl: HTMLInputElement) => {
+      if (!dropEl) return;
+      inputEl.addEventListener('change', () => {
+        const file = inputEl.files && inputEl.files[0];
+        if (file) handleFile(file);
+        inputEl.value = '';
       });
+      for (const ev of ['dragenter', 'dragover']) dropEl.addEventListener(ev, () => dropEl.classList.add('is-dragover'));
+      for (const ev of ['dragleave', 'drop']) dropEl.addEventListener(ev, () => dropEl.classList.remove('is-dragover'));
+    };
+    wireZone($('photoDrop'), $<HTMLInputElement>('photoInput'));
+    wireZone($('audioDrop'), $<HTMLInputElement>('audioInput'));
+    wireZone($('videoDrop'), $<HTMLInputElement>('videoInput'));
+    wireZone($('heroDrop'), $<HTMLInputElement>('heroInput'));
+    // The first click on Record or Live loads the audio module, which wires the
+    // pair, and is then played again for it.
+    for (const [recordBtn, liveBtn] of [[$('audioRecord'), $('audioLive')], [$('heroRecord'), $('heroLive')]]) {
+      const btns = [recordBtn, liveBtn].filter(Boolean);
+      const first = async (ev: Event) => {
+        const btn = ev.currentTarget as HTMLElement;
+        for (const b of btns) b.removeEventListener('click', first);
+        try {
+          const { initAudio } = await import('../renderers/audio.js');
+          initAudio({ recordBtn, liveBtn, resultsEl: audioResults });
+          btn.click();
+        } catch (_) {
+          for (const b of btns) b.addEventListener('click', first);   // offline: let the next click retry
+        }
+      };
+      for (const b of btns) b.addEventListener('click', first);
     }
-    if ($('videoDrop') || $('heroDrop')) {
-      import('../renderers/video.js').then(({ initVideo }) => {
-        if ($('videoDrop')) initVideo({
-          dropEl: $('videoDrop'), inputEl: $('videoInput'), resultsEl: videoResults, onFile: handleFile,
-        });
-        if ($('heroDrop')) initVideo({
-          dropEl: $('heroDrop'), inputEl: $('heroInput'), resultsEl: videoResults, onFile: handleFile,
-        });
-      });
-    }
-
   }
 
   // ----- "Analyse any file" CTA on the per-format landing pages -----
@@ -1543,7 +1544,7 @@ window._anrReadableText = isReadableText;
     fmtPickInput.addEventListener('change', () => {
       if (!fmtPickInput.files || !fmtPickInput.files.length) return;
       window._anrPendingFile = fmtPickInput.files[0];
-      const a = document.createElement('a'); a.href = '/'; document.body.appendChild(a); a.click(); a.remove();
+      spaGo('/');
     });
   }
 
@@ -1752,14 +1753,7 @@ window._anrReadableText = isReadableText;
       if (folderFiles) {
         if (!$('photoResults') || onSamples) {
           window._anrPendingFolder = folderFiles;
-          const home = new URL('/', location.href).href;
-          if (location.href !== home) {
-            const link = document.createElement('a');
-            link.href = '/';
-            document.body.appendChild(link);
-            link.click();
-            link.remove();
-          }
+          spaGo('/');
           return;
         }
         const ur = $('unknownResults');
@@ -1782,18 +1776,7 @@ window._anrReadableText = isReadableText;
 
       if (!$('photoResults') || onSamples) {
         window._anrPendingFile = files[0];
-        // Navigate to the site root with an ABSOLUTE path. A relative 'index.html'
-        // resolves against the current directory, which breaks on the nested
-        // /formats/<ext> landing pages (it would aim at /formats/index.html). The
-        // folder branch above already uses '/'; keep them consistent.
-        const home = new URL('/', location.href).href;
-        if (location.href !== home) {
-          const link = document.createElement('a');
-          link.href = '/';
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-        }
+        spaGo('/');
         return;
       }
       if (_handleFile) {
@@ -1827,27 +1810,8 @@ window._anrReadableText = isReadableText;
   const ANR_TTL = 7 * 24 * 60 * 60 * 1000;
   const ANR_REFRESH = 24 * 60 * 60 * 1000;
 
-  function anrSet(key: string, value: string) {
-    try {
-      localStorage.setItem(key, value);
-      localStorage.setItem(key + ':ts', Date.now().toString());
-    } catch (e) { /* quota or private mode */ }
-  }
-
-  function anrGet(key: string) {
-    try {
-      var ts = parseInt(localStorage.getItem(key + ':ts') || '', 10);
-      if (!ts || Date.now() - ts > ANR_TTL) {
-        localStorage.removeItem(key);
-        localStorage.removeItem(key + ':ts');
-        return null;
-      }
-      return localStorage.getItem(key);
-    } catch (e) { return null; }
-  }
-
   // Keys that are deliberately PERMANENT: they carry no ':ts' companion because
-  // they are written with a raw setItem (not anrSet), so the sweep's "no
+  // they are written without one, so the sweep's "no
   // timestamp" branch below would otherwise delete them on every single page
   // load. Each is either managed by its own module or must never silently
   // expire:
@@ -1891,29 +1855,11 @@ window._anrReadableText = isReadableText;
   anrSweep();
 
   // ----- Dark mode toggle -----
-  const saved = anrGet('anr-theme');
+  let saved: string | null = null;
+  try { saved = localStorage.getItem('anr-theme'); } catch (_) { /* private mode */ }
   const effective = saved || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : null);
   if (effective) document.documentElement.setAttribute('data-theme', effective);
-  const darkBtn = $('darkToggle');
-  if (darkBtn) {
-    // Label shows the CURRENT mode: NIGHT while dark, DAY while light. The sun/moon
-    // glyphs are built from code points (sun U+2600, moon U+263E, each + the U+FE0E
-    // text-presentation variation selector) so the source stays pure ASCII - a raw
-    // glyph here was previously mojibaked by an encoding round-trip and rendered as
-    // garbage.
-    const SUN = String.fromCodePoint(0x2600, 0xFE0E);
-    const MOON = String.fromCodePoint(0x263E, 0xFE0E);
-    const themeLabel = () => document.documentElement.getAttribute('data-theme') === 'dark'
-      ? MOON + ' NIGHT' : SUN + ' DAY';
-    darkBtn.textContent = themeLabel();
-    darkBtn.addEventListener('click', () => {
-      const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-      const next = isDark ? 'light' : 'dark';
-      document.documentElement.setAttribute('data-theme', next);
-      anrSet('anr-theme', next);
-      darkBtn.textContent = themeLabel();
-    });
-  }
+  wireThemeToggle();
 
   // ----- Clear view (low-vision accessibility mode) -----
   // Larger type + higher contrast, applied by flipping data-a11y on <html> (the
@@ -1973,14 +1919,7 @@ window._anrReadableText = isReadableText;
       const onSamples = /\/samples(\.html)?\/?$/.test(location.pathname);
       if (!$('photoResults') || onSamples) {
         window._anrPendingFile = file;
-        const home = new URL('/', location.href).href;
-        if (location.href !== home) {
-          const link = document.createElement('a');
-          link.href = '/';
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-        }
+        spaGo('/');
         return;
       }
       if (_handleFile) _handleFile(file);
@@ -2015,7 +1954,7 @@ window._anrReadableText = isReadableText;
       }, HASH_CLEAN_DELAY);
     };
     const onHashChange = () => {
-      // A sticky-nav jump (#photo/#audio/#video) creates a fresh, untagged
+      // An in-page jump (an /about section, a patch note) creates a fresh, untagged
       // history entry. Tag it in place (no extra entry) so the PWA back guard
       // doesn't later read it as the app's base and prompt to exit when Back
       // lands on it. navigate.js's SPA entries already carry anrNav.
@@ -2050,8 +1989,7 @@ window._anrReadableText = isReadableText;
         // sandbox) - without this guard, entering it there also re-triggers this listener
         // and navigates to /atari mid-game, tearing the running game down.
         if (window._anrAsteroidsActive) return;
-        const a = document.createElement('a'); a.href = '/atari';
-        document.body.appendChild(a); a.click(); a.remove();
+        spaGo('/atari');
       }
     });
 
@@ -2114,17 +2052,6 @@ window._anrReadableText = isReadableText;
 
     window.anrDesktop.onOpen(async (p: any) => {
       if (!p) return;
-      const goHome = () => {
-        const home = new URL('/', location.href).href;
-        if (location.href === home) return false;
-        const link = document.createElement('a');
-        link.href = '/';
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        return true;
-      };
-
       if (p.kind === 'folder') {
         const entries: any[] & { truncated?: boolean; cancelled?: boolean } =
           (p.entries || []).map((e: any) => ({
@@ -2137,9 +2064,9 @@ window._anrReadableText = isReadableText;
           }));
         entries.truncated = !!p.truncated;
         entries.cancelled = false;
-        // goHome() first, unconditionally: on a page with no result containers
+        // The move first, unconditionally: on a page with no result containers
         // the navigation IS the handling, and && / || would skip it.
-        const away = goHome();
+        const away = spaGo('/');
         if (away || !unknownResults) { window._anrPendingFolder = entries; return; }
         supersedeLoad();
         resetNav();
@@ -2152,16 +2079,28 @@ window._anrReadableText = isReadableText;
 
       // A single file: fetch the bytes before anything else, since a large one
       // takes a moment and the drop loader is the site's own "working on it".
-      showDropLoader({ name: p.name }, () => {});
+      let cancelled = false;
+      showDropLoader({ name: p.name }, () => { cancelled = true; });
       let file;
       try {
         file = await desktopFile({
           name: p.name, size: p.size, type: p.mime || '',
           lastModified: p.lastModified, _anrOpenUrl: p.url,
         }) as File;
-      } catch (_) { hideDropLoader(); return; }
+      } catch (err) {
+        hideDropLoader();
+        if (cancelled || !unknownResults) return;
+        supersedeLoad();
+        resetNav();
+        clearResultsUI();
+        unknownResults.hidden = false;
+        unknownResults.appendChild(errorCard('Could not open ' + (p.name || 'this file') + ': ' + ((err && err.message) || err)));
+        enterLoadedUI();
+        return;
+      }
+      if (cancelled) return;
       hideDropLoader();
-      const away = goHome();
+      const away = spaGo('/');
       if (away || !photoResults) { window._anrPendingFile = file; return; }
       handleFile(file);
     });
@@ -2215,14 +2154,7 @@ window._anrReadableText = isReadableText;
   setupFooterFx();
   // Footer "Email me!" Turnstile gate (footer is swapped on every navigation).
   wireFooterContact();
-  // Size the linkback gif to match the "valjdakosta.com · 2026" line above it -
-  // CSS alone can't size one flex item to a specific sibling's content width
-  // when another item (the nav columns) has to render between them on mobile.
-  (function sizeFooterLinkback() {
-    const copyright = document.querySelector<HTMLElement>('.footer-copyright');
-    const linkback = document.querySelector<HTMLElement>('.footer-linkback');
-    if (copyright && linkback) linkback.style.width = copyright.offsetWidth + 'px';
-  })();
+  sizeFooterLinkback();
   // Nav "Share" button (header is swapped on every navigation).
   wireShareButtons();
   // Mobile access to the Asteroids easter egg: the Konami code needs a keyboard, so
@@ -2241,8 +2173,7 @@ window._anrReadableText = isReadableText;
       tapTimer = setTimeout(() => { taps = 0; }, 600);
       if (taps >= 5) {
         taps = 0;
-        const a = document.createElement('a'); a.href = '/atari';
-        document.body.appendChild(a); a.click(); a.remove();
+        spaGo('/atari');
       }
     });
   })();
@@ -2278,7 +2209,7 @@ window._anrReadableText = isReadableText;
   // /stats page: fetch + render the public counters (no-op on every other page).
   // The same call also fills the leaderboard on the hidden /atari page, which
   // reuses the #statsRoot / #statsScores markup.
-  setupStatsPage();
+  if ($('statsRoot')) import('./stats-page.js').then((m) => m.setupStatsPage()).catch(() => {});
 
   // Hidden /atari page: the "Play game" button launches the Asteroids easter egg.
   // Guarded by element presence (a no-op everywhere else) and by a flag so a
@@ -2349,22 +2280,13 @@ window._anrReadableText = isReadableText;
   });
 
   // Changelog "tl;dr" button (patch.html only; no-ops elsewhere).
-  setupPatchTldr();
+  if ($('tldrToggle')) import('./patch-tldr.js').then((m) => m.setupPatchTldr()).catch(() => {});
 
   // ----- Scroll-spy for the sticky nav (re-binds per page) -----
   const links = Array.from(document.querySelectorAll('.site-nav a[href^="#"]'));
   const sections = links
     .map((a) => ({ a, el: document.querySelector<HTMLElement>(a.getAttribute('href')!) }))
     .filter((s) => s.el);
-  // The bar is position:sticky/top:0, so its bounding top reaches 0 exactly when
-  // it pins to the viewport top. That drives the inverted palette (together with
-  // the anr-has-file / anr-nav-live body gates handled in handleFile + CSS). A
-  // direct geometry read on every scroll is 100% reliable; the previous
-  // zero-height IntersectionObserver sentinel had a zero-area target, whose
-  // intersection readings were flaky - so the bar (and its dividers) sometimes
-  // failed to flip or un-flip. Folded into the scroll-spy handler so it's one
-  // passive listener.
-  const stickyNav = document.querySelector('.site-nav');
   if (_scrollHandler) window.removeEventListener('scroll', _scrollHandler);
   _scrollHandler = () => {
     let active = null;
@@ -2372,29 +2294,10 @@ window._anrReadableText = isReadableText;
     for (const s of sections) {
       if (s.el!.offsetTop <= y) active = s;
     }
-    // A greyed-out (disabled) nav link is never highlighted - its section isn't
-    // really on the page for a non-media file.
-    for (const s of sections) s.a.classList.toggle('is-active', s === active && !s.a.classList.contains('is-disabled'));
-    if (stickyNav) {
-      // Compare against where the nav actually pins, not against 0. That is 0
-      // on the website, but the desktop shell's title bar pushes the sticky
-      // offset down to --anr-tb-h, and a hardcoded 0 there means the nav never
-      // registers as stuck at all. Read from the element so the two agree by
-      // construction. Same tick as the getBoundingClientRect below, so the
-      // style read costs no extra layout flush.
-      const pin = parseFloat(getComputedStyle(stickyNav).top) || 0;
-      document.body.classList.toggle('anr-nav-stuck', stickyNav.getBoundingClientRect().top <= pin);
-    }
+    for (const s of sections) s.a.classList.toggle('is-active', s === active);
   };
   window.addEventListener('scroll', _scrollHandler, { passive: true });
   _scrollHandler();
-  // Re-evaluate the stuck state on resize too (the header above the bar can change
-  // height, moving where it pins). Bound once; calls whatever the latest handler is.
-  if (!(boot as typeof boot & BootGuards)._stuckResizeWired) {
-    (boot as typeof boot & BootGuards)._stuckResizeWired = true;
-    window.addEventListener('resize', () => { if (_scrollHandler) _scrollHandler(); }, { passive: true });
-  }
-
   // ----- Collapsible analysis cards -----
   // One delegated listener (added once) toggles a card open/closed when its title
   // (a direct-child <h3>) is clicked. Only cards opted in with .anr-collapsible
@@ -2418,31 +2321,6 @@ window._anrReadableText = isReadableText;
   // ----- In-page anchors -----
   // Native anchor jumps handle navigation (offset via CSS scroll-margin-top); no
   // programmatic/animated autoscroll.
-
-  // ----- Desktop only: match the Sound nav button to the sound dropzone width -----
-  const soundLink = document.querySelector<HTMLElement>('.site-nav a[href="#audio"]');
-  const soundDrop = $('audioDrop');
-  if (soundLink && soundDrop) {
-    _alignSoundNav = () => {
-      if (window.innerWidth > 700) {
-        const w = soundDrop.getBoundingClientRect().width - 2;
-        if (w > 0) soundLink.style.flex = '0 0 ' + w + 'px';
-      } else {
-        soundLink.style.flex = '';
-      }
-    };
-    _alignSoundNav();
-    // The width is a pixel value read off the dropzone, so it goes stale the
-    // moment the window changes size - and the narrow branch, which clears it
-    // again, could never run at all while this was a one-shot call. Bound once;
-    // calls whatever the latest boot() installed, like the stuck-nav resize above.
-    if (!(boot as typeof boot & BootGuards)._soundNavResizeWired) {
-      (boot as typeof boot & BootGuards)._soundNavResizeWired = true;
-      window.addEventListener('resize', () => { if (_alignSoundNav) _alignSoundNav(); }, { passive: true });
-    }
-  } else {
-    _alignSoundNav = null;   // page without the audio dropzone - nothing to align
-  }
 
   // Offline download tiers + PWA install + clear-storage - see ./offline-tiers.js.
   setupOfflineTiers(COMMIT_COUNT, RELEASE_COMMITS, analyserVersion);

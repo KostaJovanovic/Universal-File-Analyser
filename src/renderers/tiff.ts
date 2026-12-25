@@ -16,7 +16,6 @@ import { readImagesAsPngs } from './photo-convert.js';
 import { el } from '../core/util.js';
 import { openTiffStrips, stripBands } from '../lib/tiff-strips.js';
 import type { TiffStrips, StripJob } from '../lib/tiff-strips.js';
-export { openTiffStrips };
 
 // Worker pool for decodeTiffRegion: strips are independent Deflate streams, so up
 // to TIFF_DECODE_WORKERS of them decode at once (one core each did ~45 s on a
@@ -220,7 +219,6 @@ export function tiffPages(buf: ArrayBuffer | null | undefined) {
   if (magic !== 0x002A) return null;             // 0x002B = BigTIFF, not walked here
   const n = buf.byteLength;
 
-  const sizeOf = (type: number) => (type === 3 ? 2 : type === 4 || type === 13 ? 4 : type === 1 || type === 2 || type === 6 || type === 7 ? 1 : 0);
   const readVal = (pos: number, type: number) => (type === 3 ? dv.getUint16(pos, le) : dv.getUint32(pos, le));
 
   const pages: { w: number; h: number }[] = [];
@@ -237,7 +235,7 @@ export function tiffPages(buf: ArrayBuffer | null | undefined) {
       const tag = dv.getUint16(e, le);
       if (tag !== 256 && tag !== 257) continue;  // ImageWidth / ImageLength
       const type = dv.getUint16(e + 2, le);
-      if (!sizeOf(type)) continue;
+      if (type !== 3 && type !== 4 && type !== 13) continue;   // SHORT / LONG / IFD
       const v = readVal(e + 8, type);
       if (tag === 256) w = v; else h = v;
     }

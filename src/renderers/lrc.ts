@@ -15,6 +15,7 @@ const TIME_RE = /\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]/g;
 const WORD_RE = /<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>/g;
 
 function fmtTime(sec: number) {
+  sec = Math.round(sec * 100) / 100;   // round before splitting, or 59.999 reads 0:60.00
   const m = Math.floor(sec / 60);
   const s = sec - m * 60;
   return m + ':' + s.toFixed(2).padStart(5, '0');
@@ -44,9 +45,7 @@ export async function renderLrc(file: File, resultsEl: HTMLElement) {
     let m;
     TIME_RE.lastIndex = 0;
     while ((m = TIME_RE.exec(raw))) {
-      const min = parseInt(m[1], 10);
-      const sec = parseFloat(m[2].replace(':', '.'));
-      if (isFinite(min) && isFinite(sec)) times.push(min * 60 + sec);
+      times.push(parseInt(m[1], 10) * 60 + parseFloat(m[2].replace(':', '.')));
     }
     const lyric = raw.replace(TIME_RE, '').replace(WORD_RE, '').trim();
     if (times.length) { for (const t of times) lines.push({ time: t, text: lyric }); }

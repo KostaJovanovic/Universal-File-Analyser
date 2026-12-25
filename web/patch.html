@@ -214,6 +214,26 @@
              ===================================================================== -->
 
         <div class="patch-entry">
+          <p class="patch-version">9.64</p>
+          <p class="patch-name">Snag List</p>
+          <p class="patch-date">25 December 2026</p>
+          <ul class="patch-list">
+            <li><strong>Every part of Analyser was checked line by line, and more than 500 faults and leftovers were put right - so more files open, more details are correct, and the home page loads with half the download.</strong></li>
+            <li><span class="patch-tag is-faster">Faster</span><strong>The home page</strong> needs 1.9 MB instead of 3.6 MB to start, and a very large JPEG holds the page up for about half as long.</li>
+            <li><span class="patch-tag">New</span><strong>The timestamp timeline</strong>, which puts every date found in a file in order, now shows on the main page too, not only on <a href="/compare">/compare</a>.</li>
+            <li><span class="patch-tag is-fix">Fix</span><strong><a href="/about#ext-xcf">GIMP</a> pictures open</strong>, with their layer groups, masks and blend modes. Hangul <a href="/about#ext-hwp">HWP</a> documents show their title and author, <a href="/about#ext-mat">MATLAB</a> files their contents, and a Lottie animation saved as <code>.json</code> gets a play button.</li>
+            <li><span class="patch-tag is-fix">Fix</span><strong>Photos:</strong> removing the metadata keeps the picture the right way up, slow shutter speeds read correctly, and an ordinary computer-made graphic is no longer called AI.</li>
+            <li><span class="patch-tag is-fix">Fix</span><strong>Video and sound:</strong> a cut-off HEVC video can be repaired without a second clip, a normal MP4 or MOV is no longer flagged for harmless data at its end, touch-tones are found more reliably, and AAC files with tags are no longer taken for MP3.</li>
+            <li><span class="patch-tag is-fix">Fix</span><strong>Documents:</strong> Word files show text that went missing - cover pages, tracked insertions, form fields - PowerPoint notes sit under the right slide, merged cells and comments in OpenDocument sheets appear, an encrypted PDF says so, and emails in older alphabets are readable.</li>
+            <li><span class="patch-tag is-fix">Fix</span><strong>3D, CAD and circuits:</strong> more 3MF, STL, PLY, AMF and IFC models draw complete, G-code written without spaces is read, KiCad pads turn the right way, SPICE curves are drawn to scale, and a model that cannot be shown gives the real reason.</li>
+            <li><span class="patch-tag is-fix">Fix</span><strong>Hundreds of file details are more accurate</strong>, among them certificates and keys, Blender 5 files, disk images, archives with long or foreign file names, game files and science data.</li>
+            <li><span class="patch-tag is-fix">Fix</span><strong>Getting around:</strong> <code>Back</code> returns through every folder and archive you opened, even while a file is still loading, an exported report always names the right file, and offline downloads really update and no longer claim to be complete when a file is missing.</li>
+            <li><span class="patch-tag is-fix">Fix</span><strong>Asteroids:</strong> missed sniper shots no longer jam your guns, bosses fit the screen after you turn the phone, and the ship stops thrusting when you switch windows.</li>
+            <li><strong>The 3D circuit board</strong> has one <code>Supersampling</code> button instead of a menu, and <code>Auto-rotate</code> lights up while it is on.</li>
+          </ul>
+        </div>
+
+        <div class="patch-entry">
           <p class="patch-version">9.60 - 9.63</p>
           <p class="patch-name">Close Look</p>
           <p class="patch-date">9 December 2026</p>
@@ -243,6 +263,9 @@
           </ul>
         </div>
 
+        <details class="about-formats">
+          <summary>Older updates</summary>
+
         <div class="patch-entry">
           <p class="patch-version">9.23 - 9.57</p>
           <p class="patch-name">Point of View</p>
@@ -263,9 +286,6 @@
             <li><strong>Maintenance:</strong> three updates only tidied the code of the project itself.</li>
           </ul>
         </div>
-
-        <details class="about-formats">
-          <summary>Older updates</summary>
 
         <div class="patch-entry">
           <p class="patch-version">9.19 - 9.22</p>

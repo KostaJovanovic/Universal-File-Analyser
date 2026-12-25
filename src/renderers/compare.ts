@@ -17,7 +17,7 @@
    { classify, routes } from app.js so it reuses the real classifyFile()/ROUTES. */
 
 import { el, fmtBytes, sha256Hex, extraHashRows, errorCard, type ElChild } from '../core/util.js';
-import { FUZZY_HASH_MAX, SCAN_SMALL } from '../core/limits.js';
+import { FUZZY_HASH_MAX } from '../core/limits.js';
 
 // Renderers that need { inline: true } to keep their output inside the panel.
 const MEDIA = new Set(['photo', 'audio', 'video']);
@@ -58,23 +58,26 @@ function mergeRow(th: any, aTd: any, bTd: any) {
 }
 
 // Merge two .anr-readout tables into one Field | A | B table by moving the real
-// label and value cells across. Rows align by label text; a field present on
-// only one side shows a dash opposite. Non-labelled rows (e.g. the "show more
-// hashes" control) are dropped from the merged view.
+// label and value cells across. Rows align by label text, a repeated label in the
+// order its rows appear; a field present on only one side shows a dash opposite.
+// Non-labelled rows (e.g. the "show more hashes" control) are dropped from the
+// merged view.
 function mergeReadout(tA: any, tB: any) {
   const out = el('table', { class: 'anr-readout anr-cmp' });
-  const bByLabel = new Map<string, any>();
-  if (tB) for (const tr of tB.rows) { const th = tr.querySelector('th'); if (th) bByLabel.set(th.textContent.trim(), tr); }
-  const used = new Set<string>();
-  if (tA) for (const tr of tA.rows) {
+  const left = new Map<string, any[]>();   // B's rows not yet paired, by label
+  if (tB) for (const tr of tB.rows) {
     const th = tr.querySelector('th'); if (!th) continue;
     const label = th.textContent.trim();
-    const bRow = bByLabel.get(label); if (bRow) used.add(label);
+    if (left.has(label)) left.get(label)!.push(tr); else left.set(label, [tr]);
+  }
+  if (tA) for (const tr of tA.rows) {
+    const th = tr.querySelector('th'); if (!th) continue;
+    const bRow = (left.get(th.textContent.trim()) || []).shift();
     out.appendChild(mergeRow(th, valTd(tr), bRow ? valTd(bRow) : null));
   }
   if (tB) for (const tr of tB.rows) {
-    const th = tr.querySelector('th'); if (!th) continue;
-    if (used.has(th.textContent.trim())) continue;
+    const th = tr.querySelector('th');
+    if (!th || !left.get(th.textContent.trim())!.includes(tr)) continue;
     out.appendChild(mergeRow(th, null, valTd(tr)));   // B-only field
   }
   return out;
@@ -89,7 +92,7 @@ function splitCols(aNodes: any[], bNodes: any[]) {
 }
 
 // The card's header node: a direct-child <h3>, or the direct child that WRAPS the
-// h3 (some cards, e.g. the timestamp timeline, put the title and its [?] button in
+// h3 (some cards, e.g. the comic page previews, put the title and its [?] button in
 // a flex row div rather than the plain h3help pattern). We MOVE the whole header so
 // its [?] button stays beside the title at the card top - out of the overflow-
 // scrolling split columns below, where its popup would be clipped ("stuck behind a
@@ -110,8 +113,10 @@ function bodyNodes(card: any, header: any) {
   return [...card.children].filter((n: any) =>
     n !== header && !(n.classList && n.classList.contains('anr-info-panel')));
 }
+// A readout table with several value cells to a row (a track or tensor list) has no
+// Field | value shape to merge, so it goes side by side whole.
 const nodeKind = (n: any) =>
-  (n.matches && n.matches('table.anr-readout')) ? 'table'
+  (n.matches && n.matches('table.anr-readout')) ? ([...n.rows].some((tr: any) => tr.querySelectorAll('td').length > 1) ? 'rest' : 'table')
     : (n.classList && n.classList.contains('anr-readout-section')) ? 'section'
       : 'rest';
 const hasCanvas = (card: any) => !!(card && card.querySelector && card.querySelector('canvas'));
@@ -281,35 +286,8 @@ function mergePanels(aBlocks: any[], bBlocks: any[], mount: HTMLDivElement) {
 // more" button that the merge can't carry across. Compute it for both files and
 // append the rows straight into whichever merged table holds the SHA-256 row - the
 // Integrity card for most formats, but e.g. a proprietary format's main metadata
-// table otherwise (an APK has no separate Integrity card).
-// Over the 50 MB limit the single-file page uses, the cryptographic hashes (MD5/
-// SHA-1/SHA-512, each a full-file digest) stay deferred like SHA-256 itself - but
-// CRC-32 is a single cheap streaming pass, so it is always computed automatically,
-// even for large files.
-const HASH_AUTO_LIMIT = 50 * 1024 * 1024;
-const CRC_DESC = 'CRC-32 is a fast, non-cryptographic checksum - the same one ZIP, PNG and gzip embed, and what SFV checksum files store. It reliably catches accidental corruption, but unlike the hashes below it is not collision-resistant, so it is not proof against deliberate tampering.';
-// Streaming CRC-32: read in SCAN_SMALL slices and carry the register across
-// them, so a multi-GB file never has to be held whole (crc32Hex in util.js
-// takes one complete array). Yields between slices to keep the page live.
-let _cmpCrcTable: Uint32Array | null = null;
-async function crc32Of(file: File) {
-  if (!_cmpCrcTable) {
-    _cmpCrcTable = new Uint32Array(256);
-    for (let n = 0; n < 256; n++) {
-      let c = n;
-      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-      _cmpCrcTable[n] = c >>> 0;
-    }
-  }
-  const T = _cmpCrcTable;
-  let crc = 0xFFFFFFFF;
-  for (let off = 0; off < file.size; off += SCAN_SMALL) {
-    const bytes = new Uint8Array(await file.slice(off, off + SCAN_SMALL).arrayBuffer());
-    for (let i = 0; i < bytes.length; i++) crc = (crc >>> 8) ^ T[(crc ^ bytes[i]) & 0xFF];
-    await new Promise((r) => setTimeout(r, 0));
-  }
-  return ((crc ^ 0xFFFFFFFF) >>> 0).toString(16).padStart(8, '0');
-}
+// table otherwise (an APK has no separate Integrity card). Like the SHA-256 above
+// it, this runs at any size: extraHashRows streams a large file through a worker.
 async function appendHashExtras(mergedRoot: HTMLDivElement, fileA: File, fileB: File, shaMatch: Promise<any>) {
   let table = null, shaRow = null;
   for (const t of mergedRoot.querySelectorAll<HTMLTableElement>('table.anr-readout.anr-cmp')) {
@@ -325,22 +303,14 @@ async function appendHashExtras(mergedRoot: HTMLDivElement, fileA: File, fileB: 
   // can be wrong (identical files mis-tagged as differing, or vice versa). Override
   // it with the authoritative comparison once it resolves, so "Show differences"
   // fades a matching SHA-256 row and keeps a genuinely differing one lit.
-  if (shaRow && shaMatch) {
+  if (shaRow) {
     shaMatch.then((m: string) => {
       if (m === 'match') shaRow.classList.remove('is-diff');
       else if (m === 'differ') shaRow.classList.add('is-diff');
     });
   }
-  const heavyOk = fileA.size <= HASH_AUTO_LIMIT && fileB.size <= HASH_AUTO_LIMIT;
   try {
-    let ra, rb;
-    if (heavyOk) {
-      [ra, rb] = await Promise.all([extraHashRows(fileA), extraHashRows(fileB)]);
-    } else {
-      // At least one file is over the limit: CRC-32 only.
-      const [ca, cb] = await Promise.all([crc32Of(fileA), crc32Of(fileB)]);
-      ra = [['CRC-32', ca, CRC_DESC]]; rb = [['CRC-32', cb]];
-    }
+    const [ra, rb] = await Promise.all([extraHashRows(fileA), extraHashRows(fileB)]);
     const bMap = new Map<string, string>(rb.map(([label, hex]) => [label, hex]));
     for (const [label, hex] of ra) {
       const bHex = bMap.has(label) ? bMap.get(label) : null;
@@ -368,11 +338,12 @@ async function appendFuzzyRows(table: HTMLTableElement, fileA: File, fileB: File
   try {
     const { ssdeepFile, ssdeepCompare } = await import('../lib/ssdeep.js');
     const [ha, hb] = await Promise.all([ssdeepFile(fileA, FUZZY_HASH_MAX), ssdeepFile(fileB, FUZZY_HASH_MAX)]);
-    const cell = (h: string|null) => h == null ? el('td', { class: 'anr-cmp-absent' }, 'too large') : el('td', {}, h);
+    const cell = (h: string|null, file: File) => h == null
+      ? el('td', { class: 'anr-cmp-absent' }, file.size > FUZZY_HASH_MAX ? 'too large' : 'unavailable') : el('td', {}, h);
     const hashRow = el('tr', ha && hb && ha !== hb ? { class: 'is-diff' } : {});
     hashRow.appendChild(el('th', { title: FUZZY_HELP }, 'Fuzzy hash'));
-    hashRow.appendChild(cell(ha));
-    hashRow.appendChild(cell(hb));
+    hashRow.appendChild(cell(ha, fileA));
+    hashRow.appendChild(cell(hb, fileB));
     table.appendChild(hashRow);
     if (!ha || !hb) return;
 
@@ -420,9 +391,16 @@ function buildSection(num: ElChild | ElChild[], title: ElChild | ElChild[]) {
   return { el: el('section', { class: 'anr-cmp-section' }, [head, body]), body };
 }
 
-export async function renderCompare(fileA: File, fileB: File, resultsEl: HTMLElement, deps: any = {}) {
-  const classify = deps.classify || (() => ({ kind: 'unknown', sniffedExt: null }));
-  const routes = deps.routes || {};
+/** The parts of the main pipeline app.js hands over. */
+interface CompareDeps {
+  classify: (file: File) => Promise<{ kind: string; sniffedExt: string | null }>;
+  routes: Record<string, any>;
+  ensureExifr: () => Promise<any>;
+  renderExtras: (file: File, resultsEl: HTMLElement, kind: any) => Promise<any>;
+}
+
+export async function renderCompare(fileA: File, fileB: File, resultsEl: HTMLElement, deps: CompareDeps) {
+  const { classify, routes } = deps;
 
   // One AbortSignal per comparison, handed to the media renderers ({ signal }):
   // loading a new pair aborts the previous one, so its inline object URLs and
@@ -440,11 +418,8 @@ export async function renderCompare(fileA: File, fileB: File, resultsEl: HTMLEle
   // for the type strip, the renderer routing, and the section bucketing below.
   // `classify` gives { kind, sniffedExt }: the extension read from the bytes, for
   // a file with none, which the proprietary/comic renderers need to name it.
-  const [resA, resB] = await Promise.all([
-    Promise.resolve(classify(fileA)),
-    Promise.resolve(classify(fileB)),
-  ]);
-  const kindA: string = resA.kind, kindB: string = resB.kind;
+  const [resA, resB] = await Promise.all([classify(fileA), classify(fileB)]);
+  const kindA = resA.kind, kindB = resB.kind;
 
   // Identity strip (finalised once the hashes resolve, independent of the renders).
   const strip = el('div', { class: 'anr-info anr-cmp-strip' }, stripText(fileA, fileB, kindA, kindB, 'pending'));
@@ -494,14 +469,10 @@ export async function renderCompare(fileA: File, fileB: File, resultsEl: HTMLEle
 
   async function renderInto(file: File, staging: HTMLDivElement, kind: string, sniffedExt: string | null) {
     const route = routes[kind] || routes.unknown;
-    if (!route || typeof route.render !== 'function') {
-      staging.appendChild(errorCard('No analyser is available for this file type.'));
-      return;
-    }
     // Photo/video metadata (EXIF/IPTC/XMP/GPS) comes from the global exifr, which
     // the normal pipeline loads before rendering. Without this, exifr is undefined
     // and every metadata-derived card (Metadata, AI detection, GPS) silently drops.
-    if ((kind === 'photo' || kind === 'video') && typeof deps.ensureExifr === 'function') {
+    if (kind === 'photo' || kind === 'video') {
       try { await deps.ensureExifr(); } catch (_) {}
     }
     // Media renderers get { inline: true } (isolated DOM targets) plus
@@ -519,9 +490,7 @@ export async function renderCompare(fileA: File, fileB: File, resultsEl: HTMLEle
     // The same forensic + browse-as-archive extras the normal single-file pipeline
     // appends around the core renderer (e.g. an APK's full file tree), so compare
     // matches its depth. Best-effort; never blocks the merge on a failure.
-    if (typeof deps.renderExtras === 'function') {
-      try { await deps.renderExtras(file, staging, kind); } catch (_) {}
-    }
+    try { await deps.renderExtras(file, staging, kind); } catch (_) {}
   }
 
   // Sequentially: keeps the video render context (see video.js) correct, and the

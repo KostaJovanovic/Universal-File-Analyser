@@ -5,7 +5,7 @@
    produce a list of items and hand them here to be laid out identically: every
    image on a transparency checkerboard, largest/first in order, with its size,
    format and byte count, and a per-image download. Pure DOM; no decoding here. */
-import { el, fmtBytes, h3help } from '../core/util.js';
+import { el, fmtBytes, h3help, blobImg } from '../core/util.js';
 // How each EXIF orientation value reads in plain words, for the caption under a
 // thumbnail we had to turn round. 1 (already upright) is deliberately absent.
 const ORIENT_LABEL = {
@@ -78,15 +78,20 @@ function orientImage(imgEl, orientation, signal) {
         catch (_) { /* leave it as stored */ }
     }, { once: true }); // fires on the original bytes only, not on the repaint
 }
-// items: [{
-//   width?, height?,        // shown if known; otherwise filled from the loaded <img>
-//   label,                  // format/tech label, e.g. 'PNG', '32-bit BMP', 'JPEG'
-//   bytes?,                 // source byte size for the hint line
-//   viewBlob,               // a Blob the browser CAN render (img src)
-//   downloadBlob?,          // ready-to-save Blob; if absent the rendered <img> is
-//                           // rasterised to PNG on demand
-//   downloadName,           // file name for the download
-// }]
+// The single picture a document saves of itself, as a card with a hop into the
+// photo analysis.
+export function previewCard(bytes, mime, heading, fileName) {
+    const card = el('div', { class: 'anr-card' });
+    card.appendChild(el('h3', {}, heading));
+    card.appendChild(blobImg(new Blob([bytes], { type: mime }), { alt: 'Embedded preview', class: 'anr-iwork-preview' }));
+    const analyse = el('button', { type: 'button', class: 'anr-btn' }, 'Analyse this image');
+    analyse.addEventListener('click', () => {
+        if (window._anrHandleFile)
+            window._anrHandleFile(new File([bytes], fileName, { type: mime }), { nested: true });
+    });
+    card.appendChild(analyse);
+    return card;
+}
 // resultsEl + sourceFile (optional): when given, each image also gets an "Analyse"
 // button that re-runs the full photo analysis on that extracted picture, rendered
 // into resultsEl (the same container this card lives in - the drill-in replaces the
@@ -198,8 +203,6 @@ export function buildEmbeddedImagesCard({ title, hint, help, items, signal, resu
             }, 'Analyse');
             an.addEventListener('click', async () => {
                 const src = it.downloadBlob || it.viewBlob;
-                if (!src)
-                    return;
                 const name = it.downloadName || 'image.png';
                 const f = new File([src], name, { type: src.type || 'image/png' });
                 const dims = (it.width && it.height) ? ' (' + it.width + ' × ' + it.height + ')' : '';

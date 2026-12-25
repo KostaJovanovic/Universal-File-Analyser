@@ -2,6 +2,7 @@
    Pure-computation routines over decoded sample buffers: level stats,
    spectral centroid, LUFS loudness, pitch (YIN), tempo, and stereo metrics.
    No DOM, no Web Audio - just arrays in, numbers out. */
+import { fft } from './spectrogram.js';
 export function computeStats(samples) {
     let peak = 0, sumSq = 0, clipped = 0;
     for (let i = 0; i < samples.length; i++) {
@@ -17,65 +18,19 @@ export function computeStats(samples) {
     const rmsDb = 20 * Math.log10(rms + 1e-12);
     return { peak, rms, peakDb, rmsDb, clipped };
 }
-// Precomputed twiddle factors and Hann window, cached per FFT size.
-//
-// The butterfly loops below used to compute `Math.cos(-PI*j/s)` and the matching
-// sin on every single butterfly, and rebuild the Hann window on every frame -
-// two transcendental calls per butterfly, which dominated the cost of both
-// whole-file passes in this file (and they run over every sample of the track).
-// The values only depend on the FFT size, so they are built once and reused.
-// Results are bit-identical: same angles, same order, just looked up.
-//
-// The butterflies are an iterative decimation-in-time FFT, which needs its input
-// in bit-reversed order; `rev` is that permutation, applied by bitReverse()
-// before each transform. (Without it the bins came out scrambled, so the
-// centroid and the onset flux were computed over the wrong frequencies.)
-const _fftCache = new Map();
-function bitReverse(re, im, rev) {
-    for (let i = 0; i < rev.length; i++) {
-        const j = rev[i];
-        if (i < j) {
-            const tr = re[i];
-            re[i] = re[j];
-            re[j] = tr;
-            const ti = im[i];
-            im[i] = im[j];
-            im[j] = ti;
-        }
-    }
-}
-function fftTables(N) {
-    let t = _fftCache.get(N);
-    if (t)
-        return t;
-    const half = N >> 1;
-    const rev = new Uint32Array(N);
-    const bits = Math.round(Math.log2(N));
-    for (let i = 0; i < N; i++) {
-        let r = 0;
-        for (let b = 0; b < bits; b++)
-            r |= ((i >> b) & 1) << (bits - 1 - b);
-        rev[i] = r;
-    }
-    const cosT = new Float64Array(half), sinT = new Float64Array(half);
-    for (let k = 0; k < half; k++) {
-        const a = -Math.PI * k / half;
-        cosT[k] = Math.cos(a);
-        sinT[k] = Math.sin(a);
-    }
+// Periodic Hann window (the ones in spectrogram.js are symmetric).
+function periodicHann(N) {
     const win = new Float64Array(N);
     for (let i = 0; i < N; i++)
         win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N);
-    t = { cosT, sinT, win, half, rev };
-    _fftCache.set(N, t);
-    return t;
+    return win;
 }
 export async function computeCentroid(samples, sampleRate, tick) {
     const N = 4096;
     const frames = Math.floor(samples.length / N);
     if (frames === 0)
         return null;
-    const { cosT, sinT, win, half, rev } = fftTables(N);
+    const half = N >> 1, win = periodicHann(N);
     // Reused across frames - this allocated two Float32Arrays per frame before,
     // which on a long track meant thousands of throwaway buffers.
     const re = new Float32Array(N), im = new Float32Array(N);
@@ -88,22 +43,7 @@ export async function computeCentroid(samples, sampleRate, tick) {
             re[i] = samples[off + i] * win[i];
             im[i] = 0;
         }
-        bitReverse(re, im, rev);
-        for (let s = 1; s < N; s <<= 1) {
-            const step = half / s;
-            for (let k = 0; k < N; k += s << 1) {
-                for (let j = 0; j < s; j++) {
-                    const idx = j * step;
-                    const wr = cosT[idx], wi = sinT[idx];
-                    const tr = re[k + j + s] * wr - im[k + j + s] * wi;
-                    const ti = re[k + j + s] * wi + im[k + j + s] * wr;
-                    re[k + j + s] = re[k + j] - tr;
-                    im[k + j + s] = im[k + j] - ti;
-                    re[k + j] += tr;
-                    im[k + j] += ti;
-                }
-            }
-        }
+        fft(re, im);
         let num = 0, den = 0;
         for (let i = 0; i < half; i++) {
             const mag = Math.sqrt(re[i] * re[i] + im[i] * im[i]);
@@ -205,7 +145,7 @@ export async function detectBPM(samples, sampleRate, tick) {
     // held live, for a calculation that only ever looks at the previous frame. Two
     // rolling buffers do the same job, and the FFT scratch buffers are reused
     // instead of reallocated per frame.
-    const { cosT, sinT, win, rev } = fftTables(N);
+    const win = periodicHann(N);
     const re = new Float32Array(N), im = new Float32Array(N);
     let prevMag = new Float32Array(halfN), curMag = new Float32Array(halfN);
     const flux = new Float32Array(numFrames);
@@ -218,23 +158,7 @@ export async function detectBPM(samples, sampleRate, tick) {
             re[i] = samples[off + i] * win[i];
             im[i] = 0;
         }
-        bitReverse(re, im, rev);
-        // In-place radix-2 FFT (same pattern as computeCentroid)
-        for (let s = 1; s < N; s <<= 1) {
-            const step = halfN / s;
-            for (let k = 0; k < N; k += s << 1) {
-                for (let j = 0; j < s; j++) {
-                    const idx = j * step;
-                    const wr = cosT[idx], wi = sinT[idx];
-                    const tr = re[k + j + s] * wr - im[k + j + s] * wi;
-                    const ti = re[k + j + s] * wi + im[k + j + s] * wr;
-                    re[k + j + s] = re[k + j] - tr;
-                    im[k + j + s] = im[k + j] - ti;
-                    re[k + j] += tr;
-                    im[k + j] += ti;
-                }
-            }
-        }
+        fft(re, im);
         for (let i = 0; i < halfN; i++)
             curMag[i] = Math.sqrt(re[i] * re[i] + im[i] * im[i]);
         if (f > 0) {

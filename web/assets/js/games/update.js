@@ -72,6 +72,7 @@ export function update(dt) {
             g.weapon = 'normal';
             g.weaponTimer = 0;
             g.homingLeft = 0;
+            g.fireCd = 0;
         }
     }
     if (g.shield > 0 && !g.sbInfinite)
@@ -421,7 +422,7 @@ export function update(dt) {
     updateUfos(wdt); // move/fade the roaming UFOs and check their lethal contact (slowed under Time Warp)
     updateMissiles(dt); // home + detonate any homing missiles in flight (player asset - real time)
     updateDrones(dt); // move/fire the drone wingmen and check their contacts (player asset - real time)
-    updateBoss(wdt); // move the boss, check its lethal contact, handle its death (slowed under Time Warp)
+    updateBoss(g.boss && g.boss.dying ? dt : wdt); // move the boss, check its lethal contact, handle its death (slowed under Time Warp, except the death cinematic)
     updateSingularities(dt); // black holes drag asteroids/UFOs into their core and crush them
     // Asteroid -> ship. With the ram up the ship is unharmed and smashes head-on hits;
     // otherwise a hit costs a life (skipped while dead, immune, shielded, or in grace).
@@ -454,7 +455,7 @@ export function update(dt) {
 }
 // Singularity black holes: each drags nearby asteroids and reward UFOs toward its core and
 // crushes whatever reaches it, and lightly chips a boss's vulnerable nodes (floored at 1 hp,
-// like the nuke, so it can never land the killing blow). The ship is unaffected.
+// like the nuke, so it can never land the killing blow). It tugs at the ship but never harms it.
 function updateSingularities(dt) {
     const S = g.S, sings = g.singularities;
     if (!sings.length)

@@ -12,8 +12,8 @@
  *    on a custom scheme is extra machinery for nothing, so `/about.html` is
  *    served directly. Every in-app link uses the clean form anyway.
  *  - `/api/*` is not mocked here. It is proxied to the live site from the main
- *    process (see main.mjs), because `API_ORIGIN` in src/core/util.ts is ''
- *    (same origin) and the Worker sets no CORS headers. Any method, HEAD
+ *    process (see main.mjs), because the app calls /api/* on its own origin
+ *    and the Worker sets no CORS headers. Any method, HEAD
  *    included, so no /api request ever falls through to the 404 page.
  *  - `/samples/*` files missing from disk come back as `{ remote }` and are
  *    downloaded from the live site when opened: the package leaves them out.

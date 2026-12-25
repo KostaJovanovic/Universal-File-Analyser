@@ -4,7 +4,7 @@
 
    Edit this file (and, for proprietary formats that need header parsing,
    proprietary.js) when adding a new file type. Everything else updates itself:
-     - classifyFile() in app.js reads the *_EXTS sets below to route a drop
+     - classifyFile() in classify.js reads the *_EXTS sets below to route a drop
      - photo.js reads HEIC_EXTS / RAW_EXTS to decide on conversion
      - the format overlay on index.html is generated from FULL_ANALYSIS +
        IDENTIFICATION via renderFmtOverlay()
@@ -62,7 +62,7 @@
    renderer would otherwise get the file, and by tools/prerender-format-pages.mjs
    which renders one /formats/<ext> page with a section per variant.
 
-   Field reference for a catalog row { label, exts, tags, desc, note?, depth? }:
+   Field reference for a catalog row { label, exts, tags, desc, depth? }:
      label - category name (first column). A NEW label must also be mapped in
              CAT_OF below to a CATEGORIES key, or it silently falls back to
              'system'.
@@ -74,8 +74,6 @@
              generated /formats/<ext> page, so name the software and say what
              Analyser actually does. Site writing convention applies - British
              spelling, no em-dashes, spaced hyphen as the separator.
-     note  - optional prose shown instead of the ext list on the about page,
-             where a bare list undersells the feature (e.g. PDF)
      depth - 'partial' marks a format that is read but not fully
 
    Changing a `desc` changes a live public page: the /formats hub, the
@@ -126,12 +124,7 @@ export const ARCHIVE_EXTS = new Set([
     'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'zst', 'tgz'
 ]);
 // ---------- display catalog (overlay + about page) ----------
-// Each row: { label, exts, tags, note? }
-//   label - category name shown in the first column
-//   exts  - space-separated extension list (curated casing) for display/search
-//   tags  - extra search keywords (software/brand names, synonyms)
-//   note  - optional prose shown instead of the ext list on the about page
-//           (used where a plain extension list undersells what we do, e.g. PDF)
+// Row fields: see the header.
 export const FULL_ANALYSIS = [
     { label: 'Photo', exts: 'JPG JPEG JIF JFIF PNG GIF WebP HEIC HEIF BMP TIFF AVIF JXL ICO MPO THM', tags: 'image picture photograph camera apple google pixel samsung iphone screenshot live photo motion photo ultra hdr gain map computational heic heif thm thumbnail movie video clip preview icon favicon cursor multi page stereo 3d mpo embedded images', desc: 'View EXIF, GPS, camera settings, histograms, dominant colours, OCR text, and AI-generation markers in JPG, PNG, HEIC, WebP, GIF, BMP, TIFF, AVIF and JPEG XL images. Detects computational-photo wrappers (Apple Live Photo, Google and Samsung Motion Photo, Ultra HDR gain maps), opens THM movie-thumbnail files, and extracts every embedded image from multi-image files - all sizes in an ICO, both halves of an MPO stereo pair, and every page of a multi-page TIFF.' },
     { label: 'RAW photo', exts: 'RAW ARW CR2 CR3 NEF DNG RAF RW2 ORF PEF SR2 SRW X3F 3FR IIQ MRW NRW RWL CRW GPR FFF MEF MOS KDC DCR DCS ERF SRF', tags: 'raw camera sensor negative undeveloped demosaic bayer cfa x-trans xtrans foveon proraw shutter count actuations actuation sony nikon canon fujifilm fuji olympus om system pentax sigma panasonic lumix leica hasselblad phase one mamiya leaf kodak gopro epson minolta', desc: 'Open camera RAW files from Sony (ARW), Canon (CR2, CR3, CRW), Nikon (NEF, NRW), Fujifilm X-Trans (RAF), Sigma Foveon (X3F), Olympus (ORF), Panasonic (RW2), Pentax (PEF), Adobe DNG and many more. Reads full EXIF and lens data, the true sensor resolution, GPS and histograms, recovers the Sony and Nikon shutter actuation count, and develops the RAW - decoding the sensor to a full-resolution image, or extracting the embedded preview when a true demosaic is not available.' },
@@ -274,7 +267,7 @@ export const IDENTIFICATION = [...IDENTIFICATION_CORE, ...IDENTIFICATION_EXTENDE
 //   detect  - OPTIONAL machine rule for detectVariant(): the FIRST variant whose
 //             rule matches wins; a variant with { default: true } is the fallback.
 //               { magic: 'xar!' }            ASCII string at offset 0
-//               { hex: '35 00 02 00' }       byte sequence at offset 0
+//               { hex: '35 00 02 00' }       byte sequence at offset 0 (or a list of them)
 //               { hexAt: [0x100, '53 45 47 41'] }  byte sequence at an offset
 //               { textStarts: '-----BEGIN' } trimmed text begins with (case-insens.)
 //               { textIncludes: ['LUT_3D_SIZE','LUT_1D_SIZE'] }  any substring present
@@ -373,7 +366,7 @@ export const EXT_VARIANTS = {
     nc: {
         summary: 'The .nc extension is used by CNC G-code programs and NetCDF scientific datasets.',
         variants: [
-            { name: 'NetCDF dataset', desc: 'A Unidata NetCDF dataset - self-describing array data for climate, ocean and geoscience work. Analyser identifies it and reads its dimensions and variables.', tell: 'NetCDF is binary, beginning with the magic CDF (classic) or the HDF5 signature (NetCDF-4).', detect: { magic: 'CDF' } },
+            { name: 'NetCDF dataset', desc: 'A Unidata NetCDF dataset - self-describing array data for climate, ocean and geoscience work. Analyser identifies it and reads its dimensions and variables.', tell: 'NetCDF is binary, beginning with the magic CDF (classic) or the HDF5 signature (NetCDF-4).', detect: { magic: 'CDF', hex: '89 48 44 46 0D 0A 1A 0A' } },
             { name: 'CNC G-code', desc: 'A CNC G-code program - toolpath commands for a mill, lathe, router or laser. Analyser reconstructs and visualises the toolpath and reads the CAM tool and dimensions.', tell: 'G-code is text full of G and M commands.', detect: { default: true } },
         ],
     },
@@ -387,7 +380,7 @@ export const EXT_VARIANTS = {
     obj: {
         summary: 'The .obj extension is shared by Wavefront 3D models and compiled object files.',
         variants: [
-            { name: 'Compiled object file', desc: 'A compiled object file - relocatable machine code emitted by a C/C++ compiler (COFF on Windows, ELF on Unix) and linked into an executable. Analyser identifies it from its header.', tell: 'An object file is binary - ELF starts with 7F E L F, COFF with a machine-type word.', detect: { hex: '7F 45 4C 46' } },
+            { name: 'Compiled object file', desc: 'A compiled object file - relocatable machine code emitted by a C/C++ compiler (COFF on Windows, ELF on Unix) and linked into an executable. Analyser identifies it from its header.', tell: 'An object file is binary - ELF starts with 7F E L F, COFF with a machine-type word.', detect: { hex: ['7F 45 4C 46', '64 86', '4C 01', '64 AA', '00 00 FF FF'] } },
             { name: 'Wavefront 3D model', desc: 'A Wavefront OBJ 3D model - text geometry (vertices, faces, normals) usually paired with a .mtl material library. Analyser opens it in the interactive WebGL 3D viewer.', tell: 'A Wavefront model is text starting with v, vn or f lines.', detect: { default: true } },
         ],
     },
@@ -574,7 +567,7 @@ export function detectVariant(ext, bytes, text, opts) {
         }
         if (d.magic && asc(0, d.magic.length) === d.magic)
             return v.name;
-        if (d.hex && hexAt(0, d.hex))
+        if (d.hex && [].concat(d.hex).some((h) => hexAt(0, h)))
             return v.name;
         if (d.hexAt && hexAt(d.hexAt[0], d.hexAt[1]))
             return v.name;
@@ -610,22 +603,24 @@ export const CATEGORIES = [
     { key: 'security', label: 'Email & security' },
     { key: 'system', label: 'System & disk' },
 ];
-// label -> category key. Every catalog row label must appear here (verified at
-// load by an assertion in dev; unmapped rows fall back to 'system').
+// label -> category key. Every catalog row label must appear here: an unmapped row
+// silently lands under 'system'.
 const CAT_OF = {
     // Images
     'Photo': 'images', 'RAW photo': 'images', 'Images (more)': 'images', 'RAW sidecars / cinema': 'images', 'XMP sidecar': 'images',
     // Design
+    'GIMP': 'design', 'Pixel art': 'design', 'Sketch': 'design',
     'Adobe': 'design', 'Design': 'design', 'Raster art': 'design', 'Photoshop': 'design', 'Illustrator': 'design', 'Vector graphics': 'design',
     'After Effects': 'video',
     'Premiere Pro': 'video',
     'DaVinci Resolve': 'video',
     'VEGAS Pro': 'video',
     'Gyro log': 'video',
-    'Unity': 'games',
+    'Unity': 'games', 'Terraria world': 'games',
     'Visual Studio solution': 'data',
     // Audio
     'Sound': 'audio', 'Audio (more)': 'audio', 'Surround audio': 'audio',
+    'Tracker music': 'audio', 'DAW project': 'audio',
     'Music production': 'audio', 'MIDI': 'audio', 'Lyrics': 'audio',
     // Video
     'Video': 'video', 'Video / streaming (more)': 'video', 'Video editing': 'video',
@@ -637,11 +632,12 @@ const CAT_OF = {
     // Data & code
     'Data': 'data', 'Web / code': 'data', 'Developer / data': 'data', 'Git objects': 'data',
     'Databases': 'data', 'Config': 'data', 'Logs': 'data', 'Notebooks & data': 'data', 'Access database': 'data',
+    'AI models': 'data',
     'Diagrams': 'threed', 'Text art': 'documents',
     // 3D / CAD / engineering
     '3D model': 'threed', 'Fusion 360': 'threed', 'SolidWorks': 'threed', '3D / printing': 'threed', 'CAD': 'threed', 'Altium (EDA)': 'threed', 'KiCad (EDA)': 'threed', 'IPC netlist (EDA)': 'threed',
     'CAD exchange': 'threed', '3D / CAD / point clouds (more)': 'threed',
-    'Engineering': 'threed', 'G-code': 'threed',
+    'Engineering': 'threed', 'G-code': 'threed', 'Molecules': 'threed', 'BIM / IFC': 'threed',
     'Science / medical / engineering': 'threed',
     // Archives
     'Archives': 'archives', 'Archives (packages)': 'archives',
@@ -716,16 +712,13 @@ export function categoryCounts() {
 // Total number of distinct extension tokens across the whole catalog. Used for
 // the "N supported formats" affordance in the UI. Tokens are compared
 // lower-cased so e.g. "JPG" and "jpg" count once.
-export function formatCount() {
-    const seen = new Set();
-    for (const r of [...FULL_ANALYSIS, ...IDENTIFICATION]) {
-        for (const t of r.exts.split(/\s+/)) {
-            if (t)
-                seen.add(t.toLowerCase());
-        }
-    }
-    return seen.size;
+export function formatCount() { return allExtSet().size; }
+// The distinct extensions of some catalog rows, lower-cased.
+function extSet(rows) {
+    return new Set(rows.flatMap((r) => r.exts.toLowerCase().split(/\s+/).filter(Boolean)));
 }
+let _allExtSet = null;
+function allExtSet() { return _allExtSet || (_allExtSet = extSet([...FULL_ANALYSIS, ...IDENTIFICATION])); }
 // ---------- renderers ----------
 const slugify = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 // Depth -> badge presentation. Shared by the overlay/about renderer (fmtItem)
@@ -743,16 +736,7 @@ const DEPTH_BADGE = {
 // same full-wins rule tools/prerender-format-pages.mjs uses, so the popup/about
 // links can never point at a page that was not generated.
 let _fullExtSet = null;
-function fullExtSet() {
-    if (_fullExtSet)
-        return _fullExtSet;
-    _fullExtSet = new Set();
-    for (const r of FULL_ANALYSIS)
-        for (const t of r.exts.split(/\s+/))
-            if (t)
-                _fullExtSet.add(t.toLowerCase());
-    return _fullExtSet;
-}
+function fullExtSet() { return _fullExtSet || (_fullExtSet = extSet(FULL_ANALYSIS)); }
 export function formatPageHref(ext) {
     const k = ext.toLowerCase();
     return fullExtSet().has(k) ? `/formats/${k}` : `/formats/id/${k}`;
@@ -761,18 +745,7 @@ export function formatPageHref(ext) {
 // landing page exists for it (the generator writes one per catalog extension).
 // Guards callers from linking formatPageHref() of an uncatalogued extension,
 // which would 404.
-let _allExtSet = null;
-export function hasFormatPage(ext) {
-    if (!_allExtSet) {
-        _allExtSet = new Set();
-        for (const r of [...FULL_ANALYSIS, ...IDENTIFICATION]) {
-            for (const t of r.exts.split(/\s+/))
-                if (t)
-                    _allExtSet.add(t.toLowerCase());
-        }
-    }
-    return _allExtSet.has((ext || '').toLowerCase());
-}
+export function hasFormatPage(ext) { return allExtSet().has((ext || '').toLowerCase()); }
 // Shared collapsible row used by BOTH the overlay (#fmtBody) and the about page
 // (#aboutFormats). Each format is a native <details class="fmt-item"> whose
 // <summary> shows the label + extension list and whose body reveals the
@@ -782,11 +755,9 @@ export function hasFormatPage(ext) {
 //                  and id="ext-<ext>" on each extension span so #fmt-… / #ext-…
 //                  deep-links resolve and the desc text stays indexable in the
 //                  DOM even while collapsed.
-function fmtItem(r, opts = {}) {
+function fmtItem(r, cat, opts) {
     const extNodes = [];
-    r.exts.split(/\s+/).forEach((t) => {
-        if (!t)
-            return;
+    r.exts.forEach((t) => {
         if (extNodes.length)
             extNodes.push(' ');
         // Each extension links to its own /formats/<ext> landing page. navigate.js
@@ -813,12 +784,12 @@ function fmtItem(r, opts = {}) {
         ]),
         badge,
     ]);
-    const detailsAttrs = { class: 'fmt-item', 'data-tags': r.tags || '', 'data-cat': r.cat || '' };
+    const detailsAttrs = { class: 'fmt-item', 'data-tags': r.tags, 'data-cat': cat };
     if (opts.anchors)
-        detailsAttrs.id = 'fmt-' + slugify(r.label);
+        detailsAttrs.id = 'fmt-' + r.slug;
     return el('details', detailsAttrs, [
         summary,
-        el('div', { class: 'fmt-item-desc' }, r.desc || '')
+        el('div', { class: 'fmt-item-desc' }, r.desc)
     ]);
 }
 // Render the catalog grouped by domain category into a container. Each category
@@ -826,24 +797,19 @@ function fmtItem(r, opts = {}) {
 // carries data-cat so the overlay's chip filter can show/hide whole categories.
 function renderFmtItems(container, opts) {
     container.innerHTML = '';
-    const rows = allRows();
-    const counts = categoryCounts();
-    for (const c of CATEGORIES) {
-        const catRows = rows.filter((r) => r.cat === c.key);
-        if (!catRows.length)
-            continue;
+    for (const c of catalogGrouped()) {
         const head = el('p', { class: 'fmt-section-label', 'data-cat-head': c.key }, c.label);
-        head.appendChild(el('span', { class: 'fmt-section-note' }, (counts[c.key] || 0) + ' formats'));
+        head.appendChild(el('span', { class: 'fmt-section-note' }, c.count + ' formats'));
         container.appendChild(head);
         const list = el('div', { class: 'fmt-list', 'data-cat-list': c.key });
-        for (const r of catRows)
-            list.appendChild(fmtItem(r, opts));
+        for (const r of c.rows)
+            list.appendChild(fmtItem(r, c.key, opts));
         container.appendChild(list);
     }
 }
 // Format help overlay on index.html / about.html. Each format is a collapsible
 // dropdown; the description is hidden until the user opens it. Items carry
-// data-tags so the search box in app.js can filter them.
+// data-tags so the search box in format-overlay.js can filter them.
 export function renderFmtOverlay(container) {
     if (!container)
         return;

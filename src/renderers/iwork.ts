@@ -123,7 +123,9 @@ export async function renderIwork(file: File, resultsEl: HTMLElement) {
       pcard.appendChild(blobImg(blob, { alt: 'Document preview', class: 'anr-iwork-preview' }));
       const analyse = el('button', { type: 'button', class: 'anr-btn' }, 'Analyse this image');
       analyse.addEventListener('click', () => {
-        if (window._anrHandleFile) window._anrHandleFile(new File([bytes as BlobPart], 'iwork-preview.' + e, { type: mime }), { nested: true });
+        if (!window._anrHandleFile) return;
+        if (window._anrPushNav) window._anrPushNav(file.name, () => { window._anrHandleFile!(file, { nested: true, restore: true }); });
+        window._anrHandleFile(new File([bytes as BlobPart], 'iwork-preview.' + e, { type: mime }), { nested: true });
       });
       pcard.appendChild(analyse);
       resultsEl.insertBefore(pcard, resultsEl.firstChild);

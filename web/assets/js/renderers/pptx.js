@@ -2,7 +2,7 @@
    Reads .pptx (Office Open XML presentation) and renders each slide as a card
    with its text (title + body) and any embedded images, in presentation order. */
 import { el, row, rowHelp, fmtBytes, integrityCard, errorCard, openOverlayBack, blobImg } from '../core/util.js';
-import { openZip } from './zip.js';
+import { openZip, resolveRel } from './zip.js';
 const EMU_PER_PX = 9525; // 914400 EMU/inch ÷ 96 px/inch
 // Open a slide full-size in a lightbox. The real slide element is MOVED into the
 // overlay (not cloned) so its embedded-image click handlers keep working, and a
@@ -117,18 +117,6 @@ function openSlideLightbox(start) {
 function parseXml(text) {
     return new DOMParser().parseFromString(text, 'application/xml');
 }
-function resolveRel(basePath, target) {
-    const dir = basePath.slice(0, basePath.lastIndexOf('/') + 1);
-    const combined = (dir + target).split('/');
-    const out = [];
-    for (const p of combined) {
-        if (p === '..')
-            out.pop();
-        else if (p !== '.' && p !== '')
-            out.push(p);
-    }
-    return out.join('/');
-}
 export async function renderPptx(file, resultsEl) {
     resultsEl.hidden = false;
     resultsEl.innerHTML = '';
@@ -236,7 +224,6 @@ export async function renderPptx(file, resultsEl) {
     const slidesGrid = el('div', { class: 'anr-pptx-grid' });
     slidesCard.appendChild(slidesGrid);
     resultsEl.insertBefore(slidesCard, resultsEl.firstChild);
-    const aspect = slideH / slideW;
     // Fill the grid with empty slide-shaped tiles first. Each slide's XML is read
     // and parsed one at a time below, so on a long deck the card would otherwise
     // sit empty and then grow a row at a time under everything already on screen;
@@ -267,6 +254,7 @@ export async function renderPptx(file, resultsEl) {
                 openSlideLightbox(slideBox);
             }
         });
+        let notesPath = '';
         if (xml) {
             const doc = parseXml(xml);
             // Shape text, separating title placeholders from body text.
@@ -296,33 +284,24 @@ export async function renderPptx(file, resultsEl) {
                 slideBox.appendChild(block);
             }
             // Outline entry (title, else first text on slide), plus hidden flag.
-            try {
-                outline.push({ num: i + 1, title: slideTitle || firstText || '(no text)', hidden: hiddenSlides.has(slidePath) });
-            }
-            catch (_) { /* ignore */ }
+            outline.push({ num: i + 1, title: slideTitle || firstText || '(no text)', hidden: hiddenSlides.has(slidePath) });
             // On-slide tables (a:tbl): report row/col counts.
-            try {
-                for (const tbl of doc.getElementsByTagName('a:tbl')) {
-                    const rows = tbl.getElementsByTagName('a:tr');
-                    let cols = 0;
-                    const grid = tbl.getElementsByTagName('a:gridCol');
-                    if (grid.length)
-                        cols = grid.length;
-                    else if (rows.length)
-                        cols = rows[0].getElementsByTagName('a:tc').length;
-                    tableReports.push({ num: i + 1, rows: rows.length, cols });
-                }
+            for (const tbl of doc.getElementsByTagName('a:tbl')) {
+                const rows = tbl.getElementsByTagName('a:tr');
+                let cols = 0;
+                const grid = tbl.getElementsByTagName('a:gridCol');
+                if (grid.length)
+                    cols = grid.length;
+                else if (rows.length)
+                    cols = rows[0].getElementsByTagName('a:tc').length;
+                tableReports.push({ num: i + 1, rows: rows.length, cols });
             }
-            catch (_) { /* ignore */ }
             // Hyperlinks (a:hlinkClick with a relationship id).
-            try {
-                for (const hl of doc.getElementsByTagName('a:hlinkClick')) {
-                    const rid = hl.getAttribute('r:id') || hl.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
-                    if (rid)
-                        totalHyperlinks++;
-                }
+            for (const hl of doc.getElementsByTagName('a:hlinkClick')) {
+                const rid = hl.getAttribute('r:id') || hl.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+                if (rid)
+                    totalHyperlinks++;
             }
-            catch (_) { /* ignore */ }
             // Mark hidden slides visually.
             if (hiddenSlides.has(slidePath)) {
                 slideBox.appendChild(el('div', { class: 'anr-pptx-num', style: 'left:auto;right:6px;background:var(--accent);' }, 'Hidden'));
@@ -338,6 +317,9 @@ export async function renderPptx(file, resultsEl) {
                     // point off-document - the same signal docx/xlsx flag.
                     const type = r.getAttribute('Type') || '';
                     const target = r.getAttribute('Target') || '';
+                    // The notes part's own number says nothing about which slide it belongs to.
+                    if (/\/notesSlide$/.test(type))
+                        notesPath = resolveRel(slidePath, target);
                     const isExt = (r.getAttribute('TargetMode') || '') === 'External';
                     // Only collect http/https/mailto targets. A relationship can carry
                     // TargetMode="External" with a javascript:/data: scheme, which would
@@ -363,8 +345,11 @@ export async function renderPptx(file, resultsEl) {
                                 e.stopPropagation();
                                 if (slideBox._anrLightboxClose)
                                     slideBox._anrLightboxClose(); // close the lightbox first
-                                if (window._anrHandleFile)
-                                    window._anrHandleFile(new File([bytes], 'slide-image.' + ext, { type: mime }), { nested: true });
+                                if (!window._anrHandleFile)
+                                    return;
+                                if (window._anrPushNav)
+                                    window._anrPushNav(file.name, () => { window._anrHandleFile(file, { nested: true, restore: true }); });
+                                window._anrHandleFile(new File([bytes], 'slide-image.' + ext, { type: mime }), { nested: true });
                             });
                             slideBox.appendChild(img);
                         }
@@ -373,8 +358,7 @@ export async function renderPptx(file, resultsEl) {
             }
         }
         // Speaker notes
-        const notesPath = slidePath.replace(/slides\/(slide\d+)\.xml$/, 'notesSlides/notesSlide' + (i + 1) + '.xml');
-        if (zip.has(notesPath)) {
+        if (notesPath && zip.has(notesPath)) {
             const notes = parseXml(await zip.text(notesPath));
             let noteText = '';
             for (const t of notes.getElementsByTagName('a:t'))

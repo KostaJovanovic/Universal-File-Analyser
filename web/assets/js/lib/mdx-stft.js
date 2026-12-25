@@ -187,7 +187,7 @@ export function makeStftEngine(nFft, hop) {
             }
         }
         // These arrays belong to the engine and are valid until its next stft call.
-        return { re: stftRe, im: stftIm, frames, bins: nBins };
+        return { re: stftRe, im: stftIm, frames };
     }
     function istft(re, im, frames, length) {
         const outLen = length + 2 * pad;
@@ -226,6 +226,6 @@ export function makeStftEngine(nFft, hop) {
         // This array belongs to the engine and is valid until its next istft call.
         return istftSignal;
     }
-    return { stft, istft, nBins, nFft, hop, window };
+    return { stft, istft, nBins };
 }
 //# sourceMappingURL=mdx-stft.js.map

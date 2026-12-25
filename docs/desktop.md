@@ -215,8 +215,7 @@ the extension. Chromium refuses a module script unless `.mjs` carries
 
 ## The stats API
 
-`API_ORIGIN` in `src/core/util.ts` is `''` (same origin) and the Worker sets no
-CORS headers, so a fetch from `analyser://app` straight to the live site would
+The app calls `/api/*` on its own origin and the Worker sets no CORS headers, so a fetch from `analyser://app` straight to the live site would
 fail. The main process forwards `/api/*` to `https://analyser.valjdakosta.com`
 with `net.fetch()`, where CORS does not apply.
 

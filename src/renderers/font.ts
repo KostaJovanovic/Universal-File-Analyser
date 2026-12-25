@@ -13,19 +13,24 @@
      both the live specimen and the glyph outlines work per font, with a picker to
      switch between them. */
 
-import { el, row, rowHelp, h3help, fmtBytes, errorCard, tooLargeCard, loadScript } from '../core/util.js';
+import { el, row, rowHelp, h3help, fileExt, fmtBytes, errorCard, tooLargeCard, loadScript } from '../core/util.js';
 import { WALL_PARSE } from '../core/limits.js';
 
 const OPENTYPE_URL = 'assets/vendor/opentype/opentype.min.js';
 let _faceSeq = 0;
 // FontFaces added to document.fonts are global and outlive resultsEl.innerHTML=''
 // - each analysed font (and every collection-member switch) would otherwise
-// accumulate one more live face forever. Track them and drop the previous
-// render's set when a new font is analysed.
-const _addedFaces = new Set<FontFace>();
-function clearAddedFaces() {
-  for (const f of _addedFaces) { try { document.fonts.delete(f); } catch (_) {} }
-  _addedFaces.clear();
+// accumulate one more live face forever. Tracked per results element and dropped
+// when a new font renders into it or it has left the page: /compare shows two
+// fonts at once, and B must not take A's typeface away.
+const _fontRenders: { el: HTMLElement; faces: Set<FontFace> }[] = [];
+function clearAddedFaces(resultsEl: HTMLElement) {
+  for (let i = _fontRenders.length - 1; i >= 0; i--) {
+    const r = _fontRenders[i];
+    if (r.el !== resultsEl && r.el.isConnected) continue;
+    _fontRenders.splice(i, 1);
+    for (const f of r.faces) { try { document.fonts.delete(f); } catch (_) {} }
+  }
 }
 
 async function loadOpentype() {
@@ -321,7 +326,9 @@ function fontMetaCard(font: any, axes: any[]) {
 export async function renderFont(file: File, resultsEl: HTMLElement) {
   resultsEl.hidden = false;
   resultsEl.innerHTML = '';
-  clearAddedFaces();   // drop the previous font's live FontFaces before loading this one
+  clearAddedFaces(resultsEl);   // drop earlier fonts' live FontFaces before loading this one
+  const faces = new Set<FontFace>();
+  _fontRenders.push({ el: resultsEl, faces });
   if (file.size > WALL_PARSE) { resultsEl.appendChild(tooLargeCard(WALL_PARSE)); return; }
   resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading font "${file.name}"…`));
 
@@ -329,7 +336,7 @@ export async function renderFont(file: File, resultsEl: HTMLElement) {
   try { buf = await file.arrayBuffer(); }
   catch (e) { resultsEl.innerHTML = ''; resultsEl.appendChild(errorCard('Could not read this font file.')); return; }
 
-  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const ext = fileExt(file.name);
   const ot = await loadOpentype();
 
   // A collection? Split it into standalone member fonts; otherwise one entry.
@@ -381,7 +388,9 @@ export async function renderFont(file: File, resultsEl: HTMLElement) {
   }
   resultsEl.appendChild(subWrap);
 
+  let memberSeq = 0;
   async function renderMember() {
+    const seq = ++memberSeq;
     subWrap.innerHTML = '';
     specimenWrap.innerHTML = '';
     const e = entries[current];
@@ -396,10 +405,12 @@ export async function renderFont(file: File, resultsEl: HTMLElement) {
     try {
       const face = new FontFace(family, e.bytes.slice().buffer);
       await face.load();
+      if (seq !== memberSeq) return;             // another member was picked meanwhile
       document.fonts.add(face);
-      _addedFaces.add(face);
+      faces.add(face);
       faceOk = true;
     } catch (_) { faceOk = false; }
+    if (seq !== memberSeq) return;
     if (faceOk) specimenWrap.appendChild(specimenCard(family, axes, e.font));
     else specimenWrap.appendChild(el('div', { class: 'anr-info' }, 'The browser could not load this font for live preview, so only its metadata and glyph outlines are shown.'));
 

@@ -21,9 +21,9 @@
      - A file whose canvas, layers and masks add up past XCF_PIXEL_BUDGET
        (limits.ts) is described rather than drawn, decided from the layer
        headers before any pixels are allocated.
-     - The four non-separable blend modes (hue, saturation, colour, value) are
-       named on the layer row and composited as Normal, the same honest fallback
-       aseprite.js makes.
+     - The non-separable blend modes (hue, saturation, colour, value and the LCh
+       and luminance ones) are named on the layer row and composited as Normal,
+       the same honest fallback aseprite.js makes.
 
    Pointers are 32-bit up to version 10 and 64-bit from version 11, which is the
    single easiest thing to get wrong when reading one of these. */
@@ -40,28 +40,31 @@ const TILE_DATA_FACTOR = 1.5;
 // PROP ids used here (the full list is much longer; the rest are skipped).
 const PROP_END = 0, PROP_COLORMAP = 1, PROP_OPACITY = 6, PROP_MODE = 7,
   PROP_VISIBLE = 8, PROP_OFFSETS = 15, PROP_COMPRESSION = 17,
-  PROP_APPLY_MASK = 11, PROP_FLOAT_OPACITY = 33;
+  PROP_APPLY_MASK = 11, PROP_GROUP_ITEM = 29, PROP_ITEM_PATH = 30, PROP_FLOAT_OPACITY = 33;
 
 const BASE_TYPE = ['RGB', 'Grayscale', 'Indexed'];
 
-// GIMP's blend modes. Numbering runs in two eras: 0-25 are the legacy modes, and
-// 28+ are the "modern" set GIMP 2.10 writes. Both are mapped onto one internal
-// id so the compositor only has one switch to satisfy.
+// GIMP's blend modes, from PROP_MODE in the XCF spec
+// (developer.gimp.org/core/standards/xcf). Numbering runs in two eras: 0-22 are the
+// legacy modes, and 23+ are the "modern" set GIMP 2.10 writes. Both are mapped onto
+// one internal id so the compositor only has one switch to satisfy.
 const MODE_NAME: Record<number, string> = {
   0: 'Normal', 1: 'Dissolve', 2: 'Behind', 3: 'Multiply', 4: 'Screen',
   5: 'Overlay', 6: 'Difference', 7: 'Addition', 8: 'Subtract', 9: 'Darken only',
   10: 'Lighten only', 11: 'Hue', 12: 'Saturation', 13: 'Colour', 14: 'Value',
   15: 'Divide', 16: 'Dodge', 17: 'Burn', 18: 'Hard light', 19: 'Soft light',
-  20: 'Grain extract', 21: 'Grain merge', 22: 'Colour erase', 23: 'Erase',
-  24: 'Merge', 25: 'Split',
-  28: 'Normal', 29: 'Dissolve', 30: 'Behind', 31: 'Multiply', 32: 'Screen',
-  33: 'Overlay', 34: 'Difference', 35: 'Addition', 36: 'Subtract',
-  37: 'Darken only', 38: 'Lighten only', 39: 'Hue', 40: 'Saturation',
-  41: 'Colour', 42: 'Value', 43: 'Divide', 44: 'Dodge', 45: 'Burn',
-  46: 'Hard light', 47: 'Soft light', 48: 'Grain extract', 49: 'Grain merge',
-  50: 'Vivid light', 51: 'Pin light', 52: 'Linear light', 53: 'Hard mix',
-  54: 'Exclusion', 55: 'Linear burn', 56: 'Luma darken', 57: 'Luma lighten',
+  20: 'Grain extract', 21: 'Grain merge', 22: 'Colour erase',
+  23: 'Overlay', 24: 'Hue (LCh)', 25: 'Chroma (LCh)', 26: 'Colour (LCh)', 27: 'Lightness (LCh)',
+  28: 'Normal', 29: 'Behind', 30: 'Multiply', 31: 'Screen', 32: 'Difference',
+  33: 'Addition', 34: 'Subtract', 35: 'Darken only', 36: 'Lighten only',
+  37: 'Hue', 38: 'Saturation', 39: 'Colour', 40: 'Value',
+  41: 'Divide', 42: 'Dodge', 43: 'Burn', 44: 'Hard light', 45: 'Soft light',
+  46: 'Grain extract', 47: 'Grain merge', 48: 'Vivid light', 49: 'Pin light',
+  50: 'Linear light', 51: 'Hard mix', 52: 'Exclusion', 53: 'Linear burn',
+  54: 'Luma darken only', 55: 'Luma lighten only', 56: 'Luminance', 57: 'Colour erase',
+  58: 'Erase', 59: 'Merge', 60: 'Split', 61: 'Pass through',
 };
+const PASS_THROUGH = 61;
 
 // Internal blend ids the compositor implements.
 const enum B {
@@ -72,25 +75,27 @@ const enum B {
 
 function modeToBlend(m: number): B {
   switch (m) {
-    case 3: case 31: return B.Multiply;
-    case 4: case 32: return B.Screen;
-    case 5: case 33: return B.Overlay;
-    case 6: case 34: return B.Difference;
-    case 7: case 35: return B.Addition;
-    case 8: case 36: return B.Subtract;
-    case 9: case 37: return B.Darken;
-    case 10: case 38: return B.Lighten;
-    case 15: case 43: return B.Divide;
-    case 16: case 44: return B.Dodge;
-    case 17: case 45: return B.Burn;
-    case 18: case 46: return B.HardLight;
-    case 19: case 47: return B.SoftLight;
-    case 20: case 48: return B.GrainExtract;
-    case 21: case 49: return B.GrainMerge;
-    case 54: return B.Exclusion;
-    case 55: return B.LinearBurn;
+    case 3: case 30: return B.Multiply;
+    case 4: case 31: return B.Screen;
+    case 5: case 23: return B.Overlay;
+    case 6: case 32: return B.Difference;
+    case 7: case 33: return B.Addition;
+    case 8: case 34: return B.Subtract;
+    case 9: case 35: return B.Darken;
+    case 10: case 36: return B.Lighten;
+    case 15: case 41: return B.Divide;
+    case 16: case 42: return B.Dodge;
+    case 17: case 43: return B.Burn;
+    case 18: case 44: return B.HardLight;
+    case 19: case 45: return B.SoftLight;
+    case 20: case 46: return B.GrainExtract;
+    case 21: case 47: return B.GrainMerge;
+    case 52: return B.Exclusion;
+    case 53: return B.LinearBurn;
     case 11: case 12: case 13: case 14:
-    case 39: case 40: case 41: case 42: return B.NonSeparable;
+    case 24: case 25: case 26: case 27:
+    case 37: case 38: case 39: case 40:
+    case 54: case 55: case 56: return B.NonSeparable;
     default: return B.Normal;
   }
 }
@@ -106,6 +111,8 @@ interface XcfLayer {
   visible: boolean;
   mode: number;
   applyMask: boolean;
+  group: boolean;        // a layer group; its own raster is its children, flattened
+  depth: number;         // nesting level, 1 = top
   rgba: Uint8ClampedArray | null;
   mask: Uint8Array | null;
 }
@@ -156,7 +163,7 @@ class XcfReader {
     const n = this.r.u32();
     if (!n) return '';
     const b = this.r.bytes_(n);
-    try { return new TextDecoder().decode(b.subarray(0, Math.max(0, n - 1))); } catch (_) { return ''; }
+    return new TextDecoder().decode(b.subarray(0, n - 1));
   }
 }
 
@@ -266,7 +273,7 @@ export async function parseXcf(bytes: Uint8Array): Promise<XcfDoc | null> {
       const n = xr.r.u32();
       if (n > 0 && n <= 256) doc.colormap = xr.r.bytes_(n * 3).slice();
     }
-    if (next <= xr.r.pos || next > bytes.length) break;
+    if (next > bytes.length) break;
     xr.r.seek(next);
   }
 
@@ -291,7 +298,7 @@ export async function parseXcf(bytes: Uint8Array): Promise<XcfDoc | null> {
     const layer: XcfLayer = {
       name: name || '(unnamed)', width: lw, height: lh, type: ltype,
       offsetX: 0, offsetY: 0, opacity: 1, visible: true, mode: 0,
-      applyMask: true, rgba: null, mask: null,
+      applyMask: true, group: false, depth: 1, rgba: null, mask: null,
     };
     for (;;) {
       const type = xr.r.u32();
@@ -304,7 +311,9 @@ export async function parseXcf(bytes: Uint8Array): Promise<XcfDoc | null> {
       else if (type === PROP_MODE) layer.mode = xr.r.u32();
       else if (type === PROP_APPLY_MASK) layer.applyMask = xr.r.u32() !== 0;
       else if (type === PROP_OFFSETS) { layer.offsetX = xr.r.i32(); layer.offsetY = xr.r.i32(); }
-      if (next <= xr.r.pos || next > bytes.length) break;
+      else if (type === PROP_GROUP_ITEM) layer.group = true;
+      else if (type === PROP_ITEM_PATH) layer.depth = len / 4;   // one uint32 per level
+      if (next > bytes.length) break;
       xr.r.seek(next);
     }
     const hierarchyPtr = xr.ptr();
@@ -348,13 +357,13 @@ export async function parseXcf(bytes: Uint8Array): Promise<XcfDoc | null> {
           const len = xr.r.u32();
           if (type === PROP_END) break;
           const next = xr.r.pos + len;
-          if (next <= xr.r.pos || next > bytes.length) break;
+          if (next > bytes.length) break;
           xr.r.seek(next);
         }
         const mh = xr.ptr();
         if (mh && mh < bytes.length) {
           const mask = await readHierarchy(xr, bytes, mh, doc.compression, lw, lh);
-          if (mask && mask.bpp >= 1 && mask.w === lw && mask.h === lh) {
+          if (mask) {
             const m = new Uint8Array(lw * lh);
             for (let i = 0; i < m.length; i++) m[i] = mask.px[i * mask.bpp];
             layer.mask = m;
@@ -423,12 +432,35 @@ function blendChannel(mode: B, b: number, s: number) {
   }
 }
 
+// Which layers to paint, and at what opacity. A group is stored before its children
+// (top first) with a raster of its own that already holds them, so either the group
+// is painted or its children are: the children only for a pass-through group or one
+// whose raster did not decode, carrying the group's opacity down with them.
+// shortcut: a mask on such a group is not applied, add it if a real file needs it.
+function paintedLayers(layers: XcfLayer[]) {
+  const alpha = new Map<XcfLayer, number>();
+  const inherited = [1];                        // opacity handed down, per depth
+  let covered = Infinity;                       // deeper layers are hidden or already painted
+  for (let i = layers.length - 1; i >= 0; i--) {
+    const l = layers[i];
+    if (l.depth > covered) continue;
+    covered = Infinity;
+    const a = (inherited[l.depth - 1] ?? 1) * l.opacity;
+    if (l.group && l.visible && (l.mode === PASS_THROUGH || !l.rgba)) { inherited[l.depth] = a; continue; }
+    if (l.group) covered = l.depth;
+    if (l.visible && l.rgba) alpha.set(l, a);
+  }
+  return alpha;
+}
+
 /** Composite the whole layer stack into one RGBA buffer, bottom layer first. */
 export function compositeXcf(doc: XcfDoc) {
   const { width: W, height: H } = doc;
   const dst = new Uint8ClampedArray(W * H * 4);
+  const painted = paintedLayers(doc.layers);
   for (const layer of doc.layers) {
-    if (!layer.visible || !layer.rgba) continue;
+    const opacity = painted.get(layer);
+    if (opacity === undefined || !layer.rgba) continue;
     const mode = modeToBlend(layer.mode);
     const sep = mode === B.NonSeparable ? B.Normal : mode;
     for (let y = 0; y < layer.height; y++) {
@@ -438,12 +470,11 @@ export function compositeXcf(doc: XcfDoc) {
         const dx = layer.offsetX + x;
         if (dx < 0 || dx >= W) continue;
         const si = y * layer.width + x, s = si * 4, d = (dy * W + dx) * 4;
-        let sa = (layer.rgba[s + 3] / 255) * layer.opacity;
+        let sa = (layer.rgba[s + 3] / 255) * opacity;
         if (layer.mask) sa *= layer.mask[si] / 255;
         if (sa <= 0) continue;
         const da = dst[d + 3] / 255;
         const outA = sa + da * (1 - sa);
-        if (outA <= 0) { dst[d + 3] = 0; continue; }
         for (let c = 0; c < 3; c++) {
           const bc = dst[d + c], sc = layer.rgba[s + c];
           const blended = da > 0 ? blendChannel(sep, bc, sc) : sc;
@@ -480,8 +511,7 @@ export async function renderXcf(file: File, resultsEl: HTMLElement) {
     const rgba = compositeXcf(xcf);
     const cv = document.createElement('canvas');
     cv.width = xcf.width; cv.height = xcf.height;
-    const data = new Uint8ClampedArray(rgba.buffer as ArrayBuffer, rgba.byteOffset, rgba.length);
-    cv.getContext('2d')!.putImageData(new ImageData(data, xcf.width, xcf.height), 0, 0);
+    cv.getContext('2d')!.putImageData(new ImageData(rgba, xcf.width, xcf.height), 0, 0);
     cv.style.maxWidth = '100%';
     cv.style.width = Math.min(xcf.width, PREVIEW_EDGE) + 'px';
     cv.style.height = 'auto';
@@ -526,6 +556,7 @@ export async function renderXcf(file: File, resultsEl: HTMLElement) {
     const lt = el('table', { class: 'anr-table' });
     for (const l of xcf.layers) {
       const bits: string[] = [MODE_NAME[l.mode] || ('mode ' + l.mode)];
+      if (l.group) bits.unshift('group');
       bits.push(Math.round(l.opacity * 100) + '% opacity');
       if (l.width !== xcf.width || l.height !== xcf.height) bits.push(l.width + '×' + l.height);
       if (l.offsetX || l.offsetY) bits.push('at ' + l.offsetX + ',' + l.offsetY);

@@ -4,8 +4,8 @@
    losing a life, and the decorative flyers / nuke wreck drift. Pure functions over the
    shared state `g`. */
 import { TAU, rand, pick, ARCHIVE_POOL, FILE_POOL, LINE, MONO, POWERUP_DEF, POWERUP_TYPES, WAVE_GRACE, MAX_POWERUPS, MAX_LIVES, SHIELD_DUR, POWERUP_LIFE, NUKE_TOTAL, SPAWN_INVULN, WRECK_FADE, SING_DUR, SING_DRIFT } from './config.js';
-import { g, immortal, saveHi, saveBestWave, maxStartWave } from './state.js';
-import { fitFont, wrap } from './geometry.js';
+import { g, immortal, addScore, saveBestWave, maxStartWave } from './state.js';
+import { fitFont, wrap, randomSpot } from './geometry.js';
 import { isBossWave, spawnBoss, bossNodeVulnerable } from './boss.js';
 import { makeUfo, dismissAmbientUfos, updateUfos } from './ufos.js';
 import { addDrone } from './drones.js';
@@ -40,18 +40,14 @@ export function spawnWave() {
         spawnBoss();
         return;
     } // boss wave: just the boss; advances when it dies
-    const { cx, cy, HW, HH, S, ship, asteroids, powerups, ufos } = g;
+    const { S, asteroids, powerups, ufos } = g;
     // Per-wave roster grows by one "unit" each wave (a big asteroid is worth 2 units, a
     // medium 1): units = wave + 2, laid out as full bigs plus a single medium on odd totals.
     const units = Math.min(20, g.wave + 2);
     const bigs = Math.floor(units / 2), mediums = units % 2;
     const safe = 150 * S; // keep a clear ring around the ship so a fresh asteroid never spawns on top
     const spawnAt = (size) => {
-        let x, y, tries = 0;
-        do {
-            x = cx + rand(-HW, HW) * 0.92;
-            y = cy + rand(-HH, HH) * 0.92;
-        } while (Math.hypot(x - ship.x, y - ship.y) < safe && ++tries < 30);
+        const [x, y] = randomSpot(0.92, safe);
         const ast = makeAsteroid(x, y, size, pick(size === 3 ? ARCHIVE_POOL : FILE_POOL));
         ast.grace = WAVE_GRACE; // no hitbox (stripey border) so a fresh wave can't ambush you
         asteroids.push(ast);
@@ -63,11 +59,7 @@ export function spawnWave() {
     // One power-up per new wave, away from the ship - but none on the opening wave,
     // and never while the screen is already at the cap.
     if (g.wave > 1 && !g.puSpawnOff && powerups.length < MAX_POWERUPS) {
-        let x, y, tries = 0;
-        do {
-            x = cx + rand(-HW, HW) * 0.85;
-            y = cy + rand(-HH, HH) * 0.85;
-        } while (Math.hypot(x - ship.x, y - ship.y) < 120 * S && ++tries < 20);
+        const [x, y] = randomSpot(0.85, 120 * S);
         powerups.push(makePowerup(x, y));
     }
     // Roaming UFOs, from wave 3.
@@ -141,6 +133,7 @@ export function applyPowerup(type) {
         g.weapon = type;
         g.weaponTimer = POWERUP_DEF[type].dur;
         g.homingLeft = 0;
+        g.fireCd = 0;
     }
 }
 // Drop a black hole a little ahead of the ship on a slow random drift. The pull/crush/drift
@@ -204,7 +197,15 @@ export function resetShip(invuln) {
     ship.invuln = invuln;
     ship.dead = false;
 }
-export function restart() {
+// Take the boss off the field, with everything the mega fight switched off.
+export function dropBoss() {
+    g.boss = null;
+    g.gunsOff = false;
+    g.megaMsgT = 0;
+    g.puSpawnOff = false;
+    g.hideShip = false;
+}
+export function clearField() {
     g.asteroids.length = 0;
     g.bullets.length = 0;
     g.particles.length = 0;
@@ -212,20 +213,19 @@ export function restart() {
     g.lasers.length = 0;
     g.ufos.length = 0;
     g.missiles.length = 0;
-    g.drones.length = 0;
     g.singularities.length = 0;
+    dropBoss();
+}
+export function restart() {
+    clearField();
+    g.drones.length = 0;
     g.timeWarp = 0;
     g.dropHeat = {};
-    g.boss = null;
     g.weapon = 'normal';
     g.weaponTimer = 0;
     g.lightningTarget = null;
     g.shield = 0;
     g.homingLeft = 0;
-    g.gunsOff = false;
-    g.megaMsgT = 0;
-    g.puSpawnOff = false;
-    g.hideShip = false;
     g.lightningMid = null;
     g.lightningMidTimer = 0;
     g.ripples.length = 0;
@@ -243,7 +243,7 @@ export function restart() {
         g.pauseBtn.textContent = '❚❚';
     }
     g.mobileControls.forEach((elm) => { elm.style.display = ''; }); // controls back for play
-    // Unlocked head-start: begin on the chosen wave (clamped to half your best ever). spawnWave bumps it.
+    // Unlocked head-start: begin on the chosen wave (at most your best wave minus 2). spawnWave bumps it.
     const startWave = g.bossEverBeaten ? Math.max(1, Math.min(g.startWavePref || 1, maxStartWave())) : 1;
     g.wave = startWave - 1;
     g.score = 0;
@@ -272,14 +272,7 @@ export function burst(x, y, color, opts) {
 export function destroyAsteroid(ai) {
     const { asteroids, powerups, ACCENT } = g;
     const a = asteroids[ai];
-    if (!g.sandbox) {
-        g.score += a.size === 3 ? 20 : a.size === 2 ? 50 : 100;
-        if (g.score > g.highScore) {
-            g.highScore = g.score;
-            g.newHigh = true;
-            saveHi();
-        }
-    }
+    addScore(a.size === 3 ? 20 : a.size === 2 ? 50 : 100);
     burst(a.x, a.y, a.size === 3 ? ACCENT : LINE, { count: 5 + a.size * 3, speed: 60 + a.size * 38, life: 0.4 + a.size * 0.06 });
     // Power-up drop: 5% from a red (archive) asteroid, 1% from a white one - within the cap.
     if (!g.puSpawnOff && powerups.length < MAX_POWERUPS && Math.random() < (a.size === 3 ? 0.05 : 0.01))

@@ -46,9 +46,8 @@ function makeSink() {
 }
 // ---- LZ4 frame ----------------------------------------------------------------
 // https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md
-export function unlz4(input) {
+export function unlz4(b) {
     try {
-        const b = input instanceof Uint8Array ? input : new Uint8Array(input);
         if (b.length < 7)
             return null;
         if (!(b[0] === 0x04 && b[1] === 0x22 && b[2] === 0x4D && b[3] === 0x18))
@@ -59,7 +58,6 @@ export function unlz4(input) {
         if (((flg >> 6) & 0x03) !== 1)
             return null; // version must be 01
         const contentSize = (flg >> 3) & 1;
-        const contentChecksum = (flg >> 2) & 1;
         const blockChecksum = (flg >> 4) & 1;
         const dictId = flg & 1;
         if (contentSize)
@@ -118,8 +116,6 @@ export function unlz4(input) {
             if (blockChecksum)
                 p += 4;
         }
-        if (contentChecksum)
-            p += 4;
         return sink.result();
     }
     catch (_) {
@@ -130,9 +126,8 @@ export function unlz4(input) {
 // Mirrors compress(1): codes are variable-width (9..maxbits), packed LSB-first,
 // and at every code-width increase or table clear the encoder pads to the next
 // (n_bits * 8)-bit group boundary, which the decoder must skip in step.
-export function unlzw(input) {
+export function unlzw(b) {
     try {
-        const b = input instanceof Uint8Array ? input : new Uint8Array(input);
         if (b.length < 3 || b[0] !== 0x1F || b[1] !== 0x9D)
             return null;
         const maxbits = b[2] & 0x1F;

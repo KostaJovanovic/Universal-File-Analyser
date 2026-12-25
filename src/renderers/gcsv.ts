@@ -27,6 +27,59 @@ const MAX_TEXT = SCAN_MED;     // don't read absurdly large logs whole
 const MAX_POINTS = 4000;               // decimate the trace to keep the canvas cheap
 const RAD2DEG = 180 / Math.PI;
 
+// Turn full-rate samples into what the card shows: totals, the sample rate, and a
+// decimated trace for the timeline. `g` / `a` hold one array per axis, or are null
+// when the log has no such sensor. Null when there are no samples.
+function finishImu(times: number[], g: number[][] | null, a: number[][] | null, gyroName: string) {
+  const n = times.length;
+  if (!n) return null;
+  const t0 = times[0];
+  const stride = Math.max(1, Math.ceil(n / MAX_POINTS));
+  const thin = (v: number[]) => v.filter((_, i) => i % stride === 0);
+  const axes = (v: number[][] | null) => v ? { x: thin(v[0]), y: thin(v[1]), z: thin(v[2]) } : { x: [], y: [], z: [] };
+  const durationSec = times[n - 1] - t0;
+  // Sample rate from the median dt (robust to gaps).
+  const dts = [];
+  for (let i = 1; i < Math.min(n, 2000); i++) dts.push(times[i] - times[i - 1]);
+  dts.sort((x, y) => x - y);
+  const medDt = dts.length ? dts[dts.length >> 1] : 0;
+  const hasGyro = !!g, hasAccel = !!a;
+  return {
+    samples: n, durationSec, rate: medDt > 0 ? 1 / medDt : 0, hasGyro, hasAccel,
+    d: { hasGyro, hasAccel, gyro: axes(g), accel: axes(a), t: thin(times).map((t) => t - t0), durationSec, gyroName, accelName: 'Accelerometer (g)' },
+  };
+}
+
+function imuCard(parsed: NonNullable<ReturnType<typeof finishImu>>, sizeBytes: number, text: {
+  title: string; help: string; format: string; extra?: HTMLElement[]; gyroHelp: string; accelHelp: string; rateHelp: string; read?: string; legend: string;
+}) {
+  const card = el('div', { class: 'anr-card' });
+  const [h, help] = h3help(text.title, text.help);
+  card.appendChild(h); card.appendChild(help);
+
+  const tbl = el('table', { class: 'anr-readout' });
+  tbl.appendChild(row('Format', text.format));
+  for (const r of text.extra || []) tbl.appendChild(r);
+  tbl.appendChild(rowHelp('Gyroscope', parsed.hasGyro ? 'Present' : 'Not found', text.gyroHelp));
+  tbl.appendChild(rowHelp('Accelerometer', parsed.hasAccel ? 'Present' : 'Not found', text.accelHelp));
+  tbl.appendChild(row('Samples', parsed.samples.toLocaleString()));
+  if (parsed.rate) tbl.appendChild(rowHelp('Sample rate', '~' + Math.round(parsed.rate).toLocaleString() + ' Hz', text.rateHelp));
+  if (parsed.durationSec) tbl.appendChild(row('Duration', parsed.durationSec.toFixed(2) + ' s'));
+  if (text.read) tbl.appendChild(row('Read', text.read));
+  tbl.appendChild(row('Size', fmtBytes(sizeBytes)));
+
+  card.appendChild(buildImuTimeline(parsed.d, null));
+  card.appendChild(el('div', { class: 'anr-imu-legend' }, [
+    el('span', { class: 'anr-hint' }, 'Colours: '),
+    el('span', { style: 'color:#e0533a' }, parsed.hasGyro ? 'gyro X' : 'X'), el('span', { class: 'anr-hint' }, ' · '),
+    el('span', { style: 'color:#3ba776' }, parsed.hasGyro ? 'gyro Y' : 'Y'), el('span', { class: 'anr-hint' }, ' · '),
+    el('span', { style: 'color:#3b82c4' }, parsed.hasGyro ? 'gyro Z' : 'Z'),
+    el('span', { class: 'anr-hint' }, '  -  ' + text.legend),
+  ]));
+  card.appendChild(tbl);   // metadata table sits below the timeline render
+  return card;
+}
+
 function parseGcsv(text: string) {
   const lines = text.split(/\r?\n/);
   const meta: Record<string, any> = { tscale: 1, gscale: 1, ascale: 1, id: '', version: '', orientation: '' };
@@ -50,7 +103,6 @@ function parseGcsv(text: string) {
   const hasGyro = ig.every((k) => k >= 0), hasAccel = ia.every((k) => k >= 0);
   if (it < 0 || (!hasGyro && !hasAccel)) return null;
 
-  // First pass over data rows -> typed columns (raw), then decimate.
   const rowsT: number[] = [], rg: number[][] = [[], [], []], ra: number[][] = [[], [], []];
   for (let i = dataStart; i < lines.length; i++) {
     const ln = lines[i].trim();
@@ -62,32 +114,8 @@ function parseGcsv(text: string) {
     if (hasGyro) for (let a = 0; a < 3; a++) rg[a].push((parseFloat(p[ig[a]]) || 0) * meta.gscale * RAD2DEG);
     if (hasAccel) for (let a = 0; a < 3; a++) ra[a].push((parseFloat(p[ia[a]]) || 0) * meta.ascale);
   }
-  const n = rowsT.length;
-  if (!n) return null;
-
-  const t0 = rowsT[0];
-  const stride = Math.max(1, Math.ceil(n / MAX_POINTS));
-  const t: number[] = [], gyro: Record<string, number[]> = { x: [], y: [], z: [] }, accel: Record<string, number[]> = { x: [], y: [], z: [] };
-  const ax = ['x', 'y', 'z'];
-  for (let i = 0; i < n; i += stride) {
-    t.push(rowsT[i] - t0);
-    for (let a = 0; a < 3; a++) { if (hasGyro) gyro[ax[a]].push(rg[a][i]); if (hasAccel) accel[ax[a]].push(ra[a][i]); }
-  }
-  const durationSec = rowsT[n - 1] - t0;
-  // Sample rate from the median dt (robust to gaps).
-  const dts = [];
-  for (let i = 1; i < Math.min(n, 2000); i++) dts.push(rowsT[i] - rowsT[i - 1]);
-  dts.sort((a, b) => a - b);
-  const medDt = dts.length ? dts[dts.length >> 1] : 0;
-  const rate = medDt > 0 ? 1 / medDt : 0;
-
-  return {
-    meta, samples: n, durationSec, rate, hasGyro, hasAccel,
-    d: {
-      hasGyro, hasAccel, gyro, accel, t, durationSec,
-      gyroName: 'Gyroscope (deg/s)', accelName: 'Accelerometer (g)',
-    },
-  };
+  const done = finishImu(rowsT, hasGyro ? rg : null, hasAccel ? ra : null, 'Gyroscope (deg/s)');
+  return done && { ...done, meta };
 }
 
 export async function renderGcsv(file: File, resultsEl: HTMLElement) {
@@ -104,43 +132,28 @@ export async function renderGcsv(file: File, resultsEl: HTMLElement) {
     resultsEl.appendChild(errorCard('Could not read this file: ' + (e && e.message)));
     return;
   }
+  resultsEl.innerHTML = '';
   if (!parsed) {
-    resultsEl.innerHTML = '';
     resultsEl.appendChild(errorCard('This does not look like a Gyroflow .gcsv IMU log (no t,gx,gy,gz / ax,ay,az columns found).'));
     return;
   }
 
-  resultsEl.innerHTML = '';
   const m = parsed.meta;
-
-  const card = el('div', { class: 'anr-card' });
-  const [h, help] = h3help('Gyro log (.gcsv)',
-    'A motion-sensor log from Gyroflow: moment by moment it records how fast the camera was turning (gyroscope) and the forces acting on it (accelerometer), the readings used to smooth out shaky footage. '
-    + 'Analyser scales them using the file’s own settings (turning shown in degrees per second, force in g) and draws them over time.');
-  card.appendChild(h); card.appendChild(help);
-
-  const tbl = el('table', { class: 'anr-readout' });
-  tbl.appendChild(row('Format', 'Gyroflow IMU log (.gcsv)'));
-  if (m.version) tbl.appendChild(row('Version', m.version));
-  if (m.id) tbl.appendChild(row('Logger / camera', m.id));
-  if (m.orientation) tbl.appendChild(rowHelp('IMU orientation', m.orientation, 'Which way round Gyroflow treats the sensor’s three directions (up/down, left/right, forward/back) so they line up with the picture.'));
-  tbl.appendChild(rowHelp('Gyroscope', parsed.hasGyro ? 'Present' : 'Not found', 'How fast the camera turns around each of its three directions, shown in degrees per second after Analyser applies the file’s own scale value (gscale).'));
-  tbl.appendChild(rowHelp('Accelerometer', parsed.hasAccel ? 'Present' : 'Not found', 'The push or pull felt along each of the camera’s three directions, in g (1 g is normal gravity), after applying the file’s own scale value (ascale).'));
-  tbl.appendChild(row('Samples', parsed.samples.toLocaleString()));
-  if (parsed.rate) tbl.appendChild(rowHelp('Sample rate', '~' + Math.round(parsed.rate).toLocaleString() + ' Hz', 'How many readings were taken each second, estimated from the typical time gap between them.'));
-  if (parsed.durationSec) tbl.appendChild(row('Duration', parsed.durationSec.toFixed(2) + ' s'));
-  tbl.appendChild(row('Size', fmtBytes(file.size)));
-
-  card.appendChild(buildImuTimeline(parsed.d, null));
-  card.appendChild(el('div', { class: 'anr-imu-legend' }, [
-    el('span', { class: 'anr-hint' }, 'Colours: '),
-    el('span', { style: 'color:#e0533a' }, parsed.hasGyro ? 'gyro X' : 'X'), el('span', { class: 'anr-hint' }, ' · '),
-    el('span', { style: 'color:#3ba776' }, parsed.hasGyro ? 'gyro Y' : 'Y'), el('span', { class: 'anr-hint' }, ' · '),
-    el('span', { style: 'color:#3b82c4' }, parsed.hasGyro ? 'gyro Z' : 'Z'),
-    el('span', { class: 'anr-hint' }, '  -  hover the graph to read off a time; ctrl/⌘ + scroll to zoom.'),
-  ]));
-  card.appendChild(tbl);   // metadata table sits below the timeline render
-  resultsEl.appendChild(card);
+  const extra: HTMLElement[] = [];
+  if (m.version) extra.push(row('Version', m.version));
+  if (m.id) extra.push(row('Logger / camera', m.id));
+  if (m.orientation) extra.push(rowHelp('IMU orientation', m.orientation, 'Which way round Gyroflow treats the sensor’s three directions (up/down, left/right, forward/back) so they line up with the picture.'));
+  resultsEl.appendChild(imuCard(parsed, file.size, {
+    title: 'Gyro log (.gcsv)',
+    help: 'A motion-sensor log from Gyroflow: moment by moment it records how fast the camera was turning (gyroscope) and the forces acting on it (accelerometer), the readings used to smooth out shaky footage. '
+      + 'Analyser scales them using the file’s own settings (turning shown in degrees per second, force in g) and draws them over time.',
+    format: 'Gyroflow IMU log (.gcsv)', extra,
+    gyroHelp: 'How fast the camera turns around each of its three directions, shown in degrees per second after Analyser applies the file’s own scale value (gscale).',
+    accelHelp: 'The push or pull felt along each of the camera’s three directions, in g (1 g is normal gravity), after applying the file’s own scale value (ascale).',
+    rateHelp: 'How many readings were taken each second, estimated from the typical time gap between them.',
+    read: file.size > MAX_TEXT ? 'the first ' + fmtBytes(MAX_TEXT) + ' only - the samples and duration above cover that part of the log' : '',
+    legend: 'hover the graph to read off a time; ctrl/⌘ + scroll to zoom.',
+  }));
   resultsEl.appendChild(integrityCard(file));
 }
 
@@ -196,73 +209,24 @@ function parsePlainGyroCsv(text: string) {
     if (hasGyro) for (let a = 0; a < 3; a++) G[a].push(parseFloat(p[ig[a]]) || 0);
     if (hasAccel) for (let a = 0; a < 3; a++) A[a].push(parseFloat(p[ia[a]]) || 0);
   }
-  const n = T.length;
-  if (!n) return null;
-
-  const t0 = T[0];
-  const stride = Math.max(1, Math.ceil(n / MAX_POINTS));
-  const t: number[] = [], gyro: Record<string, number[]> = { x: [], y: [], z: [] }, accel: Record<string, number[]> = { x: [], y: [], z: [] };
-  const ax = ['x', 'y', 'z'];
-  for (let i = 0; i < n; i += stride) {
-    t.push(T[i] - t0);
-    for (let a = 0; a < 3; a++) { if (hasGyro) gyro[ax[a]].push(G[a][i]); if (hasAccel) accel[ax[a]].push(A[a][i]); }
-  }
-  const durationSec = T[n - 1] - t0;
-  const dts = [];
-  for (let i = 1; i < Math.min(n, 2000); i++) dts.push(T[i] - T[i - 1]);
-  dts.sort((a, b) => a - b);
-  const medDt = dts.length ? dts[dts.length >> 1] : 0;
-  const rate = medDt > 0 ? 1 / medDt : 0;
-
-  return {
-    samples: n, durationSec, rate, hasGyro, hasAccel,
-    d: { hasGyro, hasAccel, gyro, accel, t, durationSec, gyroName: 'Gyroscope (raw counts)', accelName: 'Accelerometer (g)' },
-  };
+  return finishImu(T, hasGyro ? G : null, hasAccel ? A : null, 'Gyroscope (raw counts)');
 }
 
-export async function renderGyroCsv(file: File, resultsEl: HTMLElement, preText: string) {
-  resultsEl.hidden = false;
-  resultsEl.innerHTML = '';
-  resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading "${file.name}"…`));
-
-  let text = preText;
-  try { if (text == null) text = await file.slice(0, MAX_TEXT).text(); } catch (e) {
-    resultsEl.innerHTML = '';
-    resultsEl.appendChild(errorCard('Could not read this file: ' + (e && e.message)));
-    return;
-  }
+// Draws the log and returns true, or returns false (having drawn nothing) when the
+// text has no time column or samples to put on a timeline.
+export function renderGyroCsv(file: File, resultsEl: HTMLElement, text: string) {
   const parsed = parsePlainGyroCsv(text);
-  if (!parsed) {
-    resultsEl.innerHTML = '';
-    resultsEl.appendChild(errorCard('This CSV does not have recognisable gyro / accelerometer columns.'));
-    return;
-  }
-
-  resultsEl.innerHTML = '';
-  const card = el('div', { class: 'anr-card' });
-  const [h, help] = h3help('Gyro log (CSV)',
-    'A spreadsheet-style (CSV) log of motion-sensor readings - how fast the camera turned (gyroscope) and the forces on it (accelerometer) - like the one Analyser can pull from a video’s built-in motion track. '
-    + 'Analyser draws the three directions over time on a timeline you can zoom into and hover over to read exact values.');
-  card.appendChild(h); card.appendChild(help);
-
-  const tbl = el('table', { class: 'anr-readout' });
-  tbl.appendChild(row('Format', 'Gyro / accelerometer CSV'));
-  tbl.appendChild(rowHelp('Gyroscope', parsed.hasGyro ? 'Present' : 'Not found', 'How fast the camera turns around each of its three directions, shown in whatever units the file uses (raw sensor counts for files Analyser exports).'));
-  tbl.appendChild(rowHelp('Accelerometer', parsed.hasAccel ? 'Present' : 'Not found', 'The push or pull felt along each of the camera’s three directions, in g (1 g is normal gravity).'));
-  tbl.appendChild(row('Samples', parsed.samples.toLocaleString()));
-  if (parsed.rate) tbl.appendChild(rowHelp('Sample rate', '~' + Math.round(parsed.rate).toLocaleString() + ' Hz', 'How many readings were taken each second, estimated from the typical time gap between rows.'));
-  if (parsed.durationSec) tbl.appendChild(row('Duration', parsed.durationSec.toFixed(2) + ' s'));
-  tbl.appendChild(row('Size', fmtBytes(file.size)));
-
-  card.appendChild(buildImuTimeline(parsed.d, null));
-  card.appendChild(el('div', { class: 'anr-imu-legend' }, [
-    el('span', { class: 'anr-hint' }, 'Colours: '),
-    el('span', { style: 'color:#e0533a' }, parsed.hasGyro ? 'gyro X' : 'X'), el('span', { class: 'anr-hint' }, ' · '),
-    el('span', { style: 'color:#3ba776' }, parsed.hasGyro ? 'gyro Y' : 'Y'), el('span', { class: 'anr-hint' }, ' · '),
-    el('span', { style: 'color:#3b82c4' }, parsed.hasGyro ? 'gyro Z' : 'Z'),
-    el('span', { class: 'anr-hint' }, '  -  gyroscope (top), accelerometer in g (bottom); hover to inspect, ctrl/⌘ + scroll to zoom.'),
-  ]));
-  card.appendChild(tbl);   // metadata table sits below the timeline render
-  resultsEl.appendChild(card);
+  if (!parsed) return false;
+  resultsEl.appendChild(imuCard(parsed, file.size, {
+    title: 'Gyro log (CSV)',
+    help: 'A spreadsheet-style (CSV) log of motion-sensor readings - how fast the camera turned (gyroscope) and the forces on it (accelerometer) - like the one Analyser can pull from a video’s built-in motion track. '
+      + 'Analyser draws the three directions over time on a timeline you can zoom into and hover over to read exact values.',
+    format: 'Gyro / accelerometer CSV',
+    gyroHelp: 'How fast the camera turns around each of its three directions, shown in whatever units the file uses (raw sensor counts for files Analyser exports).',
+    accelHelp: 'The push or pull felt along each of the camera’s three directions, in g (1 g is normal gravity).',
+    rateHelp: 'How many readings were taken each second, estimated from the typical time gap between rows.',
+    legend: 'gyroscope (top), accelerometer in g (bottom); hover to inspect, ctrl/⌘ + scroll to zoom.',
+  }));
   resultsEl.appendChild(integrityCard(file));
+  return true;
 }

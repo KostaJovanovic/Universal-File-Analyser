@@ -7,12 +7,14 @@
    or `_previewNode`. Return null to fall back to the generic identification card.
 
    Dependency-free: PEM/CMS/text parsing is done by hand; SHA-256 fingerprints use
-   the platform crypto.subtle. p12/pfx, kdbx, evtx, pf, hive, dmp, e01, etl are
-   identification-only because they need real ASN.1 / proprietary binary walkers. */
-import { fmtBytes, preBlock, fmtDate, readSlice } from '../core/util.js';
+   the platform crypto.subtle. kdbx, evtx, pf, hive, dmp, e01, etl are
+   identification-only because they need proprietary binary walkers. */
+import { fmtBytes, preBlock, fmtDate, readSlice, readText } from '../core/util.js';
 import { Reader, ascii, latin1, utf8, hexBytes } from '../core/binutil.js';
+import { SCAN_SMALL } from '../core/limits.js';
 import { parsePlist } from '../lib/plist.js';
 import { openZip } from '../renderers/zip.js';
+import { ident } from './parser-util.js';
 // ---------- small helpers ----------
 // Base64 (standard alphabet) -> Uint8Array, tolerant of whitespace.
 function b64ToBytes(s) {
@@ -39,12 +41,14 @@ async function sha256b64(bytes) {
         return null;
     }
 }
-// Read the whole file as text (capped) - most security formats here are small.
-async function readText(file, cap = 2_000_000) {
-    return await file.slice(0, Math.min(file.size, cap)).text();
-}
 // ---------- PEM keys: .key / .pub / .p8 ----------
 const PEM_RE = /-----BEGIN ([A-Z0-9 ]+?)-----/;
+// The PEM label that describes a file: a private key wins over whatever precedes
+// it (`openssl ecparam -genkey` writes EC PARAMETERS first), else the first one.
+function pemBanner(text) {
+    const all = Array.from(text.matchAll(new RegExp(PEM_RE, 'g')), (m) => m[1].trim());
+    return all.find((b) => /PRIVATE KEY/.test(b)) || all[0] || null;
+}
 function pemKind(banner) {
     const b = banner.toUpperCase();
     if (b.includes('OPENSSH PRIVATE'))
@@ -90,12 +94,12 @@ async function parseOpenSshPub(text) {
 async function parsePemKey(file, ext) {
     const text = await readText(file, 200_000);
     // .pub may be an OpenSSH one-liner rather than PEM.
-    if (!PEM_RE.test(text)) {
+    const banner = pemBanner(text);
+    if (!banner) {
         if (ext === 'pub')
             return await parseOpenSshPub(text);
         return null;
     }
-    const banner = text.match(PEM_RE)[1].trim();
     const kind = pemKind(banner);
     const out = {
         'Format': 'PEM ' + banner.toLowerCase(),
@@ -138,12 +142,14 @@ async function parsePemKey(file, ext) {
     return out;
 }
 // ---------- .p8 (PKCS#8) ----------
-async function parseP8(file) {
-    const text = await readText(file, 200_000);
-    const m = text.match(PEM_RE);
-    if (!m)
+async function parseP8(ctx) {
+    const text = await readText(ctx.file, 200_000);
+    // .p8 is also a PICO-8 game cartridge, which the gaming chunk reads.
+    if (/^pico-8 cartridge/i.test(text))
+        return (await import('./parsers-gaming.js')).PARSERS.p8(ctx);
+    const banner = pemBanner(text);
+    if (!banner)
         return null;
-    const banner = m[1].trim();
     const encrypted = /ENCRYPTED/i.test(banner);
     const out = {
         'Format': 'PKCS#8 key (' + banner.toLowerCase() + ')',
@@ -315,20 +321,94 @@ function derTime(b, n) {
         return null;
     }
 }
-// Best-effort subject/issuer/validity from an X.509 certificate DER (RFC 5280).
+const X509_ALGOS = {
+    '1.2.840.113549.1.1.1': 'RSA', '1.2.840.113549.1.1.5': 'SHA-1 with RSA',
+    '1.2.840.113549.1.1.11': 'SHA-256 with RSA', '1.2.840.113549.1.1.12': 'SHA-384 with RSA',
+    '1.2.840.113549.1.1.13': 'SHA-512 with RSA', '1.2.840.10045.2.1': 'EC',
+    '1.2.840.10045.4.3.2': 'ECDSA with SHA-256', '1.2.840.10045.4.3.3': 'ECDSA with SHA-384',
+};
+// Best-effort fields of an X.509 certificate DER (RFC 5280).
 function x509Summary(der) {
     try {
-        const cert = derRead(der, 0); // Certificate ::= SEQUENCE
-        const tbs = [...derChildren(der, cert.content, cert.end)][0]; // tbsCertificate
-        const k = [...derChildren(der, tbs.content, tbs.end)];
-        let i = (k[0] && k[0].cls === 2 && k[0].tag === 0) ? 1 : 0; // optional [0] version
-        // k[i]=serial, +1=sigAlg, +2=issuer, +3=validity, +4=subject
-        const val = [...derChildren(der, k[i + 3].content, k[i + 3].end)];
-        return { issuer: derName(der, k[i + 2]), subject: derName(der, k[i + 4]), notBefore: derTime(der, val[0]), notAfter: derTime(der, val[1]) };
+        const kids = (n) => [...derChildren(der, n.content, n.end)];
+        const tbs = kids(derRead(der, 0))[0]; // Certificate -> tbsCertificate
+        const k = kids(tbs);
+        const i = (k[0] && k[0].cls === 2 && k[0].tag === 0) ? 1 : 0; // optional [0] version
+        // k[i]=serial, +1=sigAlg, +2=issuer, +3=validity, +4=subject, +5=public key
+        const val = kids(k[i + 3]);
+        const algo = (n) => { const oid = derOid(der, kids(n)[0]); return X509_ALGOS[oid] || oid; };
+        let keyType = '', keyBits = 0;
+        try {
+            const [alg, bits] = kids(k[i + 5]);
+            keyType = algo(alg);
+            if (keyType === 'RSA') {
+                // BIT STRING (one unused-bits byte) -> SEQUENCE { modulus, exponent }
+                const mod = kids(derRead(der, bits.content + 1))[0];
+                keyBits = (mod.len - (der[mod.content] === 0 ? 1 : 0)) * 8;
+            }
+        }
+        catch (_) { }
+        return {
+            version: i ? (derInt(der, kids(k[0])[0]) || 0) + 1 : 1,
+            serial: hexBytes(der, ':', k[i].content, Math.min(k[i].len, 32)),
+            sigAlg: algo(k[i + 1]),
+            issuer: derName(der, k[i + 2]), subject: derName(der, k[i + 4]), notBefore: derTime(der, val[0]), notAfter: derTime(der, val[1]),
+            keyType, keyBits,
+        };
     }
     catch (_) {
         return null;
     }
+}
+// ---------- X.509 certificate: .crt / .cer / .pem / .der ----------
+async function parseCert(file) {
+    const raw = await readSlice(file, 0, SCAN_SMALL);
+    const out = {};
+    let der = null;
+    // The armour need not come first: `openssl pkcs12` writes "Bag Attributes" text above it.
+    const text = latin1(raw);
+    const blocks = new Set();
+    for (const m of text.matchAll(/-----BEGIN ([^-\r\n]+)-----/g)) {
+        const label = m[1].trim();
+        blocks.add(label);
+        if (der || !/^(X509 |TRUSTED )?CERTIFICATE$/.test(label))
+            continue;
+        const start = m.index + m[0].length;
+        try {
+            der = b64ToBytes(text.slice(start, text.indexOf('-----', start)));
+        }
+        catch (_) { }
+    }
+    if (blocks.size) {
+        out['Encoding'] = 'PEM';
+        out['Block'] = Array.from(blocks).join(', ');
+        if (/PRIVATE KEY/.test(out['Block']))
+            out['Contains'] = 'Private key';
+    }
+    else {
+        if (raw[0] !== 0x30)
+            return null; // neither PEM nor a DER SEQUENCE
+        out['Encoding'] = 'DER (binary)';
+        der = raw;
+    }
+    const x = der && x509Summary(der);
+    if (x && x.notBefore) {
+        out['Version'] = 'v' + x.version;
+        out['Serial'] = x.serial;
+        out['Signature'] = x.sigAlg;
+        if (x.issuer)
+            out['Issuer'] = x.issuer;
+        out['Valid from'] = fmtDate(x.notBefore);
+        if (x.notAfter)
+            out['Valid to'] = fmtDate(x.notAfter);
+        if (x.subject)
+            out['Subject'] = x.subject;
+        if (x.keyType)
+            out['Key type'] = x.keyType;
+        if (x.keyBits)
+            out['Key size'] = x.keyBits + ' bit';
+    }
+    return out;
 }
 // SHA-256 of bytes -> uppercase colon-separated hex (the fingerprint keytool prints).
 async function sha256hex(bytes) {
@@ -371,7 +451,7 @@ async function parseJks(file) {
     const count = r.u32();
     const out = { 'Format': 'Java KeyStore', 'Keystore type': type, 'Version': version };
     const entries = [];
-    let keys = 0, trusted = 0, truncated = false;
+    let keys = 0, trusted = 0, truncated = false, secret = false;
     if (count >= 0 && count < 1_000_000) {
         try {
             for (let i = 0; i < count; i++) {
@@ -396,10 +476,16 @@ async function parseJks(file) {
                         r.bytes_(r.u16()); // cert type string (e.g. "X.509")
                     e.certs.push(r.bytes_(r.u32()));
                 }
+                else if (tag === 3) { // JCEKS secret key: a serialised Java object with no length field
+                    e.kind = 'SecretKeyEntry';
+                    secret = true;
+                }
                 else {
                     break;
                 } // unknown tag: stop cleanly
                 entries.push(e);
+                if (secret)
+                    break; // nothing says where the next entry starts
             }
         }
         catch (_) {
@@ -409,6 +495,8 @@ async function parseJks(file) {
     out['Aliases (entries)'] = count < 1_000_000 ? count : '?';
     if (keys)
         out['Private-key entries'] = keys;
+    if (secret)
+        out['Secret-key entries'] = entries.length < count ? 'at least 1' : 1;
     if (trusted)
         out['Trusted-cert entries'] = trusted;
     // Per-entry listing with decoded certificates + fingerprints.
@@ -436,11 +524,15 @@ async function parseJks(file) {
     }
     if (lines.length)
         out._sections = [{ title: 'Entries (' + entries.length + ')', node: preBlock(lines.join('\n').trimEnd()), open: true }];
+    const unread = entries.length < count;
     if (truncated)
         out['Note'] = 'File appears truncated - listed the entries that could be read.';
-    out['⚠ Warning'] = keys
-        ? 'Contains password-encrypted PRIVATE keys - keep the file and its password secret.'
-        : 'Certificate store (public certificates only, no private keys detected).';
+    else if (unread)
+        out['Note'] = 'Only the first ' + entries.length + ' of ' + count + ' entries could be read.';
+    out['⚠ Warning'] = keys || secret
+        ? 'Contains password-encrypted ' + (keys ? 'PRIVATE' : 'SECRET') + ' keys - keep the file and its password secret.'
+        : unread ? 'Not every entry was read, so it may hold private or secret keys - keep the file and its password secret.'
+            : 'Certificate store (public certificates only, no private keys detected).';
     return out;
 }
 // ---------- known_hosts / authorized_keys ----------
@@ -556,6 +648,16 @@ async function parseMobileprovision(file) {
     }
     return out;
 }
+// The keys and values of a REGEDIT4 / Registry Editor 5 export.
+function regKeys(text, title) {
+    const keys = Array.from(text.matchAll(/^\s*\[(-?)(HKEY[^\]]+)\]/gm));
+    const list = keys.map((m) => (m[1] === '-' ? '[DEL] ' : '') + m[2]);
+    return {
+        keys,
+        values: (text.match(/^\s*(?:"[^"]*"|@)\s*=/gm) || []).length,
+        keySections: list.length ? [{ title: title + ' (' + list.length + ')', node: preBlock(list.slice(0, 500).join('\n')) }] : [],
+    };
+}
 // ---------- .reg (Windows registry export) ----------
 async function parseReg(file) {
     // Regedit v5 ("Windows Registry Editor Version 5.00") exports UTF-16LE with a
@@ -567,8 +669,7 @@ async function parseReg(file) {
     if (!/^\s*(Windows Registry Editor Version|REGEDIT4)/m.test(text))
         return null;
     const verLine = (text.match(/^\s*(Windows Registry Editor Version [\d.]+|REGEDIT4)/m) || [])[1];
-    const keys = Array.from(text.matchAll(/^\s*\[(-?)(HKEY[^\]]+)\]/gm));
-    const values = (text.match(/^\s*(?:"[^"]*"|@)\s*=/gm) || []).length;
+    const { keys, values, keySections } = regKeys(text, 'Keys');
     const types = {};
     for (const m of text.matchAll(/=\s*(dword|qword|hex(?:\([0-9a-fA-F]+\))?|"[^"]*")/g)) {
         let t = m[1];
@@ -592,9 +693,7 @@ async function parseReg(file) {
     const autorun = keys.filter((m) => /\\(Run|RunOnce|RunServices|Winlogon|Userinit|Shell)\b/i.test(m[2]));
     if (autorun.length)
         out['⚠ Autorun / persistence keys'] = autorun.length + ' (Run/RunOnce/Winlogon/...)';
-    const keyList = keys.map((m) => (m[1] === '-' ? '[DEL] ' : '') + m[2]);
-    if (keyList.length)
-        out._sections = [{ title: 'Keys (' + keyList.length + ')', node: preBlock(keyList.slice(0, 500).join('\n')) }];
+    out._sections = keySections;
     return out;
 }
 // ---------- .sldreg (SolidWorks Settings Wizard export - a REGEDIT4 file) ----------
@@ -602,8 +701,7 @@ async function parseSldreg(file) {
     const text = await readText(file, 4_000_000);
     if (!/^\s*REGEDIT4/.test(text))
         return null;
-    const keys = Array.from(text.matchAll(/^\s*\[(-?)(HKEY[^\]]+)\]/gm));
-    const values = (text.match(/^\s*(?:"[^"]*"|@)\s*=/gm) || []).length;
+    const { keys, values, keySections } = regKeys(text, 'Registry keys');
     // Product release years from keys like ...\SolidWorks\SOLIDWORKS 2024.
     const versions = Array.from(new Set(Array.from(text.matchAll(/SOLIDWORKS\s+(\d{4})/g)).map((m) => m[1]))).sort();
     // Settings groups: the key segment right after Software\SolidWorks\ (or after a
@@ -627,11 +725,7 @@ async function parseSldreg(file) {
     if (groups.size) {
         sections.push({ title: 'Settings groups (' + groups.size + ')', node: preBlock(Array.from(groups).sort().join('\n')) });
     }
-    const keyList = keys.map((m) => (m[1] === '-' ? '[DEL] ' : '') + m[2]);
-    if (keyList.length)
-        sections.push({ title: 'Registry keys (' + keyList.length + ')', node: preBlock(keyList.slice(0, 500).join('\n')) });
-    if (sections.length)
-        out._sections = sections;
+    out._sections = sections.concat(keySections);
     return out;
 }
 // ---------- pcap / pcapng (basic header) ----------
@@ -822,18 +916,12 @@ const PKCS7_ENCRYPTED_DATA = '1.2.840.113549.1.7.6';
 async function parseP12(file) {
     // Read the whole file (these bundles are small); the MAC lives at the end so a
     // 4 KB head isn't enough. Cap generously.
-    let b;
-    try {
-        b = await readSlice(file, 0, 8_000_000);
-    }
-    catch (_) {
-        return p12Fallback();
-    }
+    const b = await readSlice(file, 0, 8_000_000);
+    if (b[0] !== 0x30)
+        return null; // not a DER SEQUENCE, so not a PFX
     try {
         // PFX ::= SEQUENCE { version INTEGER, authSafe ContentInfo, macData OPTIONAL }
         const pfx = derRead(b, 0);
-        if (pfx.tag !== 0x10 || !pfx.constructed)
-            throw new Error('not a SEQUENCE');
         const top = [...derChildren(b, pfx.content, pfx.end)];
         if (top.length < 2)
             throw new Error('short PFX');
@@ -886,11 +974,15 @@ async function parseP12(file) {
             out['MAC'] = 'none (unsigned integrity)';
         }
         // Scan every OID across the whole DER blob to count bag types & find the PBE
-        // scheme. The contents are encrypted, but bag-type and algorithm OIDs sit in
-        // the plaintext ASN.1 structure surrounding each encrypted blob.
+        // scheme. A shrouded key bag shows its type and algorithm in the plaintext
+        // ASN.1 around the encrypted key, but an encryptedData SafeContents hides
+        // everything in it - and that is where the certificates usually are.
         const bagCounts = {};
         const encAlgos = [];
+        let sealed = false;
         walkOids(b, 0, pfx.end, (oid) => {
+            if (oid === PKCS7_ENCRYPTED_DATA)
+                sealed = true;
             const bag = PKCS12_OIDS[oid];
             if (bag)
                 bagCounts[bag] = (bagCounts[bag] || 0) + 1;
@@ -898,9 +990,9 @@ async function parseP12(file) {
                 encAlgos.push(ENC_OIDS[oid]);
         }, 0);
         const certs = bagCounts['certBag'] || 0;
-        out['Certificates'] = certs;
+        out['Certificates'] = !sealed ? certs : certs ? certs + ' readable, others may be encrypted' : 'encrypted, cannot be counted';
         const hasKey = (bagCounts['keyBag'] || 0) + (bagCounts['pkcs8ShroudedKeyBag'] || 0) > 0;
-        out['Contains private key'] = hasKey ? 'yes' : 'no';
+        out['Contains private key'] = hasKey ? 'yes' : sealed ? 'encrypted, cannot be checked' : 'no';
         const shrouded = (bagCounts['pkcs8ShroudedKeyBag'] || 0) > 0;
         if (shrouded)
             out['Private key bag'] = 'pkcs8ShroudedKeyBag (encrypted)';
@@ -913,8 +1005,8 @@ async function parseP12(file) {
         if (!certs && !hasKey && !encAlgos.length) {
             out['Note'] = 'PBE/MAC-protected - bag contents are encrypted and could not be enumerated.';
         }
-        if (shrouded || authType === PKCS7_ENCRYPTED_DATA || hasKey) {
-            out['⚠ Warning'] = 'Password-protected - holds a private key; keep secret';
+        if (hasKey || sealed) {
+            out['⚠ Warning'] = 'Password-protected - ' + (hasKey ? 'holds' : 'may hold') + ' a private key; keep secret';
         }
         return out;
     }
@@ -1135,10 +1227,10 @@ async function parseStix(file) {
     if (!looksStix && !(j && j.spec_version))
         return null;
     const out = { 'Format': 'STIX threat intelligence' };
-    if (j.spec_version)
-        out['Spec version'] = String(j.spec_version);
-    else
-        out['Spec version'] = '2.0 (inferred)';
+    // 2.0 states it on the bundle, 2.1 on each object.
+    const spec = j.spec_version || (objects.find((o) => o && o.spec_version) || {}).spec_version;
+    if (spec)
+        out['Spec version'] = String(spec);
     out['Objects'] = objects.length;
     const byType = {};
     for (const o of objects) {
@@ -1227,10 +1319,12 @@ async function parseSaz(file) {
         const m = t.match(/^([A-Z]+)\s+(\S+)/);
         if (m) {
             methods[m[1]] = (methods[m[1]] || 0) + 1;
-            try {
-                hosts.add(new URL(m[2], 'http://x/').host || (t.match(/^Host:\s*(\S+)/im) || [])[1]);
+            if (/^https?:/i.test(m[2])) {
+                try {
+                    hosts.add(new URL(m[2]).host);
+                }
+                catch (_) { }
             }
-            catch (_) { }
         }
         const h = (t.match(/^Host:\s*(\S+)/im) || [])[1];
         if (h)
@@ -1312,25 +1406,6 @@ async function parse1pux(file) {
     if (attachments)
         out['Attachment files'] = attachments;
     out['⚠ Warning'] = 'Plaintext export - contains decrypted passwords and secrets; handle with extreme care';
-    return out;
-}
-// ---------- 1Password OPVault: .opvault (bundle / folder upload) ----------
-async function parseOpvault(file, ext, name) {
-    // .opvault is normally a directory bundle; if one inner file is opened we can
-    // still recognise its profile.js / band JSON, but most often this is the
-    // package itself which a browser delivers as an opaque blob - identify only.
-    const fname = (name || file.name || '').toLowerCase();
-    const out = {
-        'Format': '1Password OPVault',
-        'Note': 'AgileBits OPVault is a directory bundle (default/profile.js + band_*.js + AES-GCM-encrypted item bands). Item contents are encrypted with a key derived from the master password (PBKDF2) and cannot be read here - identification only.',
-    };
-    if (/profile\.js$/.test(fname))
-        out['Component'] = 'profile.js (vault profile / KDF parameters)';
-    else if (/band_.*\.js$/.test(fname))
-        out['Component'] = 'band file (encrypted item batch)';
-    else if (/\.opvault$/.test(fname))
-        out['Component'] = 'vault bundle';
-    out['⚠ Warning'] = 'Encrypted password vault - keep confidential';
     return out;
 }
 // ---------- Apple Keychain: .keychain (binary "kych") ----------
@@ -1419,8 +1494,8 @@ async function parseAff4(file) {
     out['Note'] = 'Disk image bytes are stored as compressed/encrypted streams; raw acquisition data is not extracted here.';
     return out;
 }
-// ---------- OpenPGP: .pgp / .gpg / .sig / .asc ----------
-const PGP_PUBKEY_ALGOS = { 1: 'RSA', 2: 'RSA (encrypt-only)', 3: 'RSA (sign-only)', 16: 'Elgamal', 17: 'DSA', 18: 'ECDH', 19: 'ECDSA', 22: 'EdDSA', 23: 'X25519', 25: 'X448', 27: 'Ed25519', 28: 'Ed448' };
+// ---------- OpenPGP: .pgp / .gpg / .sig ----------
+const PGP_PUBKEY_ALGOS = { 1: 'RSA', 2: 'RSA (encrypt-only)', 3: 'RSA (sign-only)', 16: 'Elgamal', 17: 'DSA', 18: 'ECDH', 19: 'ECDSA', 22: 'EdDSA', 25: 'X25519', 26: 'X448', 27: 'Ed25519', 28: 'Ed448' };
 const PGP_TAGS = {
     1: 'Public-Key Encrypted Session Key', 2: 'Signature', 3: 'Symmetric-Key Encrypted Session Key',
     4: 'One-Pass Signature', 5: 'Secret Key', 6: 'Public Key', 7: 'Secret Subkey',
@@ -1459,8 +1534,9 @@ function pgpWalk(b, limit) {
                 headerLen = 6;
             }
             else {
-                break;
-            } // partial body lengths - stop
+                len = Infinity;
+                headerLen = 2;
+            } // partial body lengths: count it, then stop
         }
         else { // old-format packet
             tag = (c >> 2) & 0x0f;
@@ -1478,10 +1554,11 @@ function pgpWalk(b, limit) {
                 headerLen = 5;
             }
             else {
-                break;
-            } // indeterminate length - stop
+                len = Infinity;
+                headerLen = 1;
+            } // indeterminate length: runs to the end of the file
         }
-        if (len < 0 || headerLen == null)
+        if (len < 0)
             break;
         const body = p + headerLen;
         tags[tag] = (tags[tag] || 0) + 1;
@@ -1596,16 +1673,16 @@ function parsePvk(head) {
         return null;
     const r = new Reader(head, true); // little-endian
     const magic = r.u32();
-    if (magic !== 0x1EF1B5B0)
+    if (magic !== 0xB0B5F11E)
         return null;
-    const reserved = r.u32();
+    r.skip(4); // reserved
     const keyType = r.u32();
     const encrypted = r.u32();
     const saltLen = r.u32();
     const keyLen = r.u32();
     const out = {
         'Format': 'Microsoft private key (.pvk)',
-        'Signature': '0x1EF1B5B0',
+        'Signature': '0xB0B5F11E',
         'Key type': keyType === 1 ? 'AT_KEYEXCHANGE' : keyType === 2 ? 'AT_SIGNATURE' : 'type ' + keyType,
         'Encrypted': encrypted ? 'yes (RC2/RC4 password-derived)' : 'no',
     };
@@ -1617,16 +1694,17 @@ function parsePvk(head) {
     out['⚠ Warning'] = 'Contains a PRIVATE key - keep secret';
     return out;
 }
-// ---------- identification-only (rare AND hard) ----------
-function idOnly(format, note) {
-    return () => ({ 'Format': format, 'Note': note });
-}
 // ---------- dispatch ----------
 export const PARSERS = {
     // PEM keys
     key: (c) => parsePemKey(c.file, c.ext),
     pub: (c) => parsePemKey(c.file, c.ext),
-    p8: (c) => parseP8(c.file),
+    p8: (c) => parseP8(c),
+    // X.509 certificates (PEM or DER)
+    crt: (c) => parseCert(c.file),
+    cer: (c) => parseCert(c.file),
+    pem: (c) => parseCert(c.file),
+    der: (c) => parseCert(c.file),
     // PEM certificate-adjacent (identify + note)
     csr: (c) => parsePemIdentify(c.file, 'PKCS#10 Certificate Signing Request (.csr)', ['CERTIFICATE REQUEST', 'NEW CERTIFICATE REQUEST'], 'Subject DN, requested SANs and public key are in the DER body (full ASN.1 decode not performed)'),
     crl: (c) => parsePemIdentify(c.file, 'X.509 Certificate Revocation List (.crl)', ['X509 CRL', 'CRL'], 'Issuer, update times and revoked serials are in the DER body (full ASN.1 decode not performed)'),
@@ -1675,7 +1753,11 @@ export const PARSERS = {
     // HTTP debug + password manager exports
     saz: (c) => parseSaz(c.file),
     '1pux': (c) => parse1pux(c.file),
-    opvault: (c) => parseOpvault(c.file, c.ext, c.file && c.file.name),
+    opvault: () => ({
+        'Format': '1Password OPVault',
+        'Note': 'AgileBits OPVault is a directory bundle (default/profile.js + band_*.js + AES-GCM-encrypted item bands). Item contents are encrypted with a key derived from the master password (PBKDF2) and cannot be read here - identification only.',
+        '⚠ Warning': 'Encrypted password vault - keep confidential',
+    }),
     // Apple Keychain
     keychain: (c) => parseKeychain(c.head),
     // Forensic disk images
@@ -1685,12 +1767,12 @@ export const PARSERS = {
     kdb: (c) => parseKdb(c.head),
     pvk: (c) => parsePvk(c.head),
     // Identification-only: rare AND hard (need ASN.1 / proprietary binary walkers)
-    kdbx: idOnly('KeePass database (KDBX)', 'Encrypted password database (AES/ChaCha20, AES-KDF or Argon2). Contents are not decryptable without the master key - identification only.'),
-    evtx: idOnly('Windows Event Log (EVTX)', 'ElfFile chunked binary event log. Identification only - requires the EVTX binary-XML chunk walker.'),
-    pf: idOnly('Windows Prefetch (.pf)', 'SCCA execution trace (often MAM-compressed on Win10+). Identification only - requires the prefetch decompressor/parser.'),
-    hive: idOnly('Windows Registry hive', 'regf binary registry hive. Identification only - requires the hive cell walker.'),
-    dmp: idOnly('Crash / memory dump (.dmp)', 'Minidump (MDMP) or full memory dump. Identification only - requires the dump stream-directory parser.'),
-    e01: idOnly('EnCase forensic image (E01/EWF)', 'Expert Witness Format acquisition image. Identification only - requires the EWF section parser.'),
-    etl: idOnly('Event Trace Log (.etl)', 'Windows ETW trace buffers (WMI_BUFFER). Identification only - requires the ETW buffer parser.'),
+    kdbx: ident('KeePass database (KDBX)', 'Encrypted password database (AES/ChaCha20, AES-KDF or Argon2). Contents are not decryptable without the master key - identification only.'),
+    evtx: ident('Windows Event Log (EVTX)', 'ElfFile chunked binary event log. Identification only - requires the EVTX binary-XML chunk walker.'),
+    pf: ident('Windows Prefetch (.pf)', 'SCCA execution trace (often MAM-compressed on Win10+). Identification only - requires the prefetch decompressor/parser.'),
+    hive: ident('Windows Registry hive', 'regf binary registry hive. Identification only - requires the hive cell walker.'),
+    dmp: ident('Crash / memory dump (.dmp)', 'Minidump (MDMP) or full memory dump. Identification only - requires the dump stream-directory parser.'),
+    e01: ident('EnCase forensic image (E01/EWF)', 'Expert Witness Format acquisition image. Identification only - requires the EWF section parser.'),
+    etl: ident('Event Trace Log (.etl)', 'Windows ETW trace buffers (WMI_BUFFER). Identification only - requires the ETW buffer parser.'),
 };
 //# sourceMappingURL=parsers-security.js.map

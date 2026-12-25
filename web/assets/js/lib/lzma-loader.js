@@ -20,7 +20,7 @@ const MAX_DICT = DECOMP_DICT_MAX;
 // Decompress a legacy .lzma byte buffer. Returns the decompressed Uint8Array, or
 // null on any failure (unsupported, corrupt, over a cap, or load error) so the
 // caller can fall back to header-only identification.
-export async function lzmaDecompress(bytes) {
+export async function lzmaDecompress(input) {
     try {
         if (!(window.LZMA && window.LZMA.Decoder)) {
             await loadScript('assets/vendor/lzma/lzma-decode.js');
@@ -28,7 +28,6 @@ export async function lzmaDecompress(bytes) {
         const LZMA = window.LZMA;
         if (!LZMA || typeof LZMA.Decoder !== 'function')
             return null;
-        const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
         if (input.length < 13)
             return null;
         // Input stream: byte-at-a-time reader; reads past the end yield 0 (the

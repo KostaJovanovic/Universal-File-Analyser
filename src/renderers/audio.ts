@@ -15,7 +15,8 @@ import { peekContainer, adtsToM4a, readTagBPM, extractCoverArt, readAudioTags } 
 import { analyzeTranscode, analyzeUltrasonic, analyzeMainsHum } from './audio-forensics.js';
 import { audioDspPasses } from './audio-dsp.js';
 import { canOffloadDsp, runAudioDsp } from './audio-dsp-client.js';
-import { makePlayer, playerAudioNode, onSharedVolume, sharedVolume } from './audio-player.js';
+import { makePlayer, playerAudioNode, onSharedVolume } from './audio-player.js';
+import { IS_IOS, advPanel } from './media-ui.js';
 import { encodeWav } from './video-avi.js';
 import { reverseAudioBufferToWav } from './media-reverse.js';
 // Constants only (no WASM/worker) - safe to load eagerly; the picker and the
@@ -23,10 +24,6 @@ import { reverseAudioBufferToWav } from './media-reverse.js';
 import { MDX_MODELS } from '../lib/mdx-model.js';
 import { DFN_MODEL } from '../lib/dfn-model.js';
 import { FFMPEG_MEMFS_MAX, PCM_DECODE_SAMPLES_MAX, SCAN_SMALL, AUDIO_DEFER_RAW_MAX } from '../core/limits.js';
-
-// Re-exported so existing importers (e.g. video.js) can keep importing the
-// transport from this module.
-export { makePlayer };
 
 let audioCtx: AudioContext|null = null;
 function ctx() {
@@ -205,7 +202,7 @@ function attachScrub(lineEl: HTMLDivElement, seekFromClientX: (x: number) => voi
   }, { passive: false });
 }
 
-function renderVectorscope(canvas: HTMLCanvasElement, left: string|any[], right: string|any[]) {
+function renderVectorscope(canvas: HTMLCanvasElement, left: Float32Array, right: Float32Array) {
   const size = canvas.width;
   const ctxC = canvas.getContext('2d')!;
   ctxC.fillStyle = '#1a1a1a';
@@ -603,11 +600,19 @@ function makeSpecScrollbar(scrollEl: HTMLDivElement) {
 
   return { el: root, update };
 }
-// Save the canvas as a PNG download (shared by both spectrogram panels).
-function specSavePng(canvas: HTMLCanvasElement, basename: string) {
+// Browsers silently refuse to paint a canvas past their size limit: 16384 px a side in
+// Chromium (Firefox 32767, iOS Safari less, by total area).
+const SPEC_CANVAS_MAX_W = 16384;
+// Save the canvas as a PNG download (shared by both spectrogram panels). `btn` says so
+// when the browser cannot encode a picture that size.
+function specSavePng(canvas: HTMLCanvasElement, basename: string, btn: HTMLButtonElement) {
   canvas.toBlob((blob: Blob|null) => {
-    if (!blob) return;
-    downloadBlob((basename || 'spectrogram') + '.png', blob);
+    if (blob) { downloadBlob((basename || 'spectrogram') + '.png', blob); return; }
+    const label = btn.lastChild!, orig = label.nodeValue;   // the text only, not the icon
+    if (btn.disabled) return;
+    btn.disabled = true;
+    label.nodeValue = 'Too large to save';
+    setTimeout(() => { label.nodeValue = orig; btn.disabled = false; }, 2500);
   }, 'image/png');
 }
 
@@ -653,7 +658,7 @@ function openSpecSaveModal(heightOpts: any[], zoomOpts: any[], curHeight: string
 }
 // Wire fullscreen for a spectrogram card: the toggle button, a floating ✕ exit
 // button (shown only in fullscreen via CSS), and the fullscreenchange handlers.
-// `onChange(isFullscreen)` lets each panel do its own resize. Shared by both panels.
+// `onChange(isFullscreen)` lets the panel do its own resize.
 function attachFullscreen(card: HTMLElement, fsBtn: HTMLButtonElement|null, allowFs: boolean, sig: AbortSignal|null|undefined, onChange: (fs: boolean) => void) {
   if (!allowFs || !fsBtn) return () => {};
   const isFs = () => document.fullscreenElement === card;
@@ -680,13 +685,15 @@ function attachFullscreen(card: HTMLElement, fsBtn: HTMLButtonElement|null, allo
   };
 }
 
-// --- Custom player (replaces native <audio>/<video> controls) ---
-// --- Spectrogram UI panel (shared for file + recording) ---
-export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleRate: number, opts: any = {}) {
+// --- Spectrogram UI panel of a loaded file ---
+function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleRate: number, opts: {
+  audioEl: HTMLAudioElement; audioBuffer: AudioBuffer; signal: AbortSignal; statsMount: HTMLElement;
+  basename: string; soloChannel: number|null; stereoSink?: any; loud?: any;
+}) {
   // firstPaint rides on the card so callers can await the deferred compute.
-  const card = el('div', { class: 'anr-card anr-spec-card anr-spec-fillable' }) as
-    HTMLDivElement & { firstPaint?: Promise<void> };
-  const panelListenerOpts = opts.signal ? { signal: opts.signal } : undefined;
+  const card = el('div', { class: 'anr-card anr-spec-card' }) as
+    HTMLDivElement & { firstPaint: Promise<void> };
+  const panelListenerOpts = { signal: opts.signal };
 
   // Isolate-frequencies state. Declared up here because the pan/seek guards below
   // and recompute's band repositioning reference it; the tool itself is wired up
@@ -699,14 +706,6 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
   const SPEC_LOG_MIN = 10;
   const isoBands: any[] = [];   // { lo, hi, el, row, fromIn, toIn }
   let isoActive = false;
-  // 'bands' = the frequency band-stop tool (manual bands + solo presets, which are
-  // just complement cuts). 'karaoke' = centre-cancel vocal removal (stereo L-R).
-  let isoMode = 'bands';
-  // The karaoke "deadzone" overlay (assigned when the interactive tool wires up).
-  // Karaoke cancels centre content across the whole spectrum, but the removed
-  // energy that matters is the vocal, so we draw it over the vocal band.
-  let karaokeOverlay: HTMLDivElement|null = null;
-  const KARAOKE_LO = 300, KARAOKE_HI = 3400;
 
   const [specH, specHelp] = h3help('Spectrogram',
     '<strong>Axis</strong> Log spaces the pitches the way we hear them, so each step up an octave takes the same room (closer to human hearing). Linear spaces frequencies evenly in hertz instead.<br>' +
@@ -715,7 +714,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     '<strong>Window</strong> A smoothing shape applied to each block before the FFT. Hann is a good default; Blackman further cuts smearing between nearby pitches (spectral leakage); Rect (rectangular) applies no smoothing.<br>' +
     '<strong>Colour</strong> The colour scheme used to show loudness. Magma, viridis and inferno keep equal loudness steps looking equally different (perceptually uniform).<br>' +
     '<strong>Zoom</strong> Horizontal zoom. Stretches the time axis so you can see finer detail.<br>' +
-    '<strong>Height</strong> Vertical size of the spectrogram canvas in pixels. In fullscreen, “Fill” stretches it to the whole screen; pick a pixel value for a fixed size instead.');
+    '<strong>Height</strong> Vertical size of the spectrogram canvas in pixels.');
   card.appendChild(specH);
   card.appendChild(specHelp);
 
@@ -753,69 +752,57 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
   const sensLabel = el('label', { class: 'anr-resettable', title: 'Click to reset to 100%' }, 'Sensitivity');
   const sensCtl = el('div', { class: 'anr-control' }, [sensLabel, sensWrap, sensOut]);
 
-  const sIco = specIco;
-  const saveBtn = el('button', { type: 'button', class: 'anr-btn' }, [sIco('<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 1v8M3 6l4 4 4-4"/><path d="M1 11v2h12v-2"/></svg>'), 'Save PNG']);
+  const saveBtn = el('button', { type: 'button', class: 'anr-btn' }, [specIco('<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 1v8M3 6l4 4 4-4"/><path d="M1 11v2h12v-2"/></svg>'), 'Save PNG']);
   // Reverse: flip the decoded sound end-to-end and push the result back through
   // the analyser as a new file, so the reversed audio gets a full analysis of its
   // own - its own spectrogram, waveform, loudness, key - rather than just a second
-  // player. Only offered where we hold the decoded buffer (the mic/live panel
-  // below builds its own action row and has none).
-  const revBtn = opts.audioBuffer
-    // Anticlockwise circling arrow. Geometry is a 4.3 radius about (7,7) with a
-    // 2.4 arrowhead, which keeps every point inside 1.95..13.68 - so with the 1.5
-    // stroke (0.75 either side) nothing touches the 14x14 box. The first attempt
-    // clipped along the top because its arc ran to the very edge of the viewBox.
-    ? el('button', { type: 'button', class: 'anr-btn' }, [sIco('<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 2.7A4.3 4.3 0 1 0 11.04 5.53"/><path d="M10.54 7.88 11.04 5.53 12.93 7.01"/></svg>'), 'Reverse'])
-    : null;
-  if (revBtn) {
-    revBtn.addEventListener('click', () => {
-      revBtn.disabled = true;
-      // Only the trailing text node - keep the icon in place.
-      revBtn.lastChild!.nodeValue = 'Reversing…';
-      // Defer a frame so that label repaints before the synchronous reverse.
-      setTimeout(() => {
-        let blob;
-        try { blob = reverseAudioBufferToWav(opts.audioBuffer); }
-        catch (_) { revBtn.disabled = false; revBtn.lastChild!.nodeValue = 'Reverse failed'; return; }
-        const f = new File([blob], (opts.basename || 'audio') + '_reversed.wav', { type: 'audio/wav' });
-        if (window._anrHandleFile) window._anrHandleFile(f);
-        else { revBtn.disabled = false; revBtn.lastChild!.nodeValue = 'Reverse'; }
-      }, 0);
-    });
-  }
+  // player.
+  // Anticlockwise circling arrow. Geometry is a 4.3 radius about (7,7) with a
+  // 2.4 arrowhead, which keeps every point inside 1.95..13.68 - so with the 1.5
+  // stroke (0.75 either side) nothing touches the 14x14 box. The first attempt
+  // clipped along the top because its arc ran to the very edge of the viewBox.
+  const revBtn = el('button', { type: 'button', class: 'anr-btn' }, [specIco('<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 2.7A4.3 4.3 0 1 0 11.04 5.53"/><path d="M10.54 7.88 11.04 5.53 12.93 7.01"/></svg>'), 'Reverse']);
+  revBtn.addEventListener('click', () => {
+    revBtn.disabled = true;
+    // Only the trailing text node - keep the icon in place.
+    revBtn.lastChild!.nodeValue = 'Reversing…';
+    // Defer a frame so that label repaints before the synchronous reverse.
+    setTimeout(() => {
+      let blob;
+      try { blob = reverseAudioBufferToWav(opts.audioBuffer); }
+      catch (_) { revBtn.disabled = false; revBtn.lastChild!.nodeValue = 'Reverse failed'; return; }
+      const f = new File([blob], (opts.basename || 'audio') + '_reversed.wav', { type: 'audio/wav' });
+      if (window._anrHandleFile) window._anrHandleFile(f);
+      else { revBtn.disabled = false; revBtn.lastChild!.nodeValue = 'Reverse'; }
+    }, 0);
+  });
 
   // Settings are organised into labelled, hairline-divided groups (segmented):
   // View (how it looks) - Resolution (analysis params) - Actions (buttons).
-  const ctl = specCtl, group = specGroup;
-
-  controls.appendChild(group('View', [
-    ctl('Axis', toggle),
-    ctl('Colour', cmapSel),
+  controls.appendChild(specGroup('View', [
+    specCtl('Axis', toggle),
+    specCtl('Colour', cmapSel),
     sensCtl,
-    ctl('Zoom', zoomSel),
-    // Height is hidden in fullscreen (the canvas auto-fills there).
-    el('div', { class: 'anr-control anr-ctl-height' }, [el('label', {}, 'Height'), heightSel]),
+    specCtl('Zoom', zoomSel),
+    specCtl('Height', heightSel),
   ]));
   controls.appendChild(specAdvanced([
-    ctl('Mode', modeSel),
-    ctl('FFT', fftSel),
-    ctl('Window', winSel),
+    specCtl('Mode', modeSel),
+    specCtl('FFT', fftSel),
+    specCtl('Window', winSel),
   ]));
 
-  const actions: HTMLElement[] = [ctl('', saveBtn)];
-  if (revBtn) actions.push(ctl('', revBtn));
-  // Isolate frequencies (band-stop) - only offered when driving file playback.
-  const isoBtn = opts.audioEl
-    ? el('button', { type: 'button', class: 'anr-btn anr-iso-toggle' }, [sIco('<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 4h5M9 4h4M1 10h4M8 10h5"/><circle cx="7.5" cy="4" r="1.6" fill="currentColor" stroke="none"/><circle cx="6.5" cy="10" r="1.6" fill="currentColor" stroke="none"/></svg>'), 'Isolate'])
-    : null;
-  if (isoBtn) {
-    actions.unshift(ctl('', isoBtn));   // Isolate sits leftmost in the Actions row
-    // Divider between the Isolate tool and the plain Save PNG / Reverse actions.
-    actions.splice(1, 0, el('span', { class: 'anr-spec-actdiv', 'aria-hidden': 'true' }, '|'));
-  }
+  // Isolate frequencies (band-stop), leftmost, with a divider before the plain
+  // Save PNG / Reverse actions.
+  const isoBtn = el('button', { type: 'button', class: 'anr-btn anr-iso-toggle' }, [specIco('<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 4h5M9 4h4M1 10h4M8 10h5"/><circle cx="7.5" cy="4" r="1.6" fill="currentColor" stroke="none"/><circle cx="6.5" cy="10" r="1.6" fill="currentColor" stroke="none"/></svg>'), 'Isolate']);
   // The Actions group lives in its own row UNDER the scrubber (appended after the
   // transport below), separate from the settings controls above the canvas.
-  const actionsBar = el('div', { class: 'anr-controls anr-spec-actions' }, [group('Actions', actions)]);
+  const actionsBar = el('div', { class: 'anr-controls anr-spec-actions' }, [specGroup('Actions', [
+    specCtl('', isoBtn),
+    el('span', { class: 'anr-spec-actdiv', 'aria-hidden': 'true' }, '|'),
+    specCtl('', saveBtn),
+    specCtl('', revBtn),
+  ])]);
   card.appendChild(controls);
 
   // --- spectrogram body ---
@@ -854,7 +841,6 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
   // the inner block that call was an out-of-scope ReferenceError that killed the
   // rest of the abort path (the media stopper was never unregistered).
   let blendCleanup: (() => void)|null = null;
-  let specTransport: HTMLDivElement|null = null;     // the under-spectrogram makePlayer; the blend delegates to it while active
   let blendApplyIso: (() => void)|null = null;     // set while blend owns audio: re-route its stems through the isolate band-stop
   let blendReanalyse: (() => void)|null = null;    // set while blend owns the canvas: re-run the stem STFTs for new fft/window/mode
 
@@ -864,7 +850,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
   const blendStopper = () => { try { if (blendPause) blendPause(); } catch (_) {} };
   (window._anrMediaStoppers = window._anrMediaStoppers || new Set()).add(blendStopper);
 
-  if (opts.audioEl) {
+  {
     const specLine = el('div', { class: 'anr-playhead' });
     canvasWrap.appendChild(specLine);
     const audioDur = () => opts.audioEl.duration || (samples.length / sampleRate);
@@ -974,10 +960,9 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
   const scrollbar = makeSpecScrollbar(scrollEl);
   card.appendChild(scrollbar.el);
 
-  if (opts.audioEl) {
-    specTransport = makePlayer(opts.audioEl, samples.length / sampleRate, { signal: opts.signal });
-    card.appendChild(el('div', { class: 'anr-spec-transport' }, [specTransport]));
-  }
+  // The blend drives this transport while it owns the canvas.
+  const specTransport = makePlayer(opts.audioEl, samples.length / sampleRate, { signal: opts.signal });
+  card.appendChild(el('div', { class: 'anr-spec-transport' }, [specTransport]));
 
   // The vocal<->instrumental blend slider (renderBlend) mounts here once AI
   // separation finishes - between the scrubber and the actions row - so it sits
@@ -985,8 +970,6 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
   const blendMount = el('div', { class: 'anr-blend-mount' });
   card.appendChild(blendMount);
 
-  // Actions row sits under the scrubber (or directly under the canvas when there's
-  // no transport).
   card.appendChild(actionsBar);
 
   const stats = el('div', { class: 'anr-spec-stats' });
@@ -995,17 +978,15 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
   const status = el('span', { class: 'anr-spec-status' }, 'computing…');
   const statsHead = specStatsHead();
   statsHead.appendChild(status);
-  // The "Analysis" block normally rides at the foot of this card, but the file
-  // renderer hands us an external mount (opts.statsMount) so it can live in the
-  // File info card instead. It still updates live from recompute()/renderOnly()
-  // - the mount is cleared and refilled here (a channel switch recreates us).
+  // The "Analysis" block lives in the File info card. It still updates live from
+  // recompute()/renderOnly() - the mount is cleared and refilled here (a channel
+  // switch recreates us).
   const statsBlock = el('div', { class: 'anr-spec-statsblock' }, [statsHead, stats]);
-  if (opts.statsMount) { opts.statsMount.innerHTML = ''; opts.statsMount.appendChild(statsBlock); }
-  else card.appendChild(statsBlock);
+  opts.statsMount.innerHTML = ''; opts.statsMount.appendChild(statsBlock);
 
   let state = {
     mode: 'stft', scale: 'log', cmap: 'magma', fftSize: 2048, winName: 'hann',
-    zoom: 1, height: 320 as number | 'fill', dbFloor: -90
+    zoom: 1, height: 320, dbFloor: -90
   };
   let cached: any = null;
   // Loudest-moment figure for the Peak stat - signal-only, so compute it once. The
@@ -1022,18 +1003,13 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     if (_resolveFirstPaint) { const r = _resolveFirstPaint; _resolveFirstPaint = null; r(); }
   }
 
-  function isFs() { return document.fullscreenElement === card; }
   function availableWidth() {
     const total = wrap.clientWidth || 600;
     return Math.max(200, total - 44 - 4);
   }
   function sizeCanvas() {
     const baseW = availableWidth();
-    // Cap the bitmap width: browsers silently refuse to paint a canvas wider than
-    // their max dimension, so at high zoom on a wide window we clamp rather than
-    // render blank. Chromium's per-dimension limit is 16384 (Firefox 32767,
-    // iOS Safari lower via total area), so 16384 is the safe cross-browser cap.
-    const w = Math.min(16384, Math.max(200, Math.round(baseW * state.zoom)));
+    const w = Math.min(SPEC_CANVAS_MAX_W, Math.max(200, Math.round(baseW * state.zoom)));
     canvas.width = w;
     canvas.style.width = w + 'px';
     axisX.style.width = w + 'px';
@@ -1044,27 +1020,8 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     // overflows it and the playhead's % mapped against the viewport, not the zoomed
     // canvas. That parked the line at ~1/zoom of its true position once zoomed in.
     canvasWrap.style.width = w + 'px';
-    if (isFs()) {
-      // In fullscreen the canvas always fills its box via CSS (height:100%). The Height
-      // control changes the BOX (the .anr-spec-wrap) height, not the canvas directly -
-      // via a class + CSS var - so the canvas AND the y-axis resize together and stay
-      // aligned. 'fill' drops the fixed height and lets the box grow to the whole screen.
-      if (state.height === 'fill') {
-        card.classList.remove('is-spec-fixed-h');
-      } else {
-        card.style.setProperty('--spec-fixed-h', state.height + 'px');
-        card.classList.add('is-spec-fixed-h');
-      }
-      // Read the resolved height (set by the class/var above) to size the bitmap.
-      canvas.style.height = '100%';
-      canvas.height = Math.max(160, canvas.clientHeight || 160);
-    } else {
-      // Windowed: the canvas height is the chosen pixel value directly.
-      card.classList.remove('is-spec-fixed-h');
-      const h = state.height === 'fill' ? 320 : state.height;
-      canvas.style.height = h + 'px';
-      canvas.height = h;
-    }
+    canvas.style.height = state.height + 'px';
+    canvas.height = state.height;
   }
 
   // renderSpectrogram samples ONE column per output pixel, so computing more time
@@ -1119,7 +1076,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
           spec = computeReassignedSpectrogram(samples, sampleRate, params);
         } else {
           spec = await runAudioTask(() => stale() ? null : computeSpectrogramAsync(samples, sampleRate,
-            Object.assign({}, params, { shouldAbort: stale })), opts.signal).catch(() => null);
+            Object.assign({}, params, { shouldAbort: stale })), opts.signal);
           if (spec == null) return;   // superseded mid-compute - a newer recompute owns the canvas
         }
         if (stale()) return;
@@ -1137,7 +1094,9 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       const ms = (performance.now() - t0).toFixed(0);
       status.textContent = `${cached.spec.frames} frames × ${cached.spec.bins} bins | ${canvas.width}×${canvas.height} px | ${ms} ms`;
     } catch (e) {
-      try { console.warn('[audio] spectrogram recompute failed:', e); } catch (_) {}
+      if ((e && e.name === 'AbortError') || myToken !== computeToken) return;
+      console.warn('[audio] spectrogram recompute failed:', e);
+      status.textContent = 'Could not compute the spectrogram' + (e && e.message ? ' (' + e.message + ')' : '') + '. Try a smaller FFT or zoom.';
     } finally {
       // Resolve the loader only for the compute that actually painted (the current
       // token), so a superseded run doesn't clear the bar before the winner lands.
@@ -1188,7 +1147,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     scrollEl.scrollLeft = frac * (canvasWrap.clientWidth || canvas.width) - off;
   }, { passive: false });
   heightSel.addEventListener('change', () => {
-    state.height = heightSel.value === 'fill' ? 'fill' : parseInt(heightSel.value, 10);
+    state.height = parseInt(heightSel.value, 10);
     recompute();
   });
   // The repaint is heavy (a full-canvas redraw), so doing it synchronously on
@@ -1225,32 +1184,25 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
   // drags the display sensitivity along the same 100..225 range, so a boosted-quiet
   // clip's spectrogram brightens to match what you now hear. Only while the user
   // hasn't set sensitivity by hand, and only for the boosted range (a level below
-  // 100% leaves sensitivity at its 100% floor). Skipped when this panel isn't
-  // driving live audio (no volume control to follow).
-  if (opts.audioEl) {
-    const mirror = (level: number) => { if (!sensManual) applySensitivity(Math.max(100, Math.min(225, Math.round(level * 100)))); };
-    mirror(sharedVolume());                 // adopt an already-boosted level on mount
-    const unsub = onSharedVolume((level: number) => {
-      if (!sensIn.isConnected) { unsub(); return; }   // panel gone - drop the subscription
-      mirror(level);
-    });
-  }
+  // 100% leaves sensitivity at its 100% floor).
+  const unsubVolume = onSharedVolume((level: number) => {
+    if (!sensManual) applySensitivity(Math.max(100, Math.min(225, Math.round(level * 100))));
+  });
 
   saveBtn.addEventListener('click', () => {
     const heightOpts = ['240', '320', '420', '560', '720', '900'];
     const zoomOpts = ['1', '1.5', '2', '3', '4', '6', '8', '12', '16', '24', '32', '48'];
-    const curH = (state.height === 'fill' || !state.height) ? '720' : String(state.height);
-    const curZ = String(state.zoom);
-    openSpecSaveModal(heightOpts, zoomOpts, curH, curZ, (hVal: string, zVal: string) => {
+    openSpecSaveModal(heightOpts, zoomOpts, String(state.height), String(state.zoom), (hVal: string, zVal: string) => {
       // Render the chosen size off-screen from the cached spectrum so the export
       // honours the picked Height/Zoom without disturbing the on-screen panel.
-      if (!cached || !cached.spec) { specSavePng(canvas, opts.basename); return; }
-      const w = Math.min(30000, Math.max(200, Math.round(availableWidth() * parseFloat(zVal))));
+      const spec = blendSpec || (cached && cached.spec);
+      if (!spec) { specSavePng(canvas, opts.basename, saveBtn); return; }
+      const w = Math.min(SPEC_CANVAS_MAX_W, Math.max(200, Math.round(availableWidth() * parseFloat(zVal))));
       const h = parseInt(hVal, 10) || 320;
       const out = el('canvas');
       out.width = w; out.height = h;
-      renderSpectrogram(out, cached.spec, { scale: state.scale, colormap: state.cmap, dbFloor: state.dbFloor, minHz: state.scale === 'log' ? SPEC_LOG_MIN : 0 });
-      specSavePng(out, opts.basename);
+      renderSpectrogram(out, spec, { scale: state.scale, colormap: state.cmap, dbFloor: state.dbFloor, minHz: state.scale === 'log' ? SPEC_LOG_MIN : 0 });
+      specSavePng(out, opts.basename, saveBtn);
     });
   });
 
@@ -1283,29 +1235,15 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       b.el.style.top = ((1 - fb) * 100) + '%';
       b.el.style.height = Math.max(0, (fb - fa) * 100) + '%';
     }
-    // Karaoke overlay tracks the vocal band on the same axis as the bands.
-    if (karaokeOverlay && karaokeOverlay.style.display !== 'none') {
-      const fa = freqToFrac(KARAOKE_LO), fb = freqToFrac(KARAOKE_HI);
-      karaokeOverlay.style.top = ((1 - fb) * 100) + '%';
-      karaokeOverlay.style.height = Math.max(0, (fb - fa) * 100) + '%';
-    }
   }
 
-  // The interactive tool filters live playback, so it only wires up when the panel
-  // is driving a file (opts.audioEl). Without one, the helpers above stay harmless
-  // no-ops (isoBands never gets entries).
-  if (opts.audioEl && isoBtn) {
+  {
     const clampHz = (v: string|number) => Math.max(1, Math.min(Math.round(NYQ), Math.round(+v || 0)));
 
     // Overlay layer over the canvas (pointer-events off - the drag handler lives on
     // canvasWrap). Hidden until isolate is switched on.
     const bandLayer = el('div', { class: 'anr-spec-bandlayer', style: 'display:none;' });
     canvasWrap.appendChild(bandLayer);
-    // Karaoke (Remove vocals) is a stereo centre-cancel. It has no single band, but
-    // the removed energy that matters is the vocal, so draw the deadzone over the
-    // vocal range (positioned by positionBands, toggled by rebuildGraph).
-    karaokeOverlay = el('div', { class: 'anr-spec-karaoke', style: 'display:none;' });
-    bandLayer.appendChild(karaokeOverlay);
 
     // --- control panel (presets + band list + numeric editing) ---
     const bandList = el('div', { class: 'anr-iso-list' });
@@ -1333,7 +1271,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     // beside them, so they belong to Isolate; the AI panel covers only the models.
     const isoHelpBtn = el('button', { type: 'button', class: 'anr-info-btn', title: 'About isolating frequencies' }, '[?]');
     const isoHelpPanel = el('div', { class: 'anr-info-panel is-hidden', html:
-      'Keep or cut ranges of pitch across the whole track. The <strong>presets</strong> are one-tap character filters: a muffled low-pass (<strong>Underwater</strong>), a tinny band-pass (<strong>Radio</strong>) or a scooped mid notch (<strong>Hollow</strong>). <strong>Add band</strong> - or dragging vertically on the spectrogram - cuts an exact range you choose, and you can stack as many bands as you like. This is ordinary EQ, so it is instant, but rough: it cannot tell a voice from a guitar playing the same notes. For a true split, use <strong>Separation</strong> in the Actions row. <strong>Export</strong> writes whatever you are hearing to a WAV file.' });
+      'Keep or cut ranges of pitch across the whole track. The <strong>presets</strong> are one-tap character filters: a muffled low-pass (<strong>Underwater</strong>), a tinny band-pass (<strong>Radio</strong>) or a scooped mid notch (<strong>Hollow</strong>). <strong>+ Custom band</strong> - or dragging vertically on the spectrogram - cuts an exact range you choose, and you can stack as many bands as you like. This is ordinary EQ, so it is instant, but rough: it cannot tell a voice from a guitar playing the same notes. For a true split, use <strong>Separation</strong> in the Actions row. <strong>Download WAV</strong> writes whatever you are hearing to a file.' });
     wireInfoToggle(isoHelpBtn, isoHelpPanel);
     const isoLabel = el('span', { class: 'anr-iso-seclabel' }, 'Isolate');
     isoLabel.appendChild(isoHelpBtn);
@@ -1352,9 +1290,9 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     // ---- Actions row mount ----
     // Sit AI separation directly beside Isolate: both pull a part out of the mix, so
     // they read as a pair, ahead of the divider that separates them from the plain
-    // Save PNG / Fullscreen actions. Mounted here rather than built into `actions`
-    // above because this block owns the button and all its wiring.
-    if (isoBtn.parentElement) isoBtn.parentElement.after(ctl('', aiBtn));
+    // Save PNG / Reverse actions. Mounted here rather than in the Actions row above
+    // because this block owns the button and all its wiring.
+    isoBtn.parentElement!.after(specCtl('', aiBtn));
     // Which AI model the Separate button uses. "standard" (Kim Vocal 2) is the
     // cleaner, heavier default; "lite" (UVR-MDX-NET 1) is roughly half the download
     // and lighter to run - meant for phones / slower machines. The models are
@@ -1511,24 +1449,11 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       }
       return prev;
     }
-    // Karaoke centre-cancel: mono L-R, which drops anything panned dead-centre -
-    // typically the lead vocal. Needs a stereo input; the output is mono.
-    function buildKaraoke(c: BaseAudioContext, input: AudioNode, track?: any[]|undefined) {
-      const splitter = c.createChannelSplitter(2);
-      const inv = c.createGain(); inv.gain.value = -1;
-      const sum = c.createGain();
-      if (track) track.push(splitter, inv, sum);
-      input.connect(splitter);
-      splitter.connect(sum, 0);   // L  -> sum
-      splitter.connect(inv, 1);   // R  -> invert
-      inv.connect(sum);           // -R -> sum
-      return sum;
-    }
     // Solo one source channel (0 = L, 1 = R, 2 = C, ...): route only that channel to
     // BOTH outputs so you actually hear it, centred. Drives the Channel picker's
     // L/R/etc. buttons - selecting a single channel now plays just that channel.
     function buildChannelSolo(c: BaseAudioContext, input: AudioNode, channel: number, track: any[]) {
-      const nch = (opts.audioBuffer && opts.audioBuffer.numberOfChannels) || 2;
+      const nch = opts.audioBuffer.numberOfChannels;
       const ch = Math.max(0, Math.min(nch - 1, channel));
       const splitter = c.createChannelSplitter(nch);
       const merger = c.createChannelMerger(2);
@@ -1539,8 +1464,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       return merger;
     }
     function rebuildGraph() {
-      // The AI blend plays through its own AudioContext (buildKaraoke/buildStops on
-      // that graph), so mirror every isolate change onto it too - BEFORE the
+      // The AI blend plays through its own AudioContext (buildStops on that graph), so mirror every isolate change onto it too - BEFORE the
       // audioNode guard, since the blend can be the only thing playing (the file's
       // own source is created lazily on first play and may not exist yet).
       if (blendApplyIso) blendApplyIso();
@@ -1553,15 +1477,11 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       try { tap.disconnect(); } catch (_) {}
       for (const n of filterNodes) { try { n.disconnect(); } catch (_) {} }
       filterNodes = [];
-      // Vocal-band deadzone indicator for karaoke mode; positionBands() places it.
-      karaokeOverlay!.style.display = (isoActive && isoMode === 'karaoke') ? '' : 'none';
-      if (isoActive && isoMode === 'karaoke') positionBands();
       // Channel solo first, so any frequency isolation below runs on the soloed
       // channel. When no channel is soloed this is a no-op (stage stays the tap).
       let stage = tap;
       if (soloChannel != null) stage = buildChannelSolo(c, stage, soloChannel, filterNodes);
       if (!isoActive) { stage.connect(sink); return; }
-      if (isoMode === 'karaoke') { buildKaraoke(c, stage, filterNodes).connect(sink); return; }
       const merged = computeMerged();
       if (!merged.length) { stage.connect(sink); return; }
       buildStops(c, stage, merged, filterNodes).connect(sink);
@@ -1570,7 +1490,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     // already routed (a prior solo / volume boost / isolate created the shared node) -
     // so this freshly-rebuilt panel owns the correct graph (and a switch back to Mix
     // reverts to plain stereo). Native playback is left untouched otherwise.
-    if (soloChannel != null || (opts.audioEl && opts.audioEl._anrAudioNode)) {
+    if (soloChannel != null || opts.audioEl._anrAudioNode) {
       ensureAudioSource();
       rebuildGraph();
     }
@@ -1609,8 +1529,6 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     function addBand(lo: number, hi: number) {
       lo = clampHz(lo); hi = clampHz(hi);
       if (Math.abs(hi - lo) < 1) return;
-      // Editing bands is a band-stop operation, so any manual add leaves karaoke mode.
-      if (!applyingPreset) isoMode = 'bands';
       const b = { lo: Math.min(lo, hi), hi: Math.max(lo, hi), el: el('div', { class: 'anr-spec-band' }) };
       bandLayer.appendChild(b.el);
       isoBands.push(b);
@@ -1678,7 +1596,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       // function declaration in the AI block below, hoisted to the top of this same
       // block, so it is callable from here.
       if (isoActive) closeAiPanel();
-      isoBtn!.classList.toggle('is-active', isoActive);
+      isoBtn.classList.toggle('is-active', isoActive);
       isoPanel.classList.toggle('is-hidden', !isoActive);
       bandLayer.style.display = isoActive ? '' : 'none';
       canvasWrap.classList.toggle('anr-spec-isolating', isoActive);
@@ -1691,12 +1609,9 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     // EQ presets SOLO a range by cutting its complement (reusing the band-stop
     // graph): "keep 300-3400" is just "cut 1-300 and 3400-Nyquist". They only
     // approximate - instruments overlap in frequency - but need no downloads.
-    // "Remove vocals" is the karaoke centre-cancel and needs a stereo source.
     const NYQi = Math.round(NYQ);
-    const stereo = !!(opts.audioBuffer && opts.audioBuffer.numberOfChannels >= 2);
     function soloRange(lo: number, hi: number) {
       applyingPreset = true;
-      isoMode = 'bands';
       for (const b of isoBands.slice()) removeBand(b);
       if (lo > 1) addBand(1, lo);
       if (hi < NYQi) addBand(hi, NYQi);
@@ -1706,19 +1621,11 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     // for the scooped "Hollow" preset.
     function cutRange(lo: number, hi: number) {
       applyingPreset = true;
-      isoMode = 'bands';
       for (const b of isoBands.slice()) removeBand(b);
       addBand(lo, hi);
       applyingPreset = false;
     }
-    function setKaraoke() {
-      applyingPreset = true;
-      for (const b of isoBands.slice()) removeBand(b);
-      applyingPreset = false;
-      isoMode = 'karaoke';
-      rebuildGraph();
-    }
-    const PRESETS: { key: string; label: string; run: () => void; stereoOnly?: boolean }[] = [
+    const PRESETS: { key: string; label: string; run: () => void }[] = [
       // One-tap character effects: keep or cut ranges of pitch to colour the track.
       { key: 'underwater', label: 'Underwater', run: () => soloRange(1, 400) },      // muffled low-pass
       { key: 'radio',      label: 'Radio',      run: () => soloRange(500, 3400) },   // tinny band-pass
@@ -1729,7 +1636,6 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     // Isolate toggle is what actually switches isolation off.
     function clearIso() {
       for (const b of isoBands.slice()) removeBand(b);
-      isoMode = 'bands';
       clearPresetHighlight();
       rebuildGraph();
     }
@@ -1739,7 +1645,6 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     const presetClear = el('button', { type: 'button', class: 'anr-btn anr-btn-sm anr-iso-preset-clear' }, 'Clear');
     presetClear.addEventListener('click', clearIso);
     for (const p of PRESETS) {
-      if (p.stereoOnly && !stereo) continue;
       const b = el('button', { type: 'button', class: 'anr-btn anr-btn-sm' }, p.label);
       presetBtns[p.key] = b;
       b.addEventListener('click', () => {
@@ -1757,28 +1662,19 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
 
     // --- export the current isolate result as a WAV ---
     // Re-render the whole clip offline through the SAME processing that's live now,
-    // from the original decoded buffer (mono analysis signal as a fallback), so the
-    // download is exactly what you hear.
-    function sourceBuffer() {
-      if (opts.audioBuffer) return opts.audioBuffer;
-      const b = ctx().createBuffer(1, samples.length, sampleRate);
-      if (b.copyToChannel) b.copyToChannel(samples, 0); else b.getChannelData(0).set(samples);
-      return b;
-    }
+    // from the original decoded buffer, so the download is exactly what you hear.
     async function renderIsolated() {
-      const buffer = sourceBuffer();
+      const buffer = opts.audioBuffer;
       const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
       // Mirror the live graph (rebuildGraph): the Channel picker's solo first, so
       // the download is the soloed channel as heard, not the full mix.
-      const solo = soloChannel != null && buffer === opts.audioBuffer && buffer.numberOfChannels > 1;
-      const karaoke = isoActive && isoMode === 'karaoke' && (solo || buffer.numberOfChannels >= 2);
-      const off = new OAC(karaoke ? 1 : solo ? 2 : buffer.numberOfChannels, buffer.length, buffer.sampleRate);
+      const solo = soloChannel != null && buffer.numberOfChannels > 1;
+      const off = new OAC(solo ? 2 : buffer.numberOfChannels, buffer.length, buffer.sampleRate);
       const srcNode = off.createBufferSource();
       srcNode.buffer = buffer;
       const stage: AudioNode = solo ? buildChannelSolo(off, srcNode, soloChannel!, []) : srcNode;
       let out: AudioNode = stage;
-      if (karaoke) out = buildKaraoke(off, stage);
-      else if (isoActive && isoMode === 'bands') {
+      if (isoActive) {
         const merged = computeMerged();
         if (merged.length) out = buildStops(off, stage, merged);
       }
@@ -1828,9 +1724,6 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     // closing the panel). Resolves the pending confirmDownload() as cancelled so
     // startStems returns cleanly instead of leaving its await hanging.
     let aiConfirmCancel: (() => void)|null = null;
-    // Which AI job is currently showing: null | 'separate' | 'denoise'. Only one
-    // blend can own the spectrogram at a time, so starting one clears the other.
-    let activeKind = null;
     // Which job the next Start will run: 'separate' (Standard/Lite) or 'denoise'.
     // Standard, Lite and denoise all funnel through pickAction so they act as one
     // radio group even while the confirm prompt is up: clicking any of them
@@ -1853,7 +1746,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       aiUrls = [];
     }
 
-    function stemBuffer(channels: string|any[], sr: number) {
+    function stemBuffer(channels: Float32Array<ArrayBuffer>[], sr: number) {
       const c = ctx();
       const b = c.createBuffer(channels.length, channels[0].length, sr);
       for (let i = 0; i < channels.length; i++) {
@@ -1861,15 +1754,15 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       }
       return b;
     }
-    function stemMonoAccessor(channels: string|any[]) {
+    function stemMonoAccessor(channels: Float32Array[]) {
       const left = channels[0], right = channels[1];
-      if (!right) return (i: string|number) => left[i];
+      if (!right) return (i: number) => left[i];
       if (channels.length === 2) {
         // Match the old Float32Array accumulator's rounding exactly.
-        return (i: string|number) => Math.fround(Math.fround(left[i] * 0.5) + right[i] * 0.5);
+        return (i: number) => Math.fround(Math.fround(left[i] * 0.5) + right[i] * 0.5);
       }
       const k = 1 / channels.length;
-      return (i: string|number) => {
+      return (i: number) => {
         let sum = 0;
         for (const channel of channels) sum = Math.fround(sum + channel[i] * k);
         return sum;
@@ -1882,7 +1775,6 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     // so it stays truthful (exact magnitude of the blended audio) yet cheap.
     function gainsFor(s: number) { return { a: 1 - Math.max(0, s), b: 1 + Math.min(0, s) }; }
     function renderBlend(result: any, resume: any, cfg: any) {
-      cfg = cfg || STEM_CFGS.separate;
       const sr = result.sampleRate;
       const L = result.vocals[0].length;
       const dur = L / sr;
@@ -1910,9 +1802,9 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       const blendIL = result.instrumental[0], blendIR = result.instrumental[1] || blendIL;
 
       // Feed the Stereo analysis card the current blend mix (stems are always stereo
-      // - see mdx-separate). Correlation/mid/side are accumulated allocation-free over
-      // a strided subsample (<=40k points, plenty for these metrics), which doubles as
-      // the vectorscope's L/R buffer - so a slider drag stays cheap on long tracks.
+      // - see mdx-separate). Computed over a strided subsample (<=40k points, plenty
+      // for these metrics), which doubles as the vectorscope's L/R buffer - so a slider
+      // drag stays cheap on long tracks.
       function pushBlendStereo() {
         const sink = opts.stereoSink;
         if (!sink || !sink.update) return;   // mono file: no stereo card to update
@@ -1924,23 +1816,11 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
         const stride = Math.max(1, Math.floor(n / 40000));
         const sL = new Float32Array(Math.ceil(n / stride));
         const sR = new Float32Array(sL.length);
-        let sumLR = 0, sumLL = 0, sumRR = 0, sumMid = 0, sumSide = 0, cnt = 0, si = 0;
-        for (let i = 0; i < n; i += stride) {
-          const l = a * v0[i] + b * i0[i];
-          const r = a * v1[i] + b * i1[i];
-          sL[si] = l; sR[si] = r; si++;
-          sumLR += l * r; sumLL += l * l; sumRR += r * r;
-          const mid = (l + r) * 0.5, side = (l - r) * 0.5;
-          sumMid += mid * mid; sumSide += side * side; cnt++;
+        for (let i = 0, si = 0; i < n; i += stride, si++) {
+          sL[si] = a * v0[i] + b * i0[i];
+          sR[si] = a * v1[i] + b * i1[i];
         }
-        const denom = Math.sqrt(sumLL * sumRR);
-        const correlation = denom > 1e-12 ? sumLR / denom : 0;
-        sink.update({
-          correlation,
-          width: 1 - Math.abs(correlation),
-          midLevel: Math.sqrt(sumMid / cnt),
-          sideLevel: Math.sqrt(sumSide / cnt),
-        }, sL.subarray(0, si), sR.subarray(0, si));
+        sink.update(computeStereoStats(sL, sR), sL, sR);
       }
 
       // Slider: -100 (vocals) .. 0 (normal) .. +100 (instrumental). A centre tick
@@ -1974,14 +1854,13 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       // Play (dragging the slider / morphing the spectrogram needs none of this).
       let vBuf: AudioBuffer|null = null, iBuf: AudioBuffer|null = null;
       function ensureBufs() { if (!vBuf) { vBuf = stemBuffer(result.vocals, sr); iBuf = stemBuffer(result.instrumental, sr); } }
-      const master = ac.createGain(); master.gain.value = sharedVolume();
+      const master = ac.createGain();
       const gV = ac.createGain(), gI = ac.createGain();
       gV.connect(master); gI.connect(master);
-      const unsubVol = onSharedVolume((level: number) => { master.gain.value = level; });
+      const unsubVol = onSharedVolume((level, muted) => { master.gain.value = muted ? 0 : level; });
 
-      // Route master -> [isolate band-stop / karaoke / straight] -> destination on
-      // the blend's OWN context, rebuilt from the same isoBands/isoMode the file
-      // player uses. Nodes can't be shared across contexts (the file graph lives on
+      // Route master -> [isolate band-stop / straight] -> destination on the blend's
+      // OWN context, rebuilt from the same isoBands the file player uses. Nodes can't be shared across contexts (the file graph lives on
       // audio-player's shared context), so the band-stop is rebuilt here in parallel
       // - without it the separated stems bypassed the Isolate cuts entirely.
       let blendFilters: any[] = [];
@@ -1990,7 +1869,6 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
         for (const n of blendFilters) { try { n.disconnect(); } catch (_) {} }
         blendFilters = [];
         if (!isoActive) { master.connect(ac.destination); return; }
-        if (isoMode === 'karaoke') { buildKaraoke(ac, master, blendFilters).connect(ac.destination); return; }
         const merged = computeMerged();
         if (!merged.length) { master.connect(ac.destination); return; }
         buildStops(ac, master, merged, blendFilters).connect(ac.destination);
@@ -2029,13 +1907,11 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
         const anim = animate == null ? !playing : animate;
         if (driveSpecLine) driveSpecLine(frac, playing, anim);
         timeEl.textContent = fmtClock(pos()) + ' / ' + fmtClock(dur);
-        if (blendActive && specTransport && specTransport._anrTransport) {
-          specTransport._anrTransport.update(frac, pos(), dur, playing);
-        }
+        if (blendActive) specTransport._anrTransport.update(frac, pos(), dur, playing);
       }
       function play() {
         if (playing || !armed) return;
-        if (opts.audioEl && !opts.audioEl.paused) opts.audioEl.pause();  // one transport at a time
+        if (!opts.audioEl.paused) opts.audioEl.pause();  // one transport at a time
         if (ac.state === 'suspended' && ac.resume) ac.resume();
         playing = true;
         startAt(Math.max(0, Math.min(offset, dur - 0.02)));
@@ -2132,7 +2008,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
           hopSize,
           window: state.winName,
           // Match the former Float32Array mix's single write-rounding.
-          sampleAt: (i: string|number) => Math.fround(0.5 * (
+          sampleAt: (i: number) => Math.fround(0.5 * (
             a * (blendVL[i] + blendVR[i]) + b * (blendIL[i] + blendIR[i])
           )),
         };
@@ -2258,9 +2134,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
           blendActive = true; blendSeek = seekFrac; blendPause = pause;
           blendReanalyse = reanalyse;   // let FFT/window/mode changes re-run the blend view
           reanalyse();   // paint the main spectrogram at the settled (normal-mix) blend
-          if (specTransport && specTransport._anrTransport) {
-            specTransport._anrTransport.attach({ toggle: () => (playing ? pause() : play()), seek: seekFrac });
-          }
+          specTransport._anrTransport.attach({ toggle: () => (playing ? pause() : play()), seek: seekFrac });
           updateTag();   // Analysing… -> Normal mix
           pushBlendStereo();   // point the stereo readout at the (normal-mix) blend
           // If the track was still playing when the model finished, pick the blend up
@@ -2282,7 +2156,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
         blendApplyIso = null; blendReanalyse = null;
         blendSpec = null;
         if (opts.stereoSink && opts.stereoSink.reset) { try { opts.stereoSink.reset(); } catch (_) {} }   // revert the stereo readout to the file
-        if (specTransport && specTransport._anrTransport) { try { specTransport._anrTransport.detach(); } catch (_) {} }
+        try { specTransport._anrTransport.detach(); } catch (_) {}
         try { renderOnly(); } catch (_) {}   // restore the file's own spectrogram
         try { unsubVol(); } catch (_) {}
         for (const n of blendFilters) { try { n.disconnect(); } catch (_) {} }
@@ -2294,18 +2168,17 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     }
 
     function renderStems(result: any, cfg: any) {
-      cfg = cfg || STEM_CFGS.separate;
       revokeAiUrls();
       // If the track was playing while the model ran, note where the playhead was so
       // the new blend can resume from there (rather than jumping back to 0:00).
       let resume = null;
-      if (opts.audioEl && !opts.audioEl.paused && isFinite(opts.audioEl.currentTime)) {
+      if (!opts.audioEl.paused && isFinite(opts.audioEl.currentTime)) {
         resume = { at: opts.audioEl.currentTime };
       }
       // Separation finished: stop whatever is currently playing (the file's own
       // player and any prior blend) so the new blend view starts from silence
       // instead of the original track carrying on underneath it.
-      if (opts.audioEl) { try { opts.audioEl.pause(); } catch (_) {} }
+      try { opts.audioEl.pause(); } catch (_) {}
       if (blendCleanup) { try { blendCleanup(); } catch (_) {} blendCleanup = null; }
       // Separation done: the results below replace the pitch, so collapse the
       // description and model picker. The Separate button stays visible but no
@@ -2355,13 +2228,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
         function ensureStemDownloadUrl() {
           ensureStemWav();
           if (downloadUrl) return downloadUrl;
-          let appleTouch = false;
-          try {
-            const ua = navigator.userAgent || '';
-            appleTouch = /iPad|iPhone|iPod/.test(ua)
-              || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-          } catch (_) {}
-          if (!appleTouch) return url;
+          if (!IS_IOS) return url;
           // WebKit's download path is more reliable for attachment data than a
           // previewable audio Blob. This wrapper shares the WAV's backing bytes.
           downloadUrl = URL.createObjectURL(new Blob([blob!], { type: 'application/octet-stream' }));
@@ -2376,7 +2243,11 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
         const dl = el('a', { class: 'anr-btn anr-btn-sm', href: '#', download: filename }, 'Download WAV');
         dl.addEventListener('click', (e) => {
           try { dl.href = ensureStemDownloadUrl()!; }
-          catch (_) { e.preventDefault(); }
+          catch (_) {
+            e.preventDefault();
+            dl.textContent = 'Export failed';
+            setTimeout(() => { dl.textContent = 'Download WAV'; }, 1400);
+          }
         });
         // Lazy spectrogram of this stem, drawn with the main panel's current
         // FFT / scale / colour settings so it reads the same as the view above.
@@ -2388,23 +2259,31 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
           if (specDrawn) return;
           specDrawn = true;
           specBtn.disabled = true;
-          const t = specBtn.textContent; specBtn.textContent = 'Rendering…';
+          specBtn.textContent = 'Rendering…';
           specRaf1 = requestAnimationFrame(() => {
             specRaf1 = 0;
             if (stemDisposed) return;
             specRaf2 = requestAnimationFrame(() => {
               specRaf2 = 0;
               if (stemDisposed) return;
-              const spec = computeSpectrogram(s.channels[0], result.sampleRate, {
-                fftSize: state.fftSize, hopSize: Math.floor(state.fftSize / 4), window: state.winName,
-                sampleAt: stemMonoAccessor(s.channels),
-              });
-              const cv = el('canvas', { class: 'anr-iso-stem-canvas' });
-              cv.width = Math.min(1600, Math.max(320, spec.frames));
-              cv.height = 200;
-              renderSpectrogram(cv, spec, { scale: state.scale, colormap: state.cmap, dbFloor: state.dbFloor, minHz: state.scale === 'log' ? SPEC_LOG_MIN : 0 });
-              specWrap.appendChild(cv);
-              specBtn.textContent = t; specBtn.disabled = false;
+              try {
+                // One frame per drawn pixel is enough: at the natural hop a long stem needs gigabytes.
+                const CV_MAX_W = 1600;
+                const spec = computeSpectrogram(s.channels[0], result.sampleRate, {
+                  fftSize: state.fftSize, window: state.winName,
+                  hopSize: Math.max(Math.floor(state.fftSize / 4), Math.ceil((s.channels[0].length - state.fftSize) / (CV_MAX_W - 1))),
+                  sampleAt: stemMonoAccessor(s.channels),
+                });
+                const cv = el('canvas', { class: 'anr-iso-stem-canvas' });
+                cv.width = Math.min(CV_MAX_W, Math.max(320, spec.frames));
+                cv.height = 200;
+                renderSpectrogram(cv, spec, { scale: state.scale, colormap: state.cmap, dbFloor: state.dbFloor, minHz: state.scale === 'log' ? SPEC_LOG_MIN : 0 });
+                specWrap.appendChild(cv);
+                specBtn.textContent = 'Analyse';
+              } catch (_) {
+                specDrawn = false; specWrap.hidden = true; specBtn.classList.remove('is-active');
+                specBtn.textContent = 'Analyse failed';
+              } finally { specBtn.disabled = false; }
             });
           });
         });
@@ -2454,17 +2333,11 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       // window returns, then advances to 100% in lockstep with the label.
       setAiStatus(message, safeFrac);
     }
-    // One-off size prompt, skipped once the chosen model is already cached. The
-    // model picker stays live while this is up (aiConfirmSizeEl), so the user can
-    // switch tier here and the size - and what actually downloads - follows.
-    // The model prompt shown on every Separate click. When the chosen model still
-    // needs fetching it is a download notice (size shown, "Download and continue");
-    // once it is already downloaded it is a plain start confirmation ("Start
-    // separation"). Either way the model picker stays live above it (aiConfirmSizeEl),
-    // so switching tier here updates the size and what actually runs.
-    // `kind` selects the job: 'separate' (MDX, live tier picker) or 'denoise'
-    // (DeepFilterNet3, a single fixed model). The separation prompt tracks the
-    // Standard/Lite pick live; the denoise prompt is static.
+    // The model prompt shown before every job. When the chosen model still needs
+    // fetching it is a download notice (size shown, "Download and continue"); once it
+    // is already downloaded it is a plain start confirmation ("Start separation").
+    // pendingKind selects the job: 'separate' (MDX) or 'denoise' (DeepFilterNet3, a
+    // single fixed model).
     function confirmDownload() {
       return new Promise((resolve) => {
         aiConfirming = true;
@@ -2529,7 +2402,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       aiStatus.hidden = true; aiStatus.textContent = '';
       aiHelpBtn.hidden = false;   // bring the [?] description back
       aiModelRow.hidden = false;
-      aiOn = false; activeKind = null;
+      aiOn = false;
       // Note: the radio-group highlight (setAiSelection) is left as-is, like the
       // model tiers - the last-picked tool stays highlighted after a result clears.
     }
@@ -2544,7 +2417,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       if (aiRunning || aiConfirming) return;
       // Keep an existing result in place while its replacement is only a prompt.
       // A cancel therefore returns to the completed view unchanged; confirmation
-      // clears it immediately before the new run starts from sourceBuffer().
+      // clears it immediately before the new run starts from the decoded file.
       const replacingResult = aiOn;
       const ok = await confirmDownload();
       if (!ok) {
@@ -2561,7 +2434,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
       const kind = pendingKind;
       const btn = kind === 'denoise' ? denoiseBtn : aiBtn;
       const cfg = STEM_CFGS[kind];
-      aiOn = true; activeKind = kind;
+      aiOn = true;
       const orig = btn.textContent;
       try {
         aiRunning = true;
@@ -2571,7 +2444,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
         if (kind === 'denoise') {
           btn.textContent = 'Denoising…';
           const { enhanceAudio } = await import('../lib/dfn-client.js');
-          const r = await enhanceAudio(sourceBuffer(), {
+          const r = await enhanceAudio(opts.audioBuffer, {
             onProgress: (phase: string, frac) => setAiProgress(kind, phase, frac),
             signal: opts.signal,
           });
@@ -2580,7 +2453,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
         } else {
           btn.textContent = 'Separating…';
           const { separateStems } = await import('../lib/mdx-client.js');
-          result = await separateStems(sourceBuffer(), {
+          result = await separateStems(opts.audioBuffer, {
             modelId: aiModelId,
             onProgress: (phase: string, frac) => setAiProgress(kind, phase, frac),
             signal: opts.signal,
@@ -2591,7 +2464,7 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
         // Results stay visible, but the picker and action-button selection collapse.
         // Pressing Separation again opens a fresh prompt against the original source.
       } catch (err) {
-        aiOn = false; activeKind = null;
+        aiOn = false;
         if (err && err.name === 'AbortError') { aiStatus.hidden = true; aiStatus.textContent = ''; }
         else {
           const advice = kind === 'denoise'
@@ -2649,36 +2522,27 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
     // runs DENOISE, and re-render an open prompt for it (or start it) - so denoise is
     // reachable even when a separation prompt is already up.
     denoiseBtn.addEventListener('click', () => pickAction('denoise', denoiseBtn));
-    if (opts.signal) {
-      opts.signal.addEventListener('abort', () => {
-        if (aiConfirming && aiConfirmCancel) aiConfirmCancel();
-        if (blendCleanup) { try { blendCleanup(); } catch (_) {} blendCleanup = null; }
-        revokeAiUrls();
-        aiStems.textContent = '';
-        blendMount.textContent = '';
-      }, { once: true });
-    }
+    opts.signal.addEventListener('abort', () => {
+      if (aiConfirming && aiConfirmCancel) aiConfirmCancel();
+      if (blendCleanup) { try { blendCleanup(); } catch (_) {} blendCleanup = null; }
+      revokeAiUrls();
+      aiStems.textContent = '';
+      blendMount.textContent = '';
+    }, { once: true });
   }
 
   // opts.signal (an AbortSignal) lets the caller tear these document/window
   // listeners down when a new file is analysed, instead of leaking the cached
   // spectrogram data they close over.
-  const sig = opts.signal;
-  // This panel no longer offers a fullscreen entry point - its Actions row trades
-  // that button for Reverse. isFs() below therefore always reports false, leaving
-  // the fullscreen branches in sizeCanvas() inert; they are kept because the
-  // mic/live spectrogram further down still uses attachFullscreen(), and because
-  // restoring the button here is a one-line change if it is ever wanted back.
-
   let resizeRaf: number;
   window.addEventListener('resize', () => {
     cancelAnimationFrame(resizeRaf);
     resizeRaf = requestAnimationFrame(() => {
       const newW = Math.max(200, Math.round(availableWidth() * state.zoom));
-      if (Math.abs(newW - canvas.width) > 2 || isFs()) recompute();
+      if (Math.abs(newW - canvas.width) > 2) recompute();
       else scrollbar.update();   // viewport changed but canvas didn't - resync the bar
     });
-  }, { signal: sig });
+  }, { signal: opts.signal });
 
   // Defer until in DOM so clientWidth is real. recompute() resolves card.firstPaint
   // itself once it has actually painted (or on error), so the drop loader can wait
@@ -2692,19 +2556,18 @@ export function makeSpectrogramPanel(samples: Float32Array<ArrayBuffer>, sampleR
   }, 80);
   // Safety net: never let the loader hang on the spectrogram for more than ~6 s.
   const paintSafetyTimer = setTimeout(markFirstPaint, 6000);
-  if (sig) {
-    sig.addEventListener('abort', () => {
-      computeToken++;
-      clearTimeout(bootTimer);
-      clearTimeout(resizeTimer);
-      clearTimeout(paintSafetyTimer);
-      if (resizeRaf) cancelAnimationFrame(resizeRaf);
-      if (sensRaf) cancelAnimationFrame(sensRaf);
-      if (blendCleanup) { try { blendCleanup(); } catch (_) {} blendCleanup = null; }
-      try { window._anrMediaStoppers.delete(blendStopper); } catch (_) {}
-      markFirstPaint();
-    }, { once: true });
-  }
+  opts.signal.addEventListener('abort', () => {
+    computeToken++;
+    clearTimeout(bootTimer);
+    clearTimeout(resizeTimer);
+    clearTimeout(paintSafetyTimer);
+    if (resizeRaf) cancelAnimationFrame(resizeRaf);
+    if (sensRaf) cancelAnimationFrame(sensRaf);
+    unsubVolume();
+    if (blendCleanup) { try { blendCleanup(); } catch (_) {} blendCleanup = null; }
+    try { window._anrMediaStoppers.delete(blendStopper); } catch (_) {}
+    markFirstPaint();
+  }, { once: true });
 
   return card;
 }
@@ -2842,38 +2705,6 @@ function renderSegs(src: Float32Array, segs: EditSegs) {
   for (const [a, b] of segs) { out.set(src.subarray(a, b), o); o += b - a; }
   return out;
 }
-// 16-bit PCM WAV of every channel of `buf`, played through `segs`. Reads the
-// source channels in place rather than building edited Float32 copies first, so
-// an edit of a long file costs the WAV and nothing more.
-function encodeSegsWav(buf: AudioBuffer, segs: EditSegs) {
-  const ch = buf.numberOfChannels, sr = buf.sampleRate, len = segsLength(segs);
-  const block = ch * 2, dataSize = len * block;
-  const out = new ArrayBuffer(44 + dataSize);
-  const v = new DataView(out);
-  let o = 0;
-  const ws = (s: string) => { for (let i = 0; i < s.length; i++) v.setUint8(o++, s.charCodeAt(i)); };
-  ws('RIFF'); v.setUint32(o, 36 + dataSize, true); o += 4; ws('WAVEfmt ');
-  v.setUint32(o, 16, true); o += 4;
-  v.setUint16(o, 1, true); o += 2;
-  v.setUint16(o, ch, true); o += 2;
-  v.setUint32(o, sr, true); o += 4;
-  v.setUint32(o, sr * block, true); o += 4;
-  v.setUint16(o, block, true); o += 2;
-  v.setUint16(o, 16, true); o += 2;
-  ws('data'); v.setUint32(o, dataSize, true); o += 4;
-  const chData: Float32Array[] = [];
-  for (let c = 0; c < ch; c++) chData.push(buf.getChannelData(c));
-  for (const [a, b] of segs) {
-    for (let i = a; i < b; i++) {
-      for (let c = 0; c < ch; c++) {
-        const s = Math.max(-1, Math.min(1, chData[c][i]));
-        v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-        o += 2;
-      }
-    }
-  }
-  return new Blob([out], { type: 'audio/wav' });
-}
 
 // MP3 export. lamejs (a JS port of LAME, vendor/lame.min.js) loads on the first
 // export, so it costs nothing until someone asks for an MP3.
@@ -2994,7 +2825,7 @@ function buildConvertCard(file: File, buf: AudioBuffer, signal: AbortSignal) {
     wavBtn.textContent = 'Encoding WAV…';
     // Defer a tick so the label repaints before the synchronous encode.
     setTimeout(() => {
-      try { downloadBlob(base + '.wav', encodeSegsWav(buf, whole)); wavBtn.textContent = 'Convert to WAV'; }
+      try { downloadBlob(base + '.wav', encodeWav(buf)); wavBtn.textContent = 'Convert to WAV'; }
       catch (e) {
         console.warn('WAV export failed', e);
         wavBtn.textContent = 'WAV export failed';
@@ -3010,7 +2841,7 @@ function buildConvertCard(file: File, buf: AudioBuffer, signal: AbortSignal) {
   return card;
 }
 
-export function buildWaveformCard(file: File, srcMono: Float32Array, audioBuffer: AudioBuffer, audioEl: HTMLAudioElement, signal: AbortSignal) {
+function buildWaveformCard(file: File, srcMono: Float32Array, audioBuffer: AudioBuffer, audioEl: HTMLAudioElement, signal: AbortSignal) {
   const sr = audioBuffer.sampleRate;
   // The displayed signal. Starts as the decoded one; an edit replaces it with the
   // edited render, and everything below (selection, zoom, stats) works on it.
@@ -3442,7 +3273,7 @@ export function buildWaveformCard(file: File, srcMono: Float32Array, audioBuffer
     mono = edited ? renderSegs(srcMono, segs) : srcMono;
     if (edited) {
       editAbort = childAbort();
-      editBlob = encodeSegsWav(audioBuffer, segs);
+      editBlob = encodeWav(audioBuffer, segs);
       editUrl = URL.createObjectURL(editBlob);
       // Kept in the card (hidden) rather than detached, so the page's "pause every
       // <audio> before clearing the results" sweep reaches it too.
@@ -3509,7 +3340,7 @@ export function buildWaveformCard(file: File, srcMono: Float32Array, audioBuffer
   // channel, through the same range list the edits use.
   exportBtn.addEventListener('click', () => {
     const r = selRange(); if (!r) return;
-    downloadBlob(baseName + '_selection.wav', encodeSegsWav(audioBuffer, sliceSegs(segs, r[0], r[1])));
+    downloadBlob(baseName + '_selection.wav', encodeWav(audioBuffer, sliceSegs(segs, r[0], r[1])));
   });
 
   exportMp3Btn.addEventListener('click', () => {
@@ -3863,13 +3694,13 @@ async function decodeAudioStrategy(file: File, header: any, { onProgress, noteMo
       if (wrapped) {
         playbackFile = new File([wrapped], file.name.replace(/\.[^.]+$/, '.m4a'), { type: 'audio/mp4' });
         rp(0.55);
-        audioBuffer = await ctx().decodeAudioData(wrapped.slice(0));
+        audioBuffer = await ctx().decodeAudioData(wrapped);   // detaches it; the File has its own copy
       }
     } catch (_) {}
   }
   if (!audioBuffer) {
     try {
-      audioBuffer = await ctx().decodeAudioData(buf.slice(0));
+      audioBuffer = await ctx().decodeAudioData(buf);
     } catch (e) {
       // Web Audio rejected it (a codec this browser lacks). ffmpeg.wasm has the full
       // decoder set; it runs in its own worker, so the decode itself is off-thread.
@@ -3996,7 +3827,7 @@ async function renderDeferredAudio(file: File, header: any, resultsEl: HTMLEleme
   if (header.codec) tbl.appendChild(row('Codec', header.codec));
   if (header.durationEst) tbl.appendChild(rowHelp('Duration',
     (header.durationEstimated ? '~ ' : '') + formatTime(header.durationEst) + (header.durationEstimated ? '  (estimated)' : ''),
-    'Worked out from the file size and the average frame size sampled from the start of the file, so it is an approximation. Decoding the file (button above) replaces it with the exact length.'));
+    'Worked out from the file size and the average frame size sampled across the file, so it is an approximation. Decoding the file (button above) replaces it with the exact length.'));
   if (header.sampleRate) tbl.appendChild(rowHelp('Sample rate', header.sampleRate.toLocaleString() + ' Hz',
     'How many times per second the sound was measured when it was recorded, in hertz. Higher numbers capture higher-pitched sound - CD audio is 44,100 Hz, video audio is often 48,000 Hz.'));
   if (header.channels) tbl.appendChild(row('Channels', header.channels + describeChannels(header.channels)));
@@ -4164,7 +3995,6 @@ function drawLoudnessGraph(series: any[], duration: number, audioEl: HTMLAudioEl
   const W = 1024, H = 120, pad = 6;
   const cv = el('canvas', { class: 'anr-waveform', width: String(W), height: String(H) });
   const ctx = cv.getContext('2d')!;
-  if (!ctx) { cv.style.marginTop = '12px'; return cv; }
   const cs = getComputedStyle(document.body);
   const accent = (cs.getPropertyValue('--accent') || '').trim() || '#e60023';
   // The canvas is a fixed dark media surface in both themes, so the reference line
@@ -4173,7 +4003,7 @@ function drawLoudnessGraph(series: any[], duration: number, audioEl: HTMLAudioEl
   const grid = 'rgba(255,255,255,0.45)';
   const LO = -40, HI = 0;
   const yOf = (l: number) => pad + (HI - Math.max(LO, Math.min(HI, l))) / (HI - LO) * (H - pad * 2);
-  const xOf = (t: number) => pad + (duration > 0 ? t / duration : 0) * (W - pad * 2);
+  const xOf = (t: number) => pad + t / duration * (W - pad * 2);
   // -14 LUFS reference (common streaming target).
   ctx.strokeStyle = grid; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(pad, yOf(-14)); ctx.lineTo(W - pad, yOf(-14)); ctx.stroke();
@@ -4189,9 +4019,6 @@ function drawLoudnessGraph(series: any[], duration: number, audioEl: HTMLAudioEl
   }
   ctx.stroke();
 
-  // No playback element: a static readout graph, as before.
-  if (!audioEl) { cv.style.marginTop = '12px'; return cv; }
-
   // Playable, exactly as the waveform is: wrap the canvas so a playhead line can
   // track playback, click or drag the graph to seek, and a transport sits below.
   // The canvas is now a dark media surface like the waveform's, so the playhead
@@ -4202,18 +4029,14 @@ function drawLoudnessGraph(series: any[], duration: number, audioEl: HTMLAudioEl
   wrap.appendChild(line);
 
   // Measure against the DECODED buffer's duration - the same time base `xOf` drew
-  // the curve in, and the one the waveform and spectrogram playheads use. This
-  // used to prefer audioEl.duration, which drifts from the decoded length whenever
-  // the two disagree (MP3 encoder delay/padding, a VBR file with no accurate
-  // header, or a video's extracted track), so the line sat off the curve it was
-  // meant to point at and lagged the other playheads. audioEl.duration is kept
-  // only as a fallback for the case where no decoded duration was passed in.
-  const durOf = () => (duration > 0 ? duration : (audioEl.duration || 0));
+  // the curve in, and the one the waveform and spectrogram playheads use - never
+  // audioEl.duration, which drifts from the decoded length whenever the two disagree
+  // (MP3 encoder delay/padding, a VBR file with no accurate header, or a video's
+  // extracted track), so the line sat off the curve and lagged the other playheads.
   // `animate` eases the line into place for discrete seeks while paused; live
   // playback and scrubbing pass false so it tracks frame-by-frame without lag.
   function tick(animate: boolean) {
-    const d = durOf();
-    const pct = d > 0 ? (audioEl.currentTime / d) * 100 : 0;
+    const pct = (audioEl.currentTime / duration) * 100;
     if (pct >= 0 && pct <= 100) {
       line.style.transition = animate ? '' : 'none';
       line.style.left = pct + '%';
@@ -4228,7 +4051,7 @@ function drawLoudnessGraph(series: any[], duration: number, audioEl: HTMLAudioEl
   function seekFromClientX(clientX: number) {
     const rect = cv.getBoundingClientRect();
     const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    audioEl.currentTime = frac * durOf();
+    audioEl.currentTime = frac * duration;
     tick(false);
   }
   cv.style.cursor = 'pointer';
@@ -4239,22 +4062,16 @@ function drawLoudnessGraph(series: any[], duration: number, audioEl: HTMLAudioEl
   // give the graph air on both sides - it is the one non-table block in that flow.
   const out = el('div', { class: 'anr-loudgraph' });
   out.appendChild(wrap);
-  out.appendChild(el('div', { class: 'anr-spec-transport' }, [makePlayer(audioEl, durOf())]));
+  out.appendChild(el('div', { class: 'anr-spec-transport' }, [makePlayer(audioEl, duration)]));
   tick(true);
   return out;
 }
 
 // One part of the sound Advanced card. Returns { det, body }; append rows/tables
-// to `body`. The card itself is the only disclosure, so this is a flat block, not
-// a nested one - the legacy `open` argument is accepted and ignored.
-//
-// No visible sub-heading: the card reads as ONE continuous readout, its groups
-// set apart by a rule and a generous gap (.anr-adv--flow). Every row in it
-// already carries its own label and [?] explanation, so a heading above them
-// only restated what the rows say. `title` is kept as the group's aria-label so
-// the structure is still announced, and `helpHtml` - which duplicated the row
-// help - is dropped rather than left with nothing to hang off.
-function aAdvPanel(title: string, _helpHtml?: string|undefined, _open?: boolean|undefined) {
+// to `body`. No visible sub-heading: the card reads as ONE continuous readout
+// (.anr-adv--flow) whose rows each carry their own label and [?]. `title` is the
+// group's aria-label, so the structure is still announced.
+function aAdvPanel(title: string) {
   const det = el('div', { class: 'anr-adv-part', role: 'group', 'aria-label': title });
   const body = el('div');
   det.appendChild(body);
@@ -4266,19 +4083,9 @@ function aAdvPanel(title: string, _helpHtml?: string|undefined, _open?: boolean|
 // the decoded touch-tones, a keypad grid that would read as noise if it were
 // dropped into the continuous readout unannounced. Same { det, body } contract.
 function aAdvSection(title: string, helpHtml: string) {
-  const det = el('div', { class: 'anr-adv-part anr-adv-part--titled' });
-  const head = el('div', { class: 'anr-adv-parthead' }, title + (helpHtml ? ' ' : ''));
-  const body = el('div');
-  if (helpHtml) {
-    const btn = el('button', { type: 'button', class: 'anr-info-btn', title: 'Info' }, '[?]');
-    const panel = el('div', { class: 'anr-info-panel is-hidden', html: helpHtml });
-    wireInfoToggle(btn, panel);
-    head.appendChild(btn);
-    body.appendChild(panel);
-  }
-  det.appendChild(head);
-  det.appendChild(body);
-  return { det, body };
+  const part = advPanel(title, helpHtml);
+  part.det.classList.add('anr-adv-part--titled');
+  return part;
 }
 
 // --- Render uploaded / recorded audio results ---
@@ -4630,11 +4437,10 @@ export async function renderAudio(file: File, resultsEl: HTMLElement, opts: any 
   const basename = (file.name || 'spectrogram').replace(/\.[^/.]+$/, '');
   const chans = channelOptions(audioBuffer, mono);
   const waveSlot = el('div');
-  let curSpecPanel: any = null;
   // Resolves once the waveform's reduction has finished - chained AFTER the
   // spectrogram's firstPaint so the two whole-file passes run one after another, not
   // together. renderAudio awaits this before starting the DSP queue.
-  let curWaveReady = Promise.resolve();
+  let curWaveReady: Promise<unknown> = Promise.resolve();
   // Filled in below when the Stereo analysis card is built (stereo files only). The
   // AI-separation blend, which lives inside the spectrogram panel, pushes its live
   // mix here so the stereo readout tracks the blend; reset() reverts to the file.
@@ -4642,16 +4448,13 @@ export async function renderAudio(file: File, resultsEl: HTMLElement, opts: any 
   let signalViewAbort: AbortController|null = null;
   let unlinkViewParent: (() => void)|null = null;
 
-  function renderSignalViews(idx: number, showLoader: boolean, loud?: any) {
-    // A user channel switch (showLoader) rebuilds the spectrogram + waveform and
-    // their transports; stop playback first so it doesn't carry on under the new
-    // views (and the fresh transports show a clean paused state). showLoader is
-    // false only for the initial render, where nothing is playing yet. The rebuild
-    // also drops any active separation, so revert the stereo readout to the file.
-    if (showLoader) {
-      try { audioEl.pause(); } catch (_) {}
-      if (stereoSink.reset) stereoSink.reset();
-    }
+  function renderSignalViews(idx: number, loud?: any) {
+    // A channel switch rebuilds the spectrogram + waveform and their transports;
+    // stop playback first so it doesn't carry on under the new views (and the fresh
+    // transports show a clean paused state). The rebuild also drops any active
+    // separation, so revert the stereo readout to the file.
+    try { audioEl.pause(); } catch (_) {}
+    if (stereoSink.reset) stereoSink.reset();
     const sig = chans[idx].data;
     // chans[0] is the Mix downmix (normal stereo playback); chans[i>=1] is source
     // channel i-1 - selecting it solos that channel for playback too, not just the view.
@@ -4667,27 +4470,21 @@ export async function renderAudio(file: File, resultsEl: HTMLElement, opts: any 
     }
     const viewSignal = signalViewAbort.signal;
     specSlot.innerHTML = '';
-    // On a channel switch the spectrogram recomputes on a deferred timeout, so drop
-    // in the standard inline loader (as elsewhere) until the new panel first paints.
-    let loader = null;
-    if (showLoader) { loader = inlineLoader('Analysing ' + chans[idx].full + '…'); specSlot.appendChild(loader); }
-    curSpecPanel = makeSpectrogramPanel(sig, audioBuffer.sampleRate, { basename, audioEl, signal: viewSignal, audioBuffer, statsMount: specStatsMount, stereoSink, soloChannel, loud });
-    if (loader) curSpecPanel.style.visibility = 'hidden';   // keep the blank canvas out of view behind the bar
-    specSlot.appendChild(curSpecPanel);
+    // The spectrogram computes on a deferred timeout, so drop in the standard inline
+    // loader (as elsewhere) until the new panel first paints.
+    const loader = inlineLoader('Analysing ' + chans[idx].full + '…');
+    specSlot.appendChild(loader);
+    const panel = makeSpectrogramPanel(sig, audioBuffer.sampleRate, { basename, audioEl, signal: viewSignal, audioBuffer, statsMount: specStatsMount, stereoSink, soloChannel, loud });
+    panel.style.visibility = 'hidden';   // keep the blank canvas out of view behind the bar
+    specSlot.appendChild(panel);
     waveSlot.innerHTML = '';
     const waveCard = buildWaveformCard(file, sig, audioBuffer, audioEl, viewSignal);
     waveSlot.appendChild(waveCard);
     // Queue the waveform reduction to run only after the spectrogram has painted, so
     // the two heavy passes are sequential rather than interleaved. (Both are chained
     // off the same firstPaint promise; startWave itself awaits its yielding chunks.)
-    const panel = curSpecPanel;
-    const startWave = () => (waveCard.renderWave ? waveCard.renderWave() : Promise.resolve());
-    curWaveReady = panel.firstPaint ? panel.firstPaint.then(startWave, startWave) : startWave();
-    if (loader) {
-      const clear = () => { loader.remove(); panel.style.visibility = ''; };
-      if (panel.firstPaint) panel.firstPaint.then(clear).catch(clear);
-      else clear();
-    }
+    curWaveReady = panel.firstPaint.then(() => (waveCard.renderWave ? waveCard.renderWave() : undefined));
+    panel.firstPaint.then(() => { loader.remove(); panel.style.visibility = ''; });
   }
 
   // The Mix/L/R channel selector that drives the spectrogram + waveform. It used to
@@ -4709,7 +4506,7 @@ export async function renderAudio(file: File, resultsEl: HTMLElement, opts: any 
     };
     chans.forEach((c, i) => {
       const b = el('button', { type: 'button', class: 'anr-btn', title: c.full }, c.short);
-      b.addEventListener('click', () => { setActive(i); renderSignalViews(i, true); });
+      b.addEventListener('click', () => { setActive(i); renderSignalViews(i); });
       btns.push(b); seg.appendChild(b);
     });
     setActive(0);
@@ -4754,10 +4551,9 @@ export async function renderAudio(file: File, resultsEl: HTMLElement, opts: any 
   let loud0: any = null;
   try { loud0 = await runAudioTask(() => loudestMomentCoop(chans[0].data, sampleRate, renderSignal), renderSignal); }
   catch (e) { if (renderSignal.aborted) return; }
-  renderSignalViews(0, true, loud0);
+  renderSignalViews(0, loud0);
   // Strict order: spectrogram finishes, THEN the waveform reduces, THEN (below) the
   // DSP queue runs - one whole-file pass at a time, never two at once.
-  if (curSpecPanel && curSpecPanel.firstPaint) { try { await curSpecPanel.firstPaint; } catch (_) {} }
   try { await curWaveReady; } catch (_) {}
   if (renderSignal.aborted) return;
 
@@ -4774,7 +4570,7 @@ export async function renderAudio(file: File, resultsEl: HTMLElement, opts: any 
   // These deliberately run AFTER File info is on screen. Each is a full-length
   // sweep over the decoded audio, and back to back they used to take the main
   // thread away for seconds before anything at all had rendered. truePeakDb is the
-  // worst (4x-oversampled FIR, ~96 multiply-adds per input sample per channel),
+  // worst (4x-oversampled FIR, 48 multiply-adds per input sample per channel),
   // with loudnessR128 and detectDtmf close behind.
   //
   // They run as a QUEUE inside a Web Worker (audio-dsp-worker.js), which drains
@@ -4916,16 +4712,18 @@ export async function renderAudio(file: File, resultsEl: HTMLElement, opts: any 
     trCard.appendChild(trH); trCard.appendChild(trHelp);
     trCard.appendChild(el('p', { class: 'anr-hint', style: 'margin:0 0 8px;'
       + (tr.level === 'bad' ? 'color:var(--accent);' : '') }, tr.verdict));
-    const trTbl = el('table', { class: 'anr-readout' });
-    trTbl.appendChild(rowHelp('Spectral cutoff', Math.round(tr.cutoffHz).toLocaleString() + ' Hz'
-        + '  (' + Math.round(tr.fillFrac * 100) + '% of Nyquist)',
-      'The pitch where the sound’s energy suddenly drops away to nothing. A genuine lossless file reaches about 95% or more of the way to its theoretical ceiling (the Nyquist limit); a lossy codec leaves a hard cut-off well below it.'));
-    trTbl.appendChild(rowHelp('Rolloff steepness', tr.steepDbPerKHz > 0 ? tr.steepDbPerKHz.toFixed(0) + ' dB/kHz' : '-',
-      'How sharply the high-frequency energy is cut off at that ceiling, in decibels per kilohertz. A lossy encode leaves a steep, abrupt drop; genuine lossless audio tapers off gently.'));
-    if (tr.sourceGuess) trTbl.appendChild(rowHelp('Likely source', tr.sourceGuess,
-      'A best guess at the original compressed format, based on where that cut-off sits. Approximate only, since encoders and their settings vary.'));
-    trCard.appendChild(trTbl);
     lossySlot.appendChild(trCard);
+    if (tr.cutoffHz !== null) {
+      const trTbl = el('table', { class: 'anr-readout' });
+      trTbl.appendChild(rowHelp('Spectral cutoff', Math.round(tr.cutoffHz).toLocaleString() + ' Hz'
+          + '  (' + Math.round(tr.fillFrac * 100) + '% of Nyquist)',
+        'The pitch where the sound’s energy suddenly drops away to nothing. A genuine lossless file reaches about 95% or more of the way to its theoretical ceiling (the Nyquist limit); a lossy codec leaves a hard cut-off well below it.'));
+      trTbl.appendChild(rowHelp('Rolloff steepness', tr.steepDbPerKHz > 0 ? tr.steepDbPerKHz.toFixed(0) + ' dB/kHz' : '-',
+        'How sharply the high-frequency energy is cut off at that ceiling, in decibels per kilohertz. A lossy encode leaves a steep, abrupt drop; genuine lossless audio tapers off gently.'));
+      if (tr.sourceGuess) trTbl.appendChild(rowHelp('Likely source', tr.sourceGuess,
+        'A best guess at the original compressed format, based on where that cut-off sits. Approximate only, since encoders and their settings vary.'));
+      trCard.appendChild(trTbl);
+    }
   }
 
   // Which software wrote the file. Pulled out of the Tags card - on most files it
@@ -4939,8 +4737,8 @@ export async function renderAudio(file: File, resultsEl: HTMLElement, opts: any 
     ? tagsMeta.tags.filter(([name]) => ENCODER_TAGS.has(name)) : [];
 
   // ---- Advanced (forensic panels, collapsed) ----
-  // Mirrors the photo and video Advanced cards: one collapsed anr-card holding
-  // <details> panels (built with aAdvPanel). This keeps the deep forensic reads -
+  // Mirrors the photo and video Advanced cards: one collapsed anr-card holding flat
+  // parts (built with aAdvPanel). This keeps the deep forensic reads -
   // the full EBU R128 loudness set and the spectral checks - out of the way of the
   // everyday File info readout above, exactly as the video Advanced card does.
   // Built here (data is in scope) but appended last, below every other card.
@@ -4952,14 +4750,12 @@ export async function renderAudio(file: File, resultsEl: HTMLElement, opts: any 
   let advCount = 0;
   {
     const [advH, advHelp] = h3help('Advanced',
-      'Deep forensic analysis of the sound, computed from the decoded audio. Each panel below is collapsed until you open it.');
+      'Deep forensic analysis of the sound, computed from the decoded audio.');
     advCard.appendChild(advH); advCard.appendChild(advHelp);
 
     // -- Loudness meter (EBU R128) --
     if (r128 && isFinite(r128.integrated)) {
-      const { det, body } = aAdvPanel('Loudness meter (EBU R128)',
-        'The complete broadcast and streaming loudness set. Integrated loudness is the overall figure with silence ignored (gated, per ITU-R BS.1770); momentary (400 ms) and short-term (3 s) are the loudest brief windows; Loudness Range (LRA) is the spread between the quiet and loud passages; True peak is the real peak that falls between samples, found by oversampling 4x, which ordinary peak meters miss. All measured on the channel-merged signal.',
-        true);   // headline panel, open on top (photo/video parity); the rest start closed
+      const { det, body } = aAdvPanel('Loudness meter (EBU R128)');
       const lt = el('table', { class: 'anr-readout' });
       const lufs = (v: number) => isFinite(v) ? v.toFixed(1) + ' LUFS' : '-';
       lt.appendChild(rowHelp('Integrated (gated)', lufs(r128.integrated),
@@ -4988,8 +4784,7 @@ export async function renderAudio(file: File, resultsEl: HTMLElement, opts: any 
       // Mains hum / ENF.
       try {
         const hum = analyzeMainsHum(spec);
-        const { det, body } = aAdvPanel('Mains hum / ENF',
-          'A steady tone at the frequency of the mains electricity supply (50 or 60 Hz), picked up from power lines during a recording. Its exact frequency underpins ENF forensic timestamping and hints at the recording region.');
+        const { det, body } = aAdvPanel('Mains hum / ENF');
         const humTbl = el('table', { class: 'anr-readout' });
         if (hum.present) {
           humTbl.appendChild(rowHelp('Mains hum', 'Detected at ' + hum.exactHz.toFixed(2) + ' Hz  (+' + hum.fundamentalDb.toFixed(0) + ' dB)',
@@ -5009,8 +4804,7 @@ export async function renderAudio(file: File, resultsEl: HTMLElement, opts: any 
       // Ultrasonic content.
       try {
         const us = analyzeUltrasonic(spec);
-        const { det, body } = aAdvPanel('Ultrasonic content',
-          'Energy and steady tones above about 18 kHz - too high for people to hear. Content this high can be tracking beacons, device-pairing tones or hidden watermarks.');
+        const { det, body } = aAdvPanel('Ultrasonic content');
         const usTbl = el('table', { class: 'anr-readout' });
         if (!us.supported) {
           usTbl.appendChild(rowHelp('Above 18 kHz', 'N/A at ' + (spec.sampleRate / 1000).toFixed(1) + ' kHz sample rate',
@@ -5094,17 +4888,6 @@ export async function renderAudio(file: File, resultsEl: HTMLElement, opts: any 
       advCard.appendChild(det); advCount++;
     }
   }
-
-  // (Reverse playback used to be its own card here. It is now the Reverse button
-  // in the spectrogram's Actions row, which re-analyses the reversed audio as a
-  // fresh file rather than offering a second player alongside this one.)
-
-  // The spectrogram is the headline visual and sits at the very top of the result,
-  // above the file info + player. Its slot was already placed there (holding a
-  // loading bar) before the forensic passes ran; renderSignalViews below fills it.
-  // (opts.spectrogramFirst predates this being the default and is kept for the
-  // image-sonify caller; the placement is now the same either way.)
-
 
   // ---- Stereo Width / Vectorscope (stereo files only) ----
   // A section of the Advanced card rather than a card of its own: it is a deeper
@@ -5204,12 +4987,13 @@ function streamSpectrogram(ac: AudioContext, source: MediaStreamAudioSourceNode,
   sizeCanvas();
   buildFreqAxis(axisY, ac.sampleRate, 'log');
 
-  let raf: number, stopped = false;
-  function onResize() { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { sizeCanvas(); }); }
+  let raf: number, sizeRaf = 0, stopped = false;
+  // Its own frame id: sharing the draw loop's cancelled that loop for good.
+  function onResize() { cancelAnimationFrame(sizeRaf); sizeRaf = requestAnimationFrame(sizeCanvas); }
   window.addEventListener('resize', onResize);
 
   let dbData = new Float32Array(analyser.frequencyBinCount);
-  const lut = colormapLut(colormaps.magma || colormaps.viridis);
+  const lut = colormapLut(colormaps.magma);
   const top = COLORMAP_LUT_STEPS - 1;
   const nyq = ac.sampleRate / 2;
   const dbFloor = -100, dbCeil = -10, range = dbCeil - dbFloor;
@@ -5251,6 +5035,7 @@ function streamSpectrogram(ac: AudioContext, source: MediaStreamAudioSourceNode,
   return function stop() {
     stopped = true;
     cancelAnimationFrame(raf);
+    cancelAnimationFrame(sizeRaf);
     window.removeEventListener('resize', onResize);
     try { analyser.disconnect(); } catch (_) {}
     try { source.disconnect(); } catch (_) {}
@@ -5304,6 +5089,7 @@ async function startRecording(resultsEl: HTMLElement, recordBtn: HTMLButtonEleme
 
   rec.start();
   recordBtn.classList.add('is-recording');
+  recordBtn.disabled = false;   // the class is the guard from here; the click handler disabled it
   // Expose a stop handle so the same Record button (or the panel's) can end the take -
   // not just the in-card Stop button. Cleared in finish().
   recordBtn._stopRec = () => { try { rec.stop(); } catch (_) {} };
@@ -5418,36 +5204,33 @@ async function startLive(resultsEl: HTMLElement, liveBtn: HTMLButtonElement) {
   heightSel.value = '320';
   const speedSel  = el('select', {}, [['0.5','Slowest'],['1','Slow'],['2','Normal'],['3','Fast'],['4','Faster'],['6','Fastest']].map(([v,l]) => el('option', { value: v }, l)));
   speedSel.value = '1';
-  // Fullscreen is desktop-only (see makeSpectrogramPanel) - dropped on touch.
+  // Fullscreen is desktop-only - dropped on touch.
   const allowFs = !window.matchMedia('(pointer: coarse)').matches;
-  const ico = specIco;
-  const saveBtn   = el('button', { type: 'button', class: 'anr-btn' }, [ico('<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 1v8M3 6l4 4 4-4"/><path d="M1 11v2h12v-2"/></svg>'), 'Save PNG']);
-  const fsBtn     = allowFs ? el('button', { type: 'button', class: 'anr-btn' }, [ico('<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 5V1h4M9 1h4v4M13 9v4H9M5 13H1V9"/></svg>'), 'Fullscreen']) : null;
-  const recBtn    = el('button', { type: 'button', class: 'anr-btn' }, [ico('<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5" fill="currentColor"/></svg>'), 'Record']);
-  const pauseBtn  = el('button', { type: 'button', class: 'anr-btn' }, [ico('<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><rect x="2" y="1" width="3.5" height="12"/><rect x="8.5" y="1" width="3.5" height="12"/></svg>'), 'Pause']);
+  const saveBtn   = el('button', { type: 'button', class: 'anr-btn' }, [specIco('<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 1v8M3 6l4 4 4-4"/><path d="M1 11v2h12v-2"/></svg>'), 'Save PNG']);
+  const fsBtn     = allowFs ? el('button', { type: 'button', class: 'anr-btn' }, [specIco('<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 5V1h4M9 1h4v4M13 9v4H9M5 13H1V9"/></svg>'), 'Fullscreen']) : null;
+  const recBtn    = el('button', { type: 'button', class: 'anr-btn' }, [specIco('<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5" fill="currentColor"/></svg>'), 'Record']);
+  const pauseBtn  = el('button', { type: 'button', class: 'anr-btn' }, [specIco('<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><rect x="2" y="1" width="3.5" height="12"/><rect x="8.5" y="1" width="3.5" height="12"/></svg>'), 'Pause']);
   // Live is already on here, so this reads as the active half of the on/off toggle;
-  // clicking it exits live (closeLive, wired below).
-  const liveToggleBtn = el('button', { type: 'button', class: 'anr-btn is-active' }, [ico('<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5" fill="currentColor"/></svg>'), 'Live spectrogram']);
+  // clicking it pauses, as the Pause button does.
+  const liveToggleBtn = el('button', { type: 'button', class: 'anr-btn is-active' }, [specIco('<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5" fill="currentColor"/></svg>'), 'Live spectrogram']);
   // Grabs the last CAPTURE_SECONDS of captured audio and opens it as a full static
   // analysis (re-analysable with different FFT / window / sensitivity). Wired below.
-  const captureBtn = el('button', { type: 'button', class: 'anr-btn' }, [ico('<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 1v8M3 6l4 4 4-4"/><path d="M1 11v2h12v-2"/></svg>'), 'Analyse last ' + CAPTURE_SECONDS + 's']);
+  const captureBtn = el('button', { type: 'button', class: 'anr-btn' }, [specIco('<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 1v8M3 6l4 4 4-4"/><path d="M1 11v2h12v-2"/></svg>'), 'Analyse last ' + CAPTURE_SECONDS + 's']);
 
   // Same segmented grouping as the file panel: View / Resolution / Actions.
-  const ctl = specCtl, group = specGroup;
-
-  controls.appendChild(group('View', [
-    ctl('Axis', toggle),
-    ctl('Colour', cmapSel),
+  controls.appendChild(specGroup('View', [
+    specCtl('Axis', toggle),
+    specCtl('Colour', cmapSel),
     el('div', { class: 'anr-control anr-ctl-height' }, [el('label', {}, 'Height'), heightSel]),
-    ctl('Speed', speedSel),
+    specCtl('Speed', speedSel),
   ]));
   controls.appendChild(specAdvanced([
-    ctl('FFT', fftSel),
+    specCtl('FFT', fftSel),
   ]));
-  const liveActions = [ctl('', saveBtn)];
-  if (fsBtn) liveActions.push(ctl('', fsBtn));
-  liveActions.push(ctl('', recBtn), ctl('', liveToggleBtn), ctl('', captureBtn), ctl('', pauseBtn));
-  controls.appendChild(group('Actions', liveActions));
+  const liveActions = [specCtl('', saveBtn)];
+  if (fsBtn) liveActions.push(specCtl('', fsBtn));
+  liveActions.push(specCtl('', recBtn), specCtl('', liveToggleBtn), specCtl('', captureBtn), specCtl('', pauseBtn));
+  controls.appendChild(specGroup('Actions', liveActions));
   card.appendChild(controls);
 
   // --- body (yaxis + scroll/canvas), no x-axis (no fixed time in live mode) ---
@@ -5535,6 +5318,7 @@ async function startLive(resultsEl: HTMLElement, liveBtn: HTMLButtonElement) {
   let stopped = false;
   let paused = false;
   liveBtn.classList.add('is-active');
+  liveBtn.disabled = false;   // the class is the guard from here; the click handler disabled it
   speedSel.addEventListener('change', () => { colW = parseFloat(speedSel.value); });
 
   function tick() {
@@ -5598,7 +5382,7 @@ async function startLive(resultsEl: HTMLElement, liveBtn: HTMLButtonElement) {
   }
   requestAnimationFrame(tick);
 
-  saveBtn.addEventListener('click', () => specSavePng(canvas, 'live-spectrogram'));
+  saveBtn.addEventListener('click', () => specSavePng(canvas, 'live-spectrogram', saveBtn));
 
   // Pause and the Live toggle drive the same `paused` flag (the tick loop just
   // freezes when paused - the mic stream stays open). applyPause keeps both
@@ -5698,40 +5482,18 @@ async function startLive(resultsEl: HTMLElement, liveBtn: HTMLButtonElement) {
 }
 
 // --- Setup ---
-// dropEl / inputEl are optional: the single "any file" hero layout wires only the
-// Record / Live buttons here (its drop + picker go through initVideo instead), so
-// each piece is guarded rather than assumed present.
-// The hero controls wire only recordBtn/liveBtn, the Sound section wires the
-// full set - so every member is optional.
-export function initAudio({ dropEl, inputEl, recordBtn, liveBtn, resultsEl, onFile }: {
-  dropEl?: any; inputEl?: any; recordBtn?: any; liveBtn?: any; resultsEl?: any; onFile?: any;
-}) {
-  const handle = onFile || ((file: File) => renderAudio(file, resultsEl));
-
-  if (inputEl) inputEl.addEventListener('change', (e: Event) => {
-    const t = e.target as HTMLInputElement;
-    const file = t.files && t.files[0];
-    if (file) handle(file);
-    inputEl.value = '';
-  });
-
-  // Visual highlight only; the actual drop is handled at the window level
-  if (dropEl) {
-    ['dragenter', 'dragover'].forEach((ev) =>
-      dropEl.addEventListener(ev, () => dropEl.classList.add('is-dragover'))
-    );
-    ['dragleave', 'drop'].forEach((ev) =>
-      dropEl.addEventListener(ev, () => dropEl.classList.remove('is-dragover'))
-    );
-  }
-
+// app.ts wires the dropzones itself; only the Record / Live pair needs this module.
+// A button is disabled while the microphone opens, so a double click cannot open two.
+export function initAudio({ recordBtn, liveBtn, resultsEl }: { recordBtn?: any; liveBtn?: any; resultsEl?: any }) {
   if (recordBtn) recordBtn.addEventListener('click', () => {
     if (recordBtn.classList.contains('is-recording')) { if (recordBtn._stopRec) recordBtn._stopRec(); return; }
-    startRecording(resultsEl, recordBtn);
+    recordBtn.disabled = true;
+    startRecording(resultsEl, recordBtn).finally(() => { recordBtn.disabled = false; });
   });
 
   if (liveBtn) liveBtn.addEventListener('click', () => {
     if (liveBtn.classList.contains('is-active')) return;
-    startLive(resultsEl, liveBtn);
+    liveBtn.disabled = true;
+    startLive(resultsEl, liveBtn).finally(() => { liveBtn.disabled = false; });
   });
 }

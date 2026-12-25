@@ -14,20 +14,12 @@
    payload needs a heavy decompressor (squashfs/cramfs file bodies use LZ4/XZ/
    zstd/gzip; esd uses LZMS) stay metadata-only. Anything rated rare AND hard is
    identification-only. No top-level side effects. */
-import { fmtBytes, preBlock, fmtDate, readSlice } from '../core/util.js';
+import { fmtBytes, preBlock, fmtDate, readSlice, readText } from '../core/util.js';
+import { SCAN_SMALL } from '../core/limits.js';
 import { parsePlist } from '../lib/plist.js';
 import { Reader, ascii, findBytes, latin1, utf8, utf16, fmtGuid } from '../core/binutil.js';
+import { ident, tarStr, readSquashfs } from './parser-util.js';
 // ---------- small shared helpers ----------
-async function readBytes(file, n) {
-    return new Uint8Array(await file.slice(0, Math.min(file.size, n)).arrayBuffer());
-}
-async function readRange(file, start, end) {
-    start = Math.max(0, start);
-    end = Math.min(end, file.size);
-    if (end <= start)
-        return new Uint8Array(0);
-    return new Uint8Array(await file.slice(start, end).arrayBuffer());
-}
 const hex = (n, w = 8) => '0x' + (n >>> 0).toString(16).toUpperCase().padStart(w, '0');
 const hex64 = (n) => '0x' + n.toString(16).toUpperCase();
 // Pull a tag's text content out of an XML string (first match), namespace-loose.
@@ -58,7 +50,8 @@ function parseOvfXml(xml) {
     if (version)
         out['Version'] = version;
     // OperatingSystemSection: ovf:id / vmw:osType / Description
-    const osDesc = xmlText(xml, 'Description');
+    const osSection = xml.match(/<(?:\w+:)?OperatingSystemSection\b[\s\S]*?<\/(?:\w+:)?OperatingSystemSection>/i);
+    const osDesc = osSection && xmlText(osSection[0], 'Description');
     const osId = xmlAttr(xml, 'OperatingSystemSection', 'ovf:id') || xmlAttr(xml, 'OperatingSystemSection', 'id');
     if (osId || osDesc)
         out['Guest OS'] = [osDesc, osId ? 'id ' + osId : ''].filter(Boolean).join(' ');
@@ -119,12 +112,6 @@ async function parseOvf(file) {
     }
 }
 // ---------- OVA (TAR of ovf + manifest) ----------
-function tarStr(bytes, off, len) {
-    let end = off;
-    while (end < off + len && bytes[end] !== 0)
-        end++;
-    return ascii(bytes, off, end - off).trim();
-}
 function tarOctal(bytes, off, len) {
     let s = '';
     for (let i = off; i < off + len; i++) {
@@ -144,7 +131,7 @@ function tarOctal(bytes, off, len) {
 async function parseOva(file) {
     // Walk the tar members; the .ovf member tends to be first and small.
     const cap = Math.min(file.size, 4 * 1024 * 1024);
-    const b = await readBytes(file, cap);
+    const b = await readSlice(file, 0, cap);
     if (ascii(b, 257, 5) !== 'ustar' && tarOctal(b, 124, 12) <= 0)
         return null;
     const members = [];
@@ -368,13 +355,13 @@ async function parseNrg(file) {
     // Footer holds NER5 (v2, 8-byte offset) or NERO (v1, 4-byte offset).
     const out = { 'Format': 'Nero CD/DVD image (.nrg)' };
     try {
-        const tail = await readRange(file, file.size - 12, file.size);
+        const tail = await readSlice(file, file.size - 12, 12);
         if (ascii(tail, 0, 4) === 'NER5') {
             out['Version'] = '2 (NER5)';
             out['Image size'] = fmtBytes(file.size);
             return out;
         }
-        const tail8 = await readRange(file, file.size - 8, file.size);
+        const tail8 = await readSlice(file, file.size - 8, 8);
         if (ascii(tail8, 0, 4) === 'NERO') {
             out['Version'] = '1 (NERO)';
             out['Image size'] = fmtBytes(file.size);
@@ -392,7 +379,7 @@ async function parseMds(file, ext) {
     if (ext === 'mdf') {
         return { 'Format': 'Alcohol 120% media data (.mdf)', 'Note': 'Raw track payload; metadata lives in the companion .mds descriptor.', 'Size': fmtBytes(file.size) };
     }
-    const b = await readBytes(file, 4096);
+    const b = await readSlice(file, 0, 4096);
     // .mds signature: "MEDIA DESCRIPTOR"
     if (ascii(b, 0, 16) !== 'MEDIA DESCRIPTOR')
         return null;
@@ -411,10 +398,19 @@ async function parseMds(file, ext) {
 // ===================================================================
 //                       MCU / firmware images (text)
 // ===================================================================
+// The lines of the first 8 MB. When that cuts the file, the last (partial) line
+// is dropped so it does not count as a checksum error.
+async function readHexLines(file) {
+    const lines = (await readText(file, SCAN_SMALL)).split(/\r?\n/);
+    const cut = file.size > SCAN_SMALL;
+    if (cut)
+        lines.pop();
+    return { lines, cut };
+}
+const HEX_CUT_NOTE = 'Only the first ' + fmtBytes(SCAN_SMALL) + ' of the file were read, so the counts cover that part.';
 // ---------- Intel HEX (text) ----------
 async function parseIntelHex(file) {
-    const text = await file.slice(0, Math.min(file.size, 8 * 1024 * 1024)).text();
-    const lines = text.split(/\r?\n/);
+    const { lines, cut } = await readHexLines(file);
     if (!/^:[0-9A-Fa-f]{8}/.test(lines.find((l) => l.trim()) || ''))
         return null;
     const types = {};
@@ -466,12 +462,13 @@ async function parseIntelHex(file) {
     };
     if (isFinite(minAddr))
         out['Address range'] = hex(minAddr) + ' – ' + hex(maxAddr);
+    if (cut)
+        out['Note'] = HEX_CUT_NOTE;
     return out;
 }
 // ---------- Motorola S-record (text) ----------
 async function parseSrec(file) {
-    const text = await file.slice(0, Math.min(file.size, 8 * 1024 * 1024)).text();
-    const lines = text.split(/\r?\n/);
+    const { lines, cut } = await readHexLines(file);
     const first = lines.find((l) => l.trim());
     if (!first || first[0] !== 'S' || !/^S[0-9]/.test(first))
         return null;
@@ -537,11 +534,13 @@ async function parseSrec(file) {
     };
     if (isFinite(minAddr))
         out['Address span'] = hex(minAddr) + ' – ' + hex(maxAddr);
+    if (cut)
+        out['Note'] = HEX_CUT_NOTE;
     return out;
 }
 // ---------- UF2 (binary, 512-byte blocks) ----------
 async function parseUf2(file) {
-    const head = await readBytes(file, 512);
+    const head = await readSlice(file, 0, 512);
     // First magic 0x0A324655 ("UF2\n") at offset 0, second 0x9E5D5157 at 4.
     if (!(head[0] === 0x55 && head[1] === 0x46 && head[2] === 0x32 && head[3] === 0x0a))
         return null;
@@ -567,7 +566,7 @@ async function parseUf2(file) {
     // Last block address: read last 512-byte block's targetAddr.
     try {
         if (file.size >= 512 && file.size % 512 === 0) {
-            const last = await readRange(file, file.size - 512, file.size);
+            const last = await readSlice(file, file.size - 512, 512);
             const lr = new Reader(last, true);
             lr.seek(12);
             const lastAddr = lr.u32();
@@ -585,7 +584,8 @@ const ELF_MACHINE = {
     0: 'none', 2: 'SPARC', 3: 'x86', 8: 'MIPS', 0x14: 'PowerPC', 0x15: 'PowerPC64',
     0x16: 'S390', 0x28: 'ARM', 0x2a: 'SuperH', 0x32: 'IA-64', 0x3e: 'x86-64',
     0x53: 'AVR', 0xb7: 'AArch64 (ARM64)', 0xf3: 'RISC-V', 0x5441: 'PowerPC (cygnus)',
-    0xdc: 'Renesas RX', 0x18: 'PA-RISC', 0x4c: 'Renesas H8/300', 0x52: 'Motorola M32C',
+    0x0f: 'PA-RISC', 0x2e: 'Renesas H8/300', 0x4c: 'Axis CRIS', 0x78: 'Renesas M32C',
+    0xad: 'Renesas RX', 0xdc: 'Zilog Z80',
 };
 const ELF_OSABI = {
     0: 'System V', 1: 'HP-UX', 2: 'NetBSD', 3: 'Linux', 6: 'Solaris', 7: 'AIX',
@@ -638,7 +638,7 @@ function parseElf(head) {
 }
 // ---------- Device Tree Blob (.dtb / .dtbo) ----------
 async function parseDtb(file) {
-    const head = await readBytes(file, 4096);
+    const head = await readSlice(file, 0, 4096);
     // FDT magic 0xD00DFEED (big-endian).
     if (!(head[0] === 0xd0 && head[1] === 0x0d && head[2] === 0xfe && head[3] === 0xed))
         return null;
@@ -674,7 +674,7 @@ const UIMG_ARCH = { 0: 'invalid', 1: 'Alpha', 2: 'ARM', 3: 'x86', 4: 'IA64', 5: 
 const UIMG_TYPE = { 0: 'invalid', 1: 'standalone', 2: 'kernel', 3: 'ramdisk', 4: 'multi', 5: 'firmware', 6: 'script', 7: 'filesystem', 8: 'flat DT' };
 const UIMG_COMP = { 0: 'none', 1: 'gzip', 2: 'bzip2', 3: 'lzma', 4: 'lzo', 5: 'lz4', 6: 'zstd' };
 async function parseUImage(file) {
-    const head = await readBytes(file, 64);
+    const head = await readSlice(file, 0, 64);
     if (!(head[0] === 0x27 && head[1] === 0x05 && head[2] === 0x19 && head[3] === 0x56))
         return null;
     const r = new Reader(head); // big-endian
@@ -736,7 +736,7 @@ function parseMbrEntries(b, out) {
     return parts;
 }
 async function parseMbr(file) {
-    const b = await readBytes(file, 512);
+    const b = await readSlice(file, 0, 512);
     if (b.length < 512 || !(b[510] === 0x55 && b[511] === 0xaa))
         return null;
     const out = { 'Format': 'Master Boot Record (MBR)' };
@@ -751,7 +751,7 @@ async function parseMbr(file) {
 async function parseGpt(file) {
     // Primary GPT header lives in LBA 1 (offset 512). The image might also start
     // directly at the header. Probe both.
-    const b = await readBytes(file, 512 * 40 + 512);
+    const b = await readSlice(file, 0, 512 * 40 + 512);
     let hdrOff = -1;
     if (ascii(b, 512, 8) === 'EFI PART')
         hdrOff = 512;
@@ -766,11 +766,8 @@ async function parseGpt(file) {
     const r = new Reader(b, true);
     r.seek(hdrOff + 8);
     const revision = r.u32();
-    r.u32(); // header size
-    r.u32(); // header crc
-    r.u32(); // reserved
-    const currentLba = r.u64();
-    const backupLba = r.u64();
+    r.skip(12); // header size, header crc, reserved
+    r.skip(16); // current and backup LBA
     const firstUsable = r.u64();
     const lastUsable = r.u64();
     const diskGuid = fmtGuid(b, hdrOff + 56);
@@ -784,18 +781,13 @@ async function parseGpt(file) {
         'Partition entries': numParts,
         'Usable LBA': Number(firstUsable) + ' – ' + Number(lastUsable),
     };
-    // Parse partition entries (commonly at LBA 2 => offset 1024).
-    const baseOff = partEntryLba * 512;
+    // Parse partition entries (commonly at LBA 2). The header itself is LBA 1, so
+    // this holds for a dump that starts at the header too.
     const parts = [];
     try {
-        let pb = b;
-        if (baseOff + numParts * partSize > b.length) {
-            pb = await readRange(file, baseOff, baseOff + Math.min(numParts, 128) * partSize);
-        }
-        const adj = (baseOff + numParts * partSize <= b.length) ? baseOff : 0;
-        const buf = (adj === baseOff) ? b : pb;
+        const buf = await readSlice(file, hdrOff + (partEntryLba - 1) * 512, Math.min(numParts, 128) * partSize);
         for (let i = 0; i < numParts && i < 128; i++) {
-            const off = adj + i * partSize;
+            const off = i * partSize;
             if (off + partSize > buf.length)
                 break;
             // Type GUID all-zero => unused.
@@ -831,7 +823,7 @@ async function parseGpt(file) {
 // ===================================================================
 // ---------- ext2/3/4 superblock @1024 ----------
 async function parseExt(file) {
-    const b = await readRange(file, 1024, 1024 + 1024);
+    const b = await readSlice(file, 1024, 1024);
     if (b.length < 256)
         return null;
     const r = new Reader(b, true);
@@ -843,10 +835,6 @@ async function parseExt(file) {
     r.seek(24);
     const logBlockSize = r.u32();
     const blockSize = 1024 << logBlockSize;
-    r.seek(40);
-    const blocksPerGroup = r.u32();
-    r.seek(76);
-    const revLevel = r.u32();
     r.seek(0x54);
     const featCompat = r.u32();
     const featIncompat = r.u32();
@@ -859,8 +847,8 @@ async function parseExt(file) {
         if (i === 3 || i === 5 || i === 7 || i === 9)
             uuid += '-';
     }
-    const label = ascii(b, 0x78, 16).replace(/\0+$/, '');
-    const mountPath = ascii(b, 0x88, 64).replace(/\0+$/, '');
+    const label = ascii(b, 0x78, 16);
+    const mountPath = ascii(b, 0x88, 64);
     r.seek(0x2c);
     const mtime = r.u32();
     const wtime = r.u32();
@@ -888,50 +876,25 @@ async function parseExt(file) {
     return out;
 }
 // ---------- SquashFS ----------
-const SQ_COMP = { 1: 'gzip', 2: 'lzma', 3: 'lzo', 4: 'xz', 5: 'lz4', 6: 'zstd' };
 async function parseSquashfs(file) {
-    const b = await readBytes(file, 96);
-    // 'hsqs' (LE) or 'sqsh' (BE).
-    let little;
-    if (b[0] === 0x68 && b[1] === 0x73 && b[2] === 0x71 && b[3] === 0x73)
-        little = true; // hsqs
-    else if (b[0] === 0x73 && b[1] === 0x71 && b[2] === 0x73 && b[3] === 0x68)
-        little = false; // sqsh
-    else
+    const s = await readSquashfs(file);
+    if (!s)
         return null;
-    const r = new Reader(b, little);
-    r.seek(4);
-    const inodeCount = r.u32();
-    const modTime = r.u32();
-    const blockSize = r.u32();
-    const fragCount = r.u32();
-    const compId = r.u16();
-    const blockLog = r.u16();
-    r.u16(); // flags
-    r.u16(); // ids
-    const verMajor = r.u16();
-    const verMinor = r.u16();
-    r.u64(); // root inode
-    let bytesUsed = null;
-    if (r.remaining() >= 8)
-        bytesUsed = Number(r.u64());
-    const out = {
-        'Format': 'SquashFS' + (little ? '' : ' (big-endian)'),
-        'Version': verMajor + '.' + verMinor,
-        'Compression': SQ_COMP[compId] != null ? SQ_COMP[compId] : ('id ' + compId),
-        'Block size': fmtBytes(blockSize),
-        'Inodes': inodeCount.toLocaleString(),
-        'Fragments': fragCount.toLocaleString(),
-        'Created/modified': modTime ? fmtDate(new Date(modTime * 1000)) : '-',
+    return {
+        'Format': 'SquashFS' + (s.little ? '' : ' (big-endian)'),
+        'Version': s.version,
+        'Compression': s.codec || ('id ' + s.compId),
+        'Block size': fmtBytes(s.blockSize),
+        'Inodes': s.inodes.toLocaleString(),
+        'Fragments': s.fragments.toLocaleString(),
+        'Created/modified': s.modTime ? fmtDate(new Date(s.modTime * 1000)) : '-',
+        'Bytes used': fmtBytes(s.bytesUsed),
+        'Note': 'File payload is ' + (s.codec || 'block') + '-compressed (decoder not bundled).',
     };
-    if (bytesUsed != null)
-        out['Bytes used'] = fmtBytes(bytesUsed);
-    out['Note'] = 'File payload is ' + (SQ_COMP[compId] || 'block') + '-compressed (decoder not bundled).';
-    return out;
 }
 // ---------- cramfs ----------
 async function parseCramfs(file) {
-    const b = await readBytes(file, 76);
+    const b = await readSlice(file, 0, 76);
     // magic 0x28cd3d45 (LE) at 0, or BE.
     let little;
     if (b[0] === 0x45 && b[1] === 0x3d && b[2] === 0xcd && b[3] === 0x28)
@@ -943,15 +906,13 @@ async function parseCramfs(file) {
     const r = new Reader(b, little);
     r.seek(4);
     const size = r.u32();
-    const flags = r.u32();
-    r.u32(); // future
     const sig = ascii(b, 16, 16); // "Compressed ROMFS"
     r.seek(32);
     r.u32(); // crc
     r.u32(); // edition
     const blocks = r.u32();
     const files = r.u32();
-    const name = ascii(b, 48, 16).replace(/\0+$/, '');
+    const name = ascii(b, 48, 16);
     if (!/Compressed ROMFS/i.test(sig))
         return null;
     return {
@@ -966,7 +927,7 @@ async function parseCramfs(file) {
 }
 // ---------- romfs ----------
 async function parseRomfs(file) {
-    const b = await readBytes(file, 128);
+    const b = await readSlice(file, 0, 128);
     if (ascii(b, 0, 8) !== '-rom1fs-')
         return null;
     const r = new Reader(b); // big-endian
@@ -996,9 +957,9 @@ const WIM_COMP = (flags) => {
     return 'none';
 };
 async function parseWim(file, ext) {
-    const b = await readBytes(file, 208);
-    if (ascii(b, 0, 8) !== 'MSWIM\0\0\0')
-        return null;
+    const b = await readSlice(file, 0, 208);
+    if (ascii(b, 0, 8) !== 'MSWIM')
+        return null; // ascii() drops the three NULs
     const r = new Reader(b, true);
     r.seek(8);
     const headerSize = r.u32();
@@ -1032,7 +993,7 @@ async function parseWim(file, ext) {
 // ===================================================================
 // ---------- TRX firmware (Broadcom / OpenWrt, 'HDR0') ----------
 async function parseTrx(file) {
-    const b = await readBytes(file, 32);
+    const b = await readSlice(file, 0, 32);
     // magic 'HDR0' (0x30524448 LE) at offset 0.
     if (!(b[0] === 0x48 && b[1] === 0x44 && b[2] === 0x52 && b[3] === 0x30))
         return null;
@@ -1068,7 +1029,7 @@ async function parseDfu(file) {
     const out = { 'Format': 'USB DFU firmware' };
     // DfuSe images start with the ASCII prefix 'DfuSe'.
     try {
-        const head = await readBytes(file, 11);
+        const head = await readSlice(file, 0, 11);
         if (ascii(head, 0, 5) === 'DfuSe') {
             out['Format'] = 'DfuSe firmware (STMicro)';
             out['DfuSe version'] = head[5];
@@ -1082,7 +1043,7 @@ async function parseDfu(file) {
     // Trailing 16-byte DFU suffix: ...'UFD' signature at offset 8 of the suffix,
     // suffix length byte at offset 11, total 16 bytes at end of file.
     try {
-        const tail = await readRange(file, file.size - 16, file.size);
+        const tail = await readSlice(file, file.size - 16, 16);
         if (tail.length === 16 && tail[8] === 0x55 && tail[9] === 0x46 && tail[10] === 0x44) {
             // the "DFU" signature is stored least-significant byte first, so the
             // stream reads 'U','F','D' at suffix offsets 8, 9, 10;
@@ -1112,12 +1073,12 @@ async function parseDfu(file) {
 }
 // ---------- UEFI / BIOS firmware volume (fd / rom) ----------
 async function parseUefiFv(file) {
-    const b = await readBytes(file, 72);
+    const b = await readSlice(file, 0, 72);
     // EFI Firmware Volume header: 16-byte zero vector, 16-byte FS GUID,
     // then u64 FvLength, then signature '_FVH' at offset 40.
     if (ascii(b, 40, 4) !== '_FVH') {
         // Some images carry a leading Intel Flash Descriptor (0x5AA5F00F at 0x10).
-        const fd = await readRange(file, 0x10, 0x14);
+        const fd = await readSlice(file, 0x10, 4);
         if (!(fd.length === 4 && fd[0] === 0x5a && fd[1] === 0xa5 && fd[2] === 0xf0 && fd[3] === 0x0f))
             return null;
         return {
@@ -1131,8 +1092,6 @@ async function parseUefiFv(file) {
     const r = new Reader(b, true);
     r.seek(32);
     const fvLength = Number(r.u64());
-    r.seek(44);
-    r.u32(); // skip Attributes (u32 at offset 44); header length/checksum/ext-offset follow
     const revision = b[55];
     const KNOWN = {
         '8C8CE578-8A3D-4F1C-9935-896185C32DD3': 'FFS v2',
@@ -1140,7 +1099,7 @@ async function parseUefiFv(file) {
     };
     return {
         'Format': 'UEFI / BIOS firmware volume',
-        'Filesystem GUID': fsGuid + (KNOWN[fsGuid.toUpperCase()] ? ' (' + KNOWN[fsGuid.toUpperCase()] + ')' : ''),
+        'Filesystem GUID': fsGuid + (KNOWN[fsGuid] ? ' (' + KNOWN[fsGuid] + ')' : ''),
         'Volume length': fmtBytes(fvLength),
         'Header revision': revision || '-',
         'Image size': fmtBytes(file.size),
@@ -1148,7 +1107,7 @@ async function parseUefiFv(file) {
 }
 // ---------- UBI volume ('UBI#' erase-counter header) ----------
 async function parseUbi(file) {
-    const b = await readBytes(file, 64);
+    const b = await readSlice(file, 0, 64);
     // EC header magic 'UBI#' (0x55424923 BE) at offset 0.
     if (ascii(b, 0, 4) !== 'UBI#')
         return null;
@@ -1173,7 +1132,7 @@ async function parseUbi(file) {
 }
 // ---------- Android sparse image (simg, 0x3AFF26ED) ----------
 async function parseAndroidSparse(file) {
-    const b = await readBytes(file, 28);
+    const b = await readSlice(file, 0, 28);
     // magic 0xED26FF3A little-endian at offset 0.
     if (!(b[0] === 0x3a && b[1] === 0xff && b[2] === 0x26 && b[3] === 0xed))
         return null;
@@ -1211,7 +1170,7 @@ const FLOPPY_GEOMETRY = {
     1474560: '3.5" 1.44 MB', 2949120: '3.5" 2.88 MB', 1638400: '5.25" 1.6 MB',
 };
 async function parseFloppy(file, ext) {
-    const b = await readBytes(file, 512);
+    const b = await readSlice(file, 0, 512);
     const out = { 'Format': 'Raw disk / floppy image (.' + ext + ')' };
     if (FLOPPY_GEOMETRY[file.size])
         out['Geometry (by size)'] = FLOPPY_GEOMETRY[file.size];
@@ -1222,7 +1181,7 @@ async function parseFloppy(file, ext) {
     // FAT BIOS Parameter Block: jump (EB.. / E9..) then OEM name at 3, bytes/sector at 11.
     const jump = b[0];
     if (jump === 0xeb || jump === 0xe9) {
-        const oem = ascii(b, 3, 8).replace(/\0+$/, '').trim();
+        const oem = ascii(b, 3, 8).trim();
         const r = new Reader(b, true);
         const bytesPerSector = r.seek(11).u16();
         const sectorsPerCluster = r.u8();
@@ -1243,14 +1202,14 @@ async function parseFloppy(file, ext) {
             if (total)
                 out['Total sectors'] = total.toLocaleString();
             // FAT type label sits at 0x36 (FAT12/16) or 0x52 (FAT32).
-            const fs16 = ascii(b, 0x36, 8).replace(/\0+$/, '').trim();
-            const fs32 = ascii(b, 0x52, 8).replace(/\0+$/, '').trim();
+            const fs16 = ascii(b, 0x36, 8).trim();
+            const fs32 = ascii(b, 0x52, 8).trim();
             const fsType = /^FAT/i.test(fs16) ? fs16 : (/^FAT/i.test(fs32) ? fs32 : null);
             if (fsType)
                 out['FAT type'] = fsType;
             // Volume label: FAT12/16 @ 0x2B, FAT32 @ 0x47 (11 bytes).
-            const lbl16 = ascii(b, 0x2b, 11).replace(/[\0\s]+$/, '').trim();
-            const lbl32 = ascii(b, 0x47, 11).replace(/[\0\s]+$/, '').trim();
+            const lbl16 = ascii(b, 0x2b, 11).trim();
+            const lbl32 = ascii(b, 0x47, 11).trim();
             const label = fsType && /32/.test(fsType) ? lbl32 : lbl16;
             if (label && label !== 'NO NAME')
                 out['Volume label'] = label;
@@ -1300,7 +1259,7 @@ async function parseVmsd(file) {
 }
 // ---------- VMware NVRAM (BIOS / UEFI variable store) ----------
 async function parseNvram(file) {
-    const b = await readBytes(file, 64);
+    const b = await readSlice(file, 0, 64);
     const out = { 'Format': 'VMware NVRAM', 'Size': fmtBytes(file.size) };
     // VMware NVRAM begins with 'MRVN' tag; UEFI builds embed an EFI FV later.
     if (ascii(b, 0, 4) === 'MRVN') {
@@ -1311,7 +1270,7 @@ async function parseNvram(file) {
     }
     // Heuristic firmware type: scan the first 64 KiB for an EFI '_FVH' volume.
     try {
-        const scan = await readBytes(file, Math.min(file.size, 64 * 1024));
+        const scan = await readSlice(file, 0, Math.min(file.size, 64 * 1024));
         const fvh = findBytes(scan, new Uint8Array([0x5f, 0x46, 0x56, 0x48])); // '_FVH'
         out['Firmware type'] = fvh >= 0 ? 'UEFI (EFI firmware volume present)' : 'BIOS (legacy)';
     }
@@ -1323,7 +1282,7 @@ async function parseNvram(file) {
 async function parseParallels(file, ext) {
     // .pvm is a bundle directory; a dropped file is usually DiskDescriptor.xml,
     // config.pvs, or the .hdd disk. Probe the leading bytes for each shape.
-    const head = await readBytes(file, Math.min(file.size, 64 * 1024));
+    const head = await readSlice(file, 0, Math.min(file.size, 64 * 1024));
     const text = latin1(head);
     // Parallels expandable disk image header signature 'WithoutFreeSpace' /
     // 'WithFreeSpace' appears in the .hdd binary header.
@@ -1368,7 +1327,7 @@ async function parseParallels(file, ext) {
     // Legacy Connectix/Microsoft Virtual PC .hdd uses a 'conectix' footer.
     if (ext === 'hdd') {
         try {
-            const tail = await readRange(file, file.size - 512, file.size);
+            const tail = await readSlice(file, file.size - 512, 512);
             if (ascii(tail, 0, 8) === 'conectix') {
                 return {
                     'Format': 'Virtual PC hard disk (legacy .hdd)',
@@ -1463,10 +1422,6 @@ async function parseDjiFirmware(file) {
     }
     return out;
 }
-// ===================================================================
-//                       identification-only (rare AND hard)
-// ===================================================================
-function ident(name, note) { return () => ({ 'Format': name, 'Note': note }); }
 // ===================================================================
 //                Apple disk image (.dmg, UDIF)
 // ===================================================================
@@ -1632,8 +1587,6 @@ export const PARSERS = {
     simg: (c) => parseAndroidSparse(c.file),
     itb: (c) => parseDtb(c.file),
     // Raw floppy / disk images
-    dsk: (c) => parseFloppy(c.file, c.ext),
-    ima: (c) => parseFloppy(c.file, c.ext),
     vfd: (c) => parseFloppy(c.file, c.ext),
     // VMware / Parallels descriptors
     vmsd: (c) => parseVmsd(c.file),
@@ -1644,7 +1597,6 @@ export const PARSERS = {
     mf: (c) => parseOvfManifest(c.file),
     vbk: (c) => parseVbk(c.file),
     // identification-only: rare AND hard (no native decoder)
-    e01: ident('EnCase / EWF forensic image', 'Expert Witness Format; sectioned container with case/hash metadata. Identification only (no in-browser decoder).'),
     ewf: ident('EnCase / EWF forensic image', 'Expert Witness Format. Identification only.'),
     jffs2: ident('JFFS2 firmware', 'Linux MTD journalling flash filesystem; node-walk needs per-node decompression. Identification only.'),
     ubifs: ident('UBI / UBIFS firmware', 'Linux MTD UBIFS volume; LEB-structured. Identification only.'),

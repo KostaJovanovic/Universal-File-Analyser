@@ -7,6 +7,37 @@
 
 import { el, copyText } from './util.js';
 
+// Size the footer's linkback gif to match the "valjdakosta.com · 2026" line above
+// it - CSS alone can't size one flex item to a specific sibling's content width
+// when another item (the nav columns) has to render between them on mobile.
+export function sizeFooterLinkback() {
+  const copyright = document.querySelector<HTMLElement>('.footer-copyright');
+  const linkback = document.querySelector<HTMLElement>('.footer-linkback');
+  if (copyright && linkback) linkback.style.width = copyright.offsetWidth + 'px';
+}
+
+// The DAY / NIGHT button. Its label shows the CURRENT mode. The glyphs are built
+// from code points (each + the U+FE0E text-presentation selector) so the source
+// stays pure ASCII - a raw glyph here was once garbled by an encoding round-trip.
+export function wireThemeToggle() {
+  const btn = document.getElementById('darkToggle');
+  if (!btn) return;
+  const isDark = () => document.documentElement.getAttribute('data-theme') === 'dark';
+  const label = () => {
+    btn.textContent = String.fromCodePoint(isDark() ? 0x263E : 0x2600, 0xFE0E) + (isDark() ? ' NIGHT' : ' DAY');
+  };
+  label();
+  btn.addEventListener('click', () => {
+    const next = isDark() ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    try {
+      localStorage.setItem('anr-theme', next);
+      localStorage.setItem('anr-theme:ts', Date.now().toString());   // 7-day expiry (anrSweep in app.js)
+    } catch (_) { /* quota or private mode */ }
+    label();
+  });
+}
+
 // The "suggest this format" popup and the contact modal gate a mailto reveal
 // behind a Cloudflare Turnstile human-check. This site key is PUBLIC by design
 // (it ships in the page source); the matching SECRET key is never used here - we
@@ -15,8 +46,7 @@ const TURNSTILE_SITEKEY = '0x4AAAAAADhXFizpfxR6y0hL';
 
 // Lazily inject the Turnstile script the first time the visitor asks to email -
 // nothing loads otherwise, so the offline PWA stays self-contained. Resolves with
-// window.turnstile, or rejects if it can't load (offline / blocked) so callers can
-// fall back to opening the mail client directly.
+// window.turnstile, or rejects if it can't load (offline / blocked).
 let _turnstileLoad: Promise<any>|null = null;
 function loadTurnstile() {
   if (window.turnstile) return Promise.resolve(window.turnstile);
@@ -52,7 +82,7 @@ function loadTurnstile() {
 // the network regardless, so offline is a hard stop, not a fallback.
 // An aborted `signal` (the contact modal was closed) removes the widget and
 // rejects with 'cancelled', so a challenge solved late can never reveal anything.
-async function turnstileChallenge(box: HTMLDivElement, setStatus: (s: string) => void, signal?: AbortSignal) {
+async function turnstileChallenge(box: HTMLDivElement, signal?: AbortSignal) {
   // Real reachability check, not just navigator.onLine - the Turnstile script may
   // be precached and load offline, but the challenge itself needs the network.
   if (!(await probeOnline())) throw 'offline';
@@ -108,9 +138,9 @@ export function showSuggestPopup(ext: string) {
     // Turnstile widget + status line live here; hidden until the CTA is clicked.
     const gate = el('div', { class: 'anr-suggest-gate', hidden: '' });
 
-    // The address is built ONLY here, and openMailto() is reached only from
-    // Turnstile's success callback (or the offline fallback) - so it never exists
-    // in the DOM or in scraper-reachable state until a challenge has passed.
+    // The address is built ONLY here, and openMailto() is reached only once the
+    // challenge has passed (from the second click on the button) - so it never
+    // exists in the DOM or in scraper-reachable state before that.
     const openMailto = () => {
       const addr = ['valjdakosta', 'gmail.com'].join('@');
       const subject = 'Format suggestion: ' + (_suggestPopEl!._label || 'a file type');
@@ -146,7 +176,7 @@ export function showSuggestPopup(ext: string) {
       gate.appendChild(status);
       gate.appendChild(box);
       try {
-        await turnstileChallenge(box, (t: string|null) => { status.textContent = t; });
+        await turnstileChallenge(box);
         // The desktop app skips the challenge and Electron hands mailto: to the
         // OS without needing a user gesture, so open straight away there.
         if (window.anrDesktop && !window.anrDesktop.shell) { openMailto(); resetCta(); gate.hidden = true; return; }
@@ -167,18 +197,11 @@ export function showSuggestPopup(ext: string) {
 
     _suggestPopEl = el('div', { class: 'anr-suggest-pop', role: 'status', 'aria-live': 'polite' }, [head, text, cta, gate]);
     _suggestPopEl._text = text;
-    _suggestPopEl._cta = cta;
-    _suggestPopEl._gate = gate;
+    _suggestPopEl._reset = () => { resetCta(); gate.hidden = true; gate.textContent = ''; };
     document.body.appendChild(_suggestPopEl);
   }
   // Reset the CTA/gate so a reused popup starts fresh for the new file.
-  if (_suggestPopEl._cta) {
-    _suggestPopEl._cta._busy = false;
-    delete _suggestPopEl._cta.dataset.verified;
-    _suggestPopEl._cta.disabled = false;
-    _suggestPopEl._cta.textContent = 'Email a suggestion →';
-  }
-  if (_suggestPopEl._gate) { _suggestPopEl._gate.hidden = true; _suggestPopEl._gate.textContent = ''; }
+  _suggestPopEl._reset();
   _suggestPopEl._label = label;
   _suggestPopEl._text.textContent = (clean
     ? ('Analyser couldn’t read much from ' + label + ' files.')
@@ -199,7 +222,7 @@ window._anrSuggest = { show: showSuggestPopup, hide: hideSuggestPopup };
 // Footer "Email me!" - opens a centred modal that runs the Turnstile human-check,
 // then reveals the address and opens the mail app. The address is assembled only
 // after the challenge passes, so the footer carries no scrapeable address. Reuses
-// the .anr-modal overlay (same as anrConfirm). One modal at a time.
+// the .anr-modal overlay. One modal at a time.
 let _contactModalOpen = false;
 function openContactModal() {
   if (_contactModalOpen) return;
@@ -236,7 +259,7 @@ function openContactModal() {
   requestAnimationFrame(() => overlay.classList.add('is-open'));
 
   // Run the challenge inside the modal; reveal + open mail only on success.
-  turnstileChallenge(box, (t: string|null) => { status.textContent = t; }, abort.signal)
+  turnstileChallenge(box, abort.signal)
     .then(() => {
       if (settled) return;
       // The mail app opens from a click on this button, not from here: after the

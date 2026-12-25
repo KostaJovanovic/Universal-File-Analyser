@@ -6,36 +6,20 @@
    it through the same page-sheet preview as the other document viewers.
 
      .doc  - Word text via the FIB piece table (CLX/PlcPcd), paginated as pages.
-     .xls  - Excel BIFF8 cells (SST strings + RK/NUMBER/LABEL), one page/sheet.
+     .xls  - Excel BIFF8 / BIFF5 cells (SST strings + RK/NUMBER/LABEL), one page/sheet.
      .ppt  - PowerPoint text atoms (TextChars / TextBytes), paginated as pages.
 
    Every parser is wrapped so a malformed file degrades to a message instead of
    throwing. Formatting, images and exact layout are intentionally not attempted.
    ============================================================================ */
 import { el, buildReadout, fmtBytes, integrityCard, errorCard } from '../core/util.js';
-import { HASH_FILE_MAX } from '../core/limits.js';
+import { latin1, utf16 } from '../core/binutil.js';
 import { openCfbf } from '../lib/cfbf.js';
 import { paginateFlow, pagedPreviewCard, pagedTextCard, makePage, pagePreviewSkeleton } from './paged.js';
+import { colName } from './xlsx.js';
 const dvOf = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 const u16 = (dv, off) => (off + 2 <= dv.byteLength ? dv.getUint16(off, true) : 0);
 const u32 = (dv, off) => (off + 4 <= dv.byteLength ? dv.getUint32(off, true) >>> 0 : 0);
-let dec1252, decUtf16;
-function cp1252(bytes) {
-    if (!dec1252) {
-        try {
-            dec1252 = new TextDecoder('windows-1252');
-        }
-        catch (_) {
-            dec1252 = new TextDecoder('latin1');
-        }
-    }
-    return dec1252.decode(bytes);
-}
-function utf16le(bytes) {
-    if (!decUtf16)
-        decUtf16 = new TextDecoder('utf-16le');
-    return decUtf16.decode(bytes);
-}
 // Word/PowerPoint use a few control codes as structure; normalise to text.
 function cleanText(s) {
     return s
@@ -43,7 +27,8 @@ function cleanText(s) {
         .replace(/[\r\x0B\x07\x0C]/g, '\n') // para / line / cell / page breaks -> newline
         .replace(/[\x00-\x08\x0E-\x1F]/g, ''); // remaining control chars
 }
-// Split cleaned text into paragraph <p> blocks for pagination.
+// Split cleaned text into paragraph <p> blocks for pagination. Not paginateText():
+// that one lets a blank line collapse, here a non-breaking space keeps its height.
 function textToContent(text) {
     const container = document.createElement('div');
     const paras = text.split('\n');
@@ -75,7 +60,6 @@ function extractDocText(cf) {
     }
     const flags = u16(dv, 0x0A);
     const tableName = (flags & 0x0200) ? '1Table' : '0Table';
-    const ccpText = u32(dv, 0x4C);
     const fcClx = u32(dv, 0x1A2);
     const lcbClx = u32(dv, 0x1A6);
     const tbl = cf.readStream(tableName) || cf.readStream(tableName === '1Table' ? '0Table' : '1Table');
@@ -117,21 +101,20 @@ function extractDocText(cf) {
         let text;
         if (fc & 0x40000000) { // compressed: 8-bit cp1252
             const off = (fc & 0x3FFFFFFF) >>> 1;
-            text = cp1252(wd.subarray(off, off + chars));
+            text = latin1(wd.subarray(off, off + chars));
         }
         else { // 16-bit UTF-16LE
-            text = utf16le(wd.subarray(fc, fc + chars * 2));
+            text = utf16(wd.subarray(fc, fc + chars * 2));
         }
         out += text;
     }
-    void ccpText;
     return cleanText(out);
 }
 // Last-resort: pull printable runs out of a stream when structured parsing
 // is not possible. Chooses whichever of cp1252 / utf-16le reads better.
 function scrapeText(bytes) {
-    const a = cleanText(cp1252(bytes));
-    const b = cleanText(utf16le(bytes));
+    const a = cleanText(latin1(bytes));
+    const b = cleanText(utf16(bytes));
     const score = (s) => (s.match(/[A-Za-zÀ-ɏ]/g) || []).length;
     const pick = score(b) > score(a) * 1.2 ? b : a;
     // Drop control noise; keep lines that still carry a real word or number.
@@ -161,23 +144,14 @@ function fmtNum(n) {
         return String(n);
     return String(parseFloat(n.toPrecision(12)));
 }
-// Read a BIFF8 unicode string at `off`; returns {text, next}. Does not follow
-// CONTINUE records (used for short inline strings only).
-function readShortStr(dv, bytes, off) {
-    const cch = u16(dv, off);
-    const grbit = bytes[off + 2];
-    const high = grbit & 0x01;
-    let p = off + 3;
-    let text;
-    if (high) {
-        text = utf16le(bytes.subarray(p, p + cch * 2));
-        p += cch * 2;
-    }
-    else {
-        text = cp1252(bytes.subarray(p, p + cch));
-        p += cch;
-    }
-    return { text, next: p };
+// The characters of a string whose length `cch` was already read. BIFF8 puts a flag
+// byte first (bit 0: UTF-16); BIFF5 (Excel 5/95) has plain 8-bit characters.
+// shortcut: BIFF5 text is read as Windows-1252, add the CODEPAGE record if a
+// workbook in another code page turns up.
+function readChars(bytes, off, cch, biff5) {
+    if (biff5)
+        return latin1(bytes.subarray(off, off + cch));
+    return bytes[off] & 0x01 ? utf16(bytes.subarray(off + 1, off + 1 + cch * 2)) : latin1(bytes.subarray(off + 1, off + 1 + cch));
 }
 // Parse the SST shared-string table, threading through CONTINUE records. Each
 // record's data is concatenated, but string char-data that crosses a boundary
@@ -221,7 +195,7 @@ function parseSST(records, startIdx) {
                     continue;
                 }
                 const slice = bufs[bi].subarray(bo, bo + canChars * width);
-                s += high ? utf16le(slice) : cp1252(slice);
+                s += high ? utf16(slice) : latin1(slice);
                 bo += canChars * width;
                 left -= canChars;
             }
@@ -260,11 +234,13 @@ function extractXlsSheets(cf) {
         const start = p + 4;
         if (start + len > wb.length)
             break;
-        records.push({ type, len, start, data: wb.subarray(start, start + len) });
+        records.push({ type, start, data: wb.subarray(start, start + len) });
         p = start + len;
         if (type === 0 && len === 0)
             break;
     }
+    // The opening BOF record names the version: 0x0500 is Excel 5/95, 0x0600 is 97+.
+    const biff5 = !!records.length && records[0].type === 0x0809 && u16(dvOf(records[0].data), 0) < 0x0600;
     // Globals: BOUNDSHEET names + positions, and the SST.
     const sheets = []; // { name, pos }
     let sst = [];
@@ -273,10 +249,7 @@ function extractXlsSheets(cf) {
         if (r.type === 0x0085) { // BOUNDSHEET
             const d = dvOf(r.data);
             const pos = u32(d, 0);
-            const cch = r.data[6];
-            const high = r.data[7] & 0x01;
-            const nameBytes = r.data.subarray(8, 8 + (high ? cch * 2 : cch));
-            const name = high ? utf16le(nameBytes) : cp1252(nameBytes);
+            const name = readChars(r.data, 7, r.data[6], biff5);
             sheets.push({ name: name || ('Sheet' + (sheets.length + 1)), pos });
         }
         else if (r.type === 0x00FC) { // SST
@@ -295,8 +268,12 @@ function extractXlsSheets(cf) {
         if (startRec == null)
             startRec = 0;
         const grid = [];
-        let maxCol = 0;
+        let maxCol = 0, lastRow = 0, lastCol = 0;
         const put = (r, c, v) => {
+            if (r > lastRow)
+                lastRow = r;
+            if (c > lastCol)
+                lastCol = c;
             if (r >= MAX_ROWS || c >= MAX_COLS)
                 return;
             if (!grid[r])
@@ -315,11 +292,8 @@ function extractXlsSheets(cf) {
             if (r.type === 0x00FD) { // LABELSST
                 put(u16(d, 0), u16(d, 2), sst[u32(d, 6)] || '');
             }
-            else if (r.type === 0x0204) { // LABEL (inline string)
-                try {
-                    put(u16(d, 0), u16(d, 2), readShortStr(d, r.data, 6).text);
-                }
-                catch (_) { }
+            else if (r.type === 0x0204 || r.type === 0x00D6) { // LABEL / RSTRING (inline string)
+                put(u16(d, 0), u16(d, 2), readChars(r.data, 8, u16(d, 6), biff5));
             }
             else if (r.type === 0x027E) { // RK
                 put(u16(d, 0), u16(d, 2), fmtNum(decodeRK(u32(d, 6))));
@@ -342,29 +316,27 @@ function extractXlsSheets(cf) {
                 if (r.data[6] === 0 && r.data[12] === 0xFF && r.data[13] === 0xFF) {
                     // string result delivered by the following STRING record
                     const nxt = records[i + 1];
-                    if (nxt && nxt.type === 0x0207) {
-                        try {
-                            put(rr, cc, readShortStr(dvOf(nxt.data), nxt.data, 0).text);
-                        }
-                        catch (_) { }
-                    }
+                    if (nxt && nxt.type === 0x0207)
+                        put(rr, cc, readChars(nxt.data, 2, u16(dvOf(nxt.data), 0), biff5));
                 }
                 else {
                     put(rr, cc, fmtNum(d.getFloat64(6, true)));
                 }
             }
         }
-        out.push({ name: sheetList[s].name, grid, cols: maxCol + 1 });
+        const note = lastRow >= MAX_ROWS || lastCol >= MAX_COLS
+            ? 'This sheet reaches ' + colName(lastCol) + (lastRow + 1) + '. Only the first ' + MAX_ROWS + ' rows and ' + MAX_COLS + ' columns are shown.' : '';
+        out.push({ name: sheetList[s].name, grid, cols: maxCol + 1, note });
     }
     return out;
 }
 function renderXlsSheetPage(sheet) {
     const page = makePage('sheet');
     page.appendChild(el('div', { class: 'anr-sheet-name' }, sheet.name));
-    if (!sheet.grid.length) {
-        page.appendChild(el('p', { style: 'color:#888;' }, '(empty sheet)'));
+    if (sheet.note || !sheet.grid.length)
+        page.appendChild(el('p', { style: 'color:#888;' }, sheet.note || '(empty sheet)'));
+    if (!sheet.grid.length)
         return page;
-    }
     const table = document.createElement('table');
     for (let r = 0; r < sheet.grid.length; r++) {
         const tr = document.createElement('tr');
@@ -381,7 +353,7 @@ function renderXlsSheetPage(sheet) {
 }
 // ---------- .ppt (PowerPoint 97-2003) ----------
 function extractPptText(cf) {
-    const doc = cf.readStream('PowerPoint Document') || cf.readStream(/PowerPoint Document/);
+    const doc = cf.readStream('PowerPoint Document');
     if (!doc)
         return null;
     const dv = dvOf(doc);
@@ -402,10 +374,10 @@ function extractPptText(cf) {
                 walk(dataStart, dataEnd, depth + 1);
             }
             else if (type === 0x0FA0) { // TextCharsAtom (UTF-16)
-                runs.push(cleanText(utf16le(doc.subarray(dataStart, dataEnd))));
+                runs.push(cleanText(utf16(doc.subarray(dataStart, dataEnd))));
             }
             else if (type === 0x0FA8) { // TextBytesAtom (cp1252)
-                runs.push(cleanText(cp1252(doc.subarray(dataStart, dataEnd))));
+                runs.push(cleanText(latin1(doc.subarray(dataStart, dataEnd))));
             }
             p = dataEnd;
         }
@@ -419,15 +391,7 @@ function extractPptText(cf) {
 // holding a 'VBA' sub-storage with the '_VBA_PROJECT' stream. The presence of any
 // of these directory entries is a reliable macro flag (we don't decompile the code).
 function hasVbaMacros(cf) {
-    try {
-        return (cf.entries || []).some((e) => {
-            const n = e.name || '';
-            return n === 'Macros' || n === '_VBA_PROJECT_CUR' || n === 'VBA' || /_VBA_PROJECT/i.test(n);
-        });
-    }
-    catch (_) {
-        return false;
-    }
+    return cf.entries.some((e) => e.name === 'Macros' || e.name === 'VBA' || /_VBA_PROJECT/i.test(e.name));
 }
 // Best-effort external-URL scan of a binary stream. Hyperlink targets are stored as
 // plain text - 8-bit in some structures, UTF-16LE in URL monikers - so decode both
@@ -437,7 +401,7 @@ const LEGACY_URL_RE = /https?:\/\/[^\s"'<>()[\]\x00-\x1F]{4,}/gi;
 function scanUrls(bytes, set) {
     if (!bytes || !bytes.length || set.size > 500)
         return;
-    for (const txt of [cp1252(bytes), utf16le(bytes)]) {
+    for (const txt of [latin1(bytes), utf16(bytes)]) {
         LEGACY_URL_RE.lastIndex = 0;
         let m;
         while ((m = LEGACY_URL_RE.exec(txt))) {
@@ -457,10 +421,10 @@ function infoCard(file, appLabel, extraRows, links) {
         ['Application', appLabel],
         ['File', file.name],
         ['Size', fmtBytes(file.size)],
-        ...(extraRows || []),
+        ...extraRows,
         file.lastModified && ['Last modified', new Date(file.lastModified).toLocaleString()],
     ]));
-    if (links && links.length) {
+    if (links.length) {
         const det = el('details', { style: 'margin-top:8px;' });
         det.appendChild(el('summary', {}, 'View external links (' + links.length + ')'));
         for (const u of links.slice(0, 100)) {
@@ -529,7 +493,7 @@ export async function renderLegacyOffice(file, container, kind) {
             extraRows.push(['External links', String(links.length)]);
         container.appendChild(infoCard(file, appLabel, extraRows, links));
         if (pages.length && (fullText.trim() || kind === 'xls')) {
-            container.insertBefore(pagedPreviewCard(pages, { title: 'Page previews', label: pageLabel }), container.firstChild);
+            container.insertBefore(pagedPreviewCard(pages, { label: pageLabel }), container.firstChild);
             const pageTexts = pages.map((p) => p.textContent);
             if (pageTexts.some((t) => t.trim())) {
                 container.appendChild(pagedTextCard(pageTexts, { label: pageLabel }));
@@ -541,8 +505,7 @@ export async function renderLegacyOffice(file, container, kind) {
                 el('p', { class: 'anr-hint' }, 'No readable content could be extracted from this file.'),
             ]));
         }
-        if (file.size <= HASH_FILE_MAX)
-            container.appendChild(integrityCard(file));
+        container.appendChild(integrityCard(file));
     }
     catch (e) {
         container.innerHTML = '';

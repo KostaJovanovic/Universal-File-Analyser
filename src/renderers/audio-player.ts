@@ -3,9 +3,10 @@
    with a fill, and a current/total time readout. Built around any media element
    (the audio module's hidden <audio>, or a video's extracted-audio element).
    Drag listeners are attached on press and removed on release so they don't pile
-   up as new files are analysed. Used by audio.js and (via re-export) video.js. */
+   up as new files are analysed. Used by audio.js, video.js and sony-rtmd.js. */
 
 import { el, setPlayerFill } from '../core/util.js';
+import { IS_IOS } from './media-ui.js';
 import { isSynced, getAudioOwner, onAudioOwner, getAudioCompanion } from '../core/video-sync.js';
 
 export function makePlayer(mediaEl: HTMLAudioElement, knownDuration?: number|undefined, opts: any = {}) {
@@ -35,13 +36,10 @@ export function makePlayer(mediaEl: HTMLAudioElement, knownDuration?: number|und
   const fillEl = el('div', { class: 'anr-player-fill' });
   const trackEl = el('div', { class: 'anr-player-track' }, [fillEl]);
   const timeEl = el('span', { class: 'anr-player-time' }, '0:00 / 0:00');
-  // The section-03 mini player passes noVolume: its narrow transport has no room
-  // for a slider. It still joins the shared registry below (so the shared level
-  // applies when it becomes the audio owner) - it just has no volume UI.
-  // mutedPreview goes further: a standalone silent preview (the section-meta mini)
-  // that never owns the audio, so it stays OUT of the shared registry entirely and
-  // keeps whatever muted state it was built with.
-  const vol = opts.noVolume ? null : makeVolume(mediaEl, opts.signal);
+  // mutedPreview: a standalone silent preview (the section-meta mini) that never owns
+  // the audio, so it has no volume UI, stays OUT of the shared registry and keeps
+  // whatever muted state it was built with.
+  const vol = opts.mutedPreview ? null : makeVolume(mediaEl, opts.signal);
   const container = el('div', { class: 'anr-player' }, [playBtn, trackEl, timeEl, vol]);
   // When a controller is attached (see container._anrTransport below), this
   // transport stops driving its own <audio> and instead delegates play/pause and
@@ -49,17 +47,12 @@ export function makePlayer(mediaEl: HTMLAudioElement, knownDuration?: number|und
   // back via update(). The spectrogram's blend slider uses this so the play button
   // under the spectrogram drives the separated-stem playback, in sync.
   let controller: { toggle(): void; seek(frac: number): void }|null = null;
-  // A volume-less synced player still needs to track the shared level/mute, so
-  // register it directly (makeVolume already registers the ones that have a UI).
-  const unregisterVol = opts.noVolume && !opts.mutedPreview
-    ? registerVolPlayer(mediaEl, container, () => {})
-    : null;
-  if (opts.signal && unregisterVol) opts.signal.addEventListener('abort', unregisterVol, { once: true });
 
   function playMedia() {
     // Result stems use this hook to create their WAV URL only when playback is
     // actually requested, avoiding two whole-song encodes at separation finish.
-    if (opts.beforePlay) opts.beforePlay();
+    try { if (opts.beforePlay) opts.beforePlay(); }
+    catch (_) { lastLabel = ''; timeEl.textContent = 'Cannot play'; return; }   // out of memory on a long track
     const pending = mediaEl.play();
     if (pending && pending.catch) pending.catch(() => {});
   }
@@ -130,8 +123,9 @@ export function makePlayer(mediaEl: HTMLAudioElement, knownDuration?: number|und
   }, { passive: false });
   if (opts.signal) opts.signal.addEventListener('abort', () => { onMouseUp(); onTouchEnd(); }, { once: true });
 
-  let lastLabel = '';
+  let lastLabel = '', tickRaf = 0;
   function tick() {
+    cancelAnimationFrame(tickRaf);   // seeks and drags call this too: never run two loops
     if (controller) return;   // while delegated, the controller pushes UI via update()
     const d = dur();
     setPlayerFill(fillEl, d > 0 ? mediaEl.currentTime / d : 0);
@@ -140,7 +134,7 @@ export function makePlayer(mediaEl: HTMLAudioElement, knownDuration?: number|und
     // compare first and leave it alone for the other 59 frames.
     const label = fmt(mediaEl.currentTime) + ' / ' + fmt(d);
     if (label !== lastLabel) { lastLabel = label; timeEl.textContent = label; }
-    if (!mediaEl.paused) requestAnimationFrame(tick);
+    if (!mediaEl.paused) tickRaf = requestAnimationFrame(tick);
   }
   mediaEl.addEventListener('seeked', tick, listenerOpts);
   mediaEl.addEventListener('loadedmetadata', tick, listenerOpts);
@@ -156,6 +150,7 @@ export function makePlayer(mediaEl: HTMLAudioElement, knownDuration?: number|und
     attach(ctl: { toggle(): void; seek(frac: number): void }) { controller = ctl; },
     detach() {
       controller = null;
+      lastLabel = '';   // update() wrote the clock behind tick()'s back
       playBtn.classList.toggle('is-replay', mediaEl.ended);
       playBtn.textContent = mediaEl.ended ? '↻' : (mediaEl.paused ? '▶' : '❚❚');
       playBtn.setAttribute('aria-label', mediaEl.ended ? 'Replay from start' : (mediaEl.paused ? 'Play' : 'Pause'));
@@ -173,12 +168,6 @@ export function makePlayer(mediaEl: HTMLAudioElement, knownDuration?: number|und
   return container;
 }
 
-// iOS Safari makes mediaEl.volume read-only (only the hardware buttons change
-// volume), so a drag slider there is a dead control - we hide it and keep just the
-// mute toggle (mediaEl.muted IS honoured) everywhere else.
-const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '') ||
-  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-
 // Monochrome speaker glyphs (inherit currentColor, so they invert on hover like
 // the play button): two waves (loud), one wave (quiet), and a cross (muted).
 const SPK = '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M3 9v6h4l5 4V5L7 9H3z"/>';
@@ -190,7 +179,6 @@ const ICON_MUTE = SPK + '<path fill="none" stroke="currentColor" stroke-width="2
 // everywhere at once. Every live player registers below; a change is applied to
 // every registered media element and each player's UI follows. Disconnected
 // players are pruned so the registry can't grow unbounded as files are analysed.
-const VOL_KEY = 'anr-volume';
 // Volume goes past the native 0-100% ceiling, up to 225%, for clips that are
 // just recorded too quiet - but 100% (unity gain, no boost applied) is always
 // the default a fresh player starts at.
@@ -241,8 +229,6 @@ function gainToPos(gain: number) {
 // player on the page within a session (sharedVol + the registry below); it just
 // doesn't survive a refresh.
 let sharedVol = 1, sharedMuted = false, lastNonZero = 1;
-// Drop any level saved by earlier builds so a stale value can't leak back in.
-try { localStorage.removeItem(VOL_KEY); } catch (_) {}
 const volPlayers = new Set<{ mediaEl: any; wrap: HTMLElement; sync: () => void }>();
 
 // A native <audio>/<video> element's own .volume is hard-capped at 1.0, so going
@@ -258,11 +244,11 @@ const volPlayers = new Set<{ mediaEl: any; wrap: HTMLElement; sync: () => void }
 // boostGain.gain; isolation connects FROM boostGain, reworking only its OUTPUT and
 // never touching the source -> boostGain link. One shared context serves both.
 let sharedCtx: AudioContext|null = null;
-export function playerAudioCtx() {
+function playerAudioCtx() {
   if (!sharedCtx) sharedCtx = new (window.AudioContext || window.webkitAudioContext)();
   return sharedCtx;
 }
-// Returns { ctx, source, boostGain } for mediaEl, or null if it can't be routed
+// Returns { ctx, source, boostGain, limiter } for mediaEl, or null if it can't be routed
 // (already claimed by another context, cross-origin-tainted, etc.).
 export function playerAudioNode(mediaEl: HTMLMediaElement) {
   if (mediaEl._anrAudioNode) return mediaEl._anrAudioNode;
@@ -315,8 +301,7 @@ function applyVolumeTo(mediaEl: HTMLMediaElement, level: number) {
     else mediaEl.volume = Math.min(1, level);
   } catch (_) {}
 }
-// Register a media element with the shared-volume system. Both makeVolume (UI
-// players) and the noVolume path (section-03 mini) funnel through here.
+// Register a media element with the shared-volume system.
 function registerVolPlayer(mediaEl: HTMLAudioElement, wrap: HTMLDivElement, sync: () => void) {
   const entry = { mediaEl, wrap, sync };
   volPlayers.add(entry);
@@ -356,10 +341,14 @@ onAudioOwner(() => applyShared());
 
 // Anything that wants to react to the shared LEVEL changing (e.g. the spectrogram
 // mirroring a boost into its display sensitivity) subscribes here. The callback
-// gets the current level (0..MAX_VOL) and mute flag; returns an unsubscribe fn.
+// gets the level (0..MAX_VOL) and mute flag, once now and again on every change;
+// returns an unsubscribe fn.
 const volListeners = new Set<(vol: number, muted: boolean) => void>();
-export function onSharedVolume(cb: (vol: number, muted: boolean) => void) { volListeners.add(cb); return () => volListeners.delete(cb); }
-export function sharedVolume() { return sharedVol; }
+export function onSharedVolume(cb: (vol: number, muted: boolean) => void) {
+  cb(sharedVol, sharedMuted);
+  volListeners.add(cb);
+  return () => volListeners.delete(cb);
+}
 
 function setShared(v: number, m: boolean) {
   sharedVol = Math.max(0, Math.min(MAX_VOL, v));
@@ -385,6 +374,8 @@ function makeVolume(mediaEl: HTMLMediaElement, signal?: AbortSignal) {
   }, [volFill]);
   const volCard = el('div', { class: 'anr-player-volcard' }, [pctEl, volTrack]);
   const volPop = el('div', { class: 'anr-player-volpop' }, [volCard]);
+  // iOS Safari makes mediaEl.volume read-only (only the hardware buttons change it), so
+  // a slider there is a dead control: only the mute toggle is shown.
   const wrap = el('div', { class: 'anr-player-vol' }, IS_IOS ? [muteBtn] : [muteBtn, volPop]);
 
   function sync() {

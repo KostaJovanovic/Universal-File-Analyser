@@ -336,8 +336,7 @@ function yieldFrame() {
  * { frames, bins, data, … } layout as computeSpectrogram(), so renderSpectrogram,
  * the axes, and the stats all consume it unchanged.
  *
- * Refs: Auger & Flandrin 1995; Fulop & Fitz 2006. See FFT-SUBSTITUTES-RESEARCH.md
- * (Part B - time-frequency representations that beat the fixed-window STFT).
+ * Refs: Auger & Flandrin 1995; Fulop & Fitz 2006.
  */
 export function computeReassignedSpectrogram(samples, sampleRate, options = {}) {
     const N = options.fftSize || 2048;

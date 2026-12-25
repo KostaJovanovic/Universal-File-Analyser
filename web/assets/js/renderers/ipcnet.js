@@ -29,7 +29,8 @@ function parseIpc(text) {
             const m = /^P\s+(\S+)\s*(.*)$/.exec(line);
             if (m) {
                 params[m[1].toUpperCase()] = m[2].trim();
-                if (/UNITS/i.test(m[1]) && /\bM/i.test(m[2]))
+                // The standard's metric values are SI and CUST 1; some tools write METRIC or MM.
+                if (/UNITS/i.test(m[1]) && /\bM|^(SI|CUST\s*1)\b/i.test(m[2]))
                     metric = true;
             }
             continue;
@@ -38,7 +39,6 @@ function parseIpc(text) {
             continue; // 999 = end of file
         if (c !== '3')
             continue; // only 3xx feature records
-        const code = line.slice(0, 3);
         const net = line.slice(3, 17).trim();
         const refRaw = line.slice(20, 26).trim();
         // Pin number: the "-N" token right after the ref-des field.
@@ -50,32 +50,26 @@ function parseIpc(text) {
         // Feature descriptor sits just before the X coordinate: "D0394PA00" (drilled),
         // "A01" (SMD access), "MD0157PA00" (mid/buried via drill).
         const desc = loc ? line.slice(17, loc.index) : line.slice(17);
-        const drillM = /D(\d{3,5})/.exec(desc);
         let kind;
         if (refRaw === 'VIA' || /^M/.test(desc.trim()))
             kind = 'via';
-        else if (drillM)
+        else if (/D\d{3,5}/.test(desc))
             kind = 'tht';
         else if (/A\d{2}/.test(desc))
             kind = 'smd';
         else
             kind = 'other';
-        const sideM = /S(\d)\s*$/.exec(line);
-        recs.push({
-            code, net, ref: refRaw, pin, x, y, kind,
-            drill: drillM ? parseInt(drillM[1], 10) : null,
-            side: sideM ? +sideM[1] : null,
-            cont: code === '327' || code === '317' ? false : true, // 367/377 = continuation/adjacency
-        });
+        recs.push({ net, ref: refRaw, pin, x, y, kind });
     }
     return { params, recs, metric };
 }
+const isGround = (net) => /^(0|GND|GNDA)$|GROUND/i.test(net);
+const isNoConnect = (net) => /^(N\/C|NC)?$/i.test(net);
 // Stable per-net colour (hashed hue), with ground / no-connect pinned to neutrals.
 function netColor(name) {
-    const n = name.toUpperCase();
-    if (n === '0' || n === 'GND' || n === 'GNDA' || /GROUND/.test(n))
+    if (isGround(name))
         return '#566';
-    if (n === 'N/C' || n === 'NC' || n === '')
+    if (isNoConnect(name))
         return '#aab';
     let h = 0;
     for (let i = 0; i < name.length; i++)
@@ -174,7 +168,7 @@ export async function renderIpcNetlist(file, resultsEl) {
         if (r.ref && r.ref !== 'VIA')
             netMap.get(key).push({ ref: r.ref, pin: r.pin });
     }
-    const realNets = [...netMap.keys()].filter((n) => n !== '0' && n.toUpperCase() !== 'N/C' && n !== '(no net)');
+    const realNets = [...netMap.keys()].filter((n) => !isGround(n) && !isNoConnect(n) && n !== '(no net)');
     // extents
     const xs = recs.filter((r) => r.x != null);
     let extent = '';
@@ -249,12 +243,12 @@ export async function renderIpcNetlist(file, resultsEl) {
         ]));
     }
     // Ground + no-connect summarised at the foot.
-    const gnd = netMap.get('0');
-    const nc = netMap.get('N/C') || netMap.get('NC');
-    if (gnd)
-        nt.appendChild(el('tr', { class: 'anr-ipc-special' }, [el('td', {}, [el('span', { class: 'anr-ipc-swatch', style: 'background:' + netColor('0') }), document.createTextNode(' 0 / GND')]), el('td', {}, String(gnd.length)), el('td', { class: 'anr-hint' }, 'ground')]));
-    if (nc)
-        nt.appendChild(el('tr', { class: 'anr-ipc-special' }, [el('td', {}, 'N/C'), el('td', {}, String(nc.length)), el('td', { class: 'anr-hint' }, 'no-connect')]));
+    for (const [n, pins] of netMap)
+        if (isGround(n))
+            nt.appendChild(el('tr', { class: 'anr-ipc-special' }, [el('td', {}, [el('span', { class: 'anr-ipc-swatch', style: 'background:' + netColor(n) }), document.createTextNode(' ' + (n === '0' ? '0 / GND' : n))]), el('td', {}, String(pins.length)), el('td', { class: 'anr-hint' }, 'ground')]));
+    for (const [n, pins] of netMap)
+        if (isNoConnect(n))
+            nt.appendChild(el('tr', { class: 'anr-ipc-special' }, [el('td', {}, n), el('td', {}, String(pins.length)), el('td', { class: 'anr-hint' }, 'no-connect')]));
     netCard.appendChild(nt);
     resultsEl.appendChild(netCard);
     // --- components table ---

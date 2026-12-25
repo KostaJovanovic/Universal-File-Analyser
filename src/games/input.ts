@@ -6,7 +6,7 @@
    fullscreen + sandbox callbacks (g.tryFullscreen, g.revealSandbox, g.teardown). */
 
 import { KEY, KONAMI, TOUCH_COMBO } from './config.js';
-import { g } from './state.js';
+import { g, releaseInput } from './state.js';
 import { restart } from './world.js';
 import { openPause, closePause, startGame } from './menus.js';
 
@@ -27,12 +27,14 @@ function onKeyDown(e: KeyboardEvent) {
   g.tryFullscreen();
   if (!e.repeat) trackKonami(k);
   if (k === 'Escape') { g.teardown(); return; }
+  // On the start and game-over screens a focused button keeps its own Enter / Space.
+  if ((g.splash || g.gameOver) && (k === 'Enter' || k === ' ') && e.target instanceof HTMLButtonElement) return;
   // Splash screen: Enter / Space (or any movement/fire key) drops straight into a run.
   if (g.splash) {
     if (k === 'Enter' || k === ' ' || KEY[k] || k === 'p' || k === 'P') { e.preventDefault(); startGame(); }
     return;
   }
-  // Pause overlay owns the keyboard: P / Esc out, R restarts, everything else ignored.
+  // Pause overlay owns the keyboard: P resumes, R restarts, everything else ignored.
   if (g.menuOpen) {
     if (k === 'p' || k === 'P') { e.preventDefault(); closePause(); }
     else if (k === 'r' || k === 'R') { e.preventDefault(); restart(); }
@@ -63,7 +65,7 @@ function onKeyUp(e: KeyboardEvent) {
 function buildControls() {
   const { overlay, input, joy, mobileControls } = g;
   const BORDER = g.BORDER, SURFACE = g.SURFACE;
-  const coarseInput = window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
+  const coarseInput = g.isTouch;
   const JOY_R = coarseInput ? 64 : 46;   // base radius (px); thumb travel clamped to this - bigger on touch
   const THUMB = Math.round(JOY_R * 0.92); // thumb diameter tracks the base size
   const DEADZONE = 0.28;                  // fraction of full travel before thrust kicks in
@@ -135,10 +137,12 @@ function buildControls() {
 }
 
 // Wire the window key listeners + build the on-screen controls. Returns the key handlers
-// so teardown can remove them.
+// so teardown can remove them. Keys let go while the window is in the background send no
+// keyup, so losing focus releases everything.
 export function installInput() {
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('keyup', onKeyUp, true);
+  window.addEventListener('blur', releaseInput);
   buildControls();
   return { onKeyDown, onKeyUp };
 }

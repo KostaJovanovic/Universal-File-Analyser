@@ -145,7 +145,7 @@ export const FFMPEG_FPS_PROBE_HEAD = byTier({ high: 64 * MB, mid: 32 * MB, low: 
 // tiered and much lower on a phone. Was a flat 2 GB.
 export const PCM_COMPANION_MAX = isLowMemoryDevice() ? MOBILE_WALL
   : byTier({ high: 1 * GB, mid: 600 * MB, low: 250 * MB });
-// "Analyse audio" on a video: Web Audio / the PCM walker need the whole file in
+// "Analyse audio" on a video: Web Audio needs the whole file in
 // memory twice (decodeAudioData detaches its copy). Past this, FFmpeg extracts
 // the track instead (itself bounded by FFMPEG_MEMFS_MAX).
 export const VIDEO_AUDIO_DECODE_MAX = isLowMemoryDevice() ? MOBILE_WALL
@@ -163,11 +163,6 @@ export const MP4_AUDIO_READ_GAP = 1 * MB;
 // float32): 256M = 1 GB, about 45 min of 48 kHz stereo. Stops overlapping chunk
 // offsets turning a small file into a multi-GB allocation.
 export const PCM_DECODE_SAMPLES_MAX = byTier({ high: 256e6, mid: 128e6, low: 48e6 });
-// Video Integrity card: SHA-256 runs automatically up to VIDEO_SHA_AUTO_MAX; past
-// it, it sits behind a button. VIDEO_SHA_BUTTON_MAX used to drop the card above
-// 2 GB; hashing now streams (see HASH_FILE_MAX), so every size gets the button.
-export const VIDEO_SHA_AUTO_MAX = 200 * MB;
-export const VIDEO_SHA_BUTTON_MAX = Number.POSITIVE_INFINITY;
 // MP4 sample tables read by the GOP map, the telemetry tracks and Sony rtmd:
 // the sample count is a u32 from the file (a fixed-size stsz can claim 4e9
 // samples in 20 bytes), so it is bounded by the box, the file and this ceiling -
@@ -189,7 +184,6 @@ export const DECOMP_ENTRY_MAX = 64 * MB;    // single inflated archive entry (da
 export const SCAN_SMALL = 8 * MB;
 export const SCAN_MED = 64 * MB;
 export const SCAN_LARGE = 128 * MB;
-export const SCAN_XL = 256 * MB;
 
 // Source text a structure parser reads whole (parsers-dev.ts's TypeScript pass,
 // which walks the file character by character to strip comments and strings).
@@ -250,7 +244,6 @@ export const XCF_LAYERS_MAX = 2000;
 export const XCF_PIXEL_BUDGET = byTier({ high: 200e6, mid: 100e6, low: 50e6 });
 
 // ---- preview / enumeration / timeout caps ----
-export const ROW_PREVIEW = 500;            // rows shown in a table preview
 // ISO 9660 directory records read in one listing, all folders together
 // (lib/stream-archive.ts). A real disc's directories total a few MB; a forged one
 // can declare thousands of 64 MB folders over the same bytes.
@@ -351,13 +344,6 @@ export const PREVIEW_CARVE_MAX = 32 * MB;
 export const CONVERT_TIMEOUT_MS = 45000;   // per-file conversion timeout in a folder scan
 
 // ---- whole-file hashing ----
-// Every renderer that appends an Integrity card gates on HASH_FILE_MAX (it was the
-// same literal copy-pasted into 17 call sites before it moved here). The card used
-// to stop at 500 MB because the SHA-256 read the whole file into memory for
-// crypto.subtle. Hashes now stream (lib/hash-client.ts) past HASH_SUBTLE_MAX, and
-// sha256Row() already waits for a button above 50 MB, so the card costs nothing
-// until asked for - hence no ceiling.
-export const HASH_FILE_MAX = Number.POSITIVE_INFINITY;
 // Up to here a hash reads the file whole and uses crypto.subtle (native, fast);
 // past it the file is hashed in HASH_STREAM_CHUNK slices in a worker (pure JS,
 // slower, but one slice of memory whatever the size).
@@ -598,6 +584,8 @@ export const SPICE_VARS_MAX = 65_536;
 // the clips. A duration stated in the file sizes the ruler; past this many
 // ticks the step widens instead.
 export const TIMELINE_TICKS_MAX = 2000;
+// After Effects project: only this much is read.
+export const AEP_READ_MAX = 256 * MB;
 
 // ---- object-graph budgets for serialised formats (work + memory) ----
 // .NET BinaryFormatter (lib/nrbf.js): values materialised across the WHOLE
@@ -669,3 +657,5 @@ export const PREMIERE_COMPRESSED_MAX = 64 * MB;
 export const PREMIERE_XML_MAX = 96 * MB;
 // Head of an unknown file read to try it as JSON / XML text (renderers/unknown.js).
 export const TEXT_SNIFF_READ = 500 * 1024;
+export const TEXT_FULL_MAX = 4 * MB;    // what "Show full text" loads
+export const TEXT_STATS_MAX = 1 * MB;   // what the text statistics count

@@ -62,8 +62,7 @@ const DROP_ELEMENTS = new Set(['script', 'style', 'link', 'meta', 'iframe', 'fra
     'embed', 'applet', 'noscript', 'base', 'title', 'template', 'portal', 'fencedframe', 'foreignobject',
     'animate', 'animatemotion', 'animatetransform', 'set', 'discard']);
 const SMIL_ELEMENTS = new Set(['animate', 'animatemotion', 'animatetransform', 'set', 'discard']);
-// Attributes that make the browser fetch something. Removed unless the caller
-// opts into remote content (no viewer does today).
+// Attributes that make the browser fetch something. Always removed.
 const NETWORK_ATTRS = new Set(['src', 'srcset', 'background', 'poster', 'lowsrc', 'dynsrc', 'ping', 'data',
     'imagesrcset', 'codebase', 'archive']);
 // Attributes removed outright on every element. action/formaction would send a
@@ -93,16 +92,16 @@ const DATA_IMAGE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|svg\+xml)[;,]/i;
    Normalising the same way the browser does, then allow-listing the result, is
    what closes that hole. Allow-list, never deny-list: data:, blob:, vbscript:,
    filesystem: and friends are all script or exfiltration vectors. */
-export function urlScheme(value) {
+function urlScheme(value) {
     const cleaned = String(value == null ? '' : value).replace(/[\x00-\x20]+/g, '');
     const m = /^([a-z][a-z0-9+.-]*):/i.exec(cleaned);
     return m ? m[1].toLowerCase() : null;
 }
 /* True if `value` carries a scheme that is not on the allow-list. Relative and
    anchor URLs return false (safe). */
-export function isUnsafeUrl(value, allowed = SAFE_SCHEMES) {
+function isUnsafeUrl(value) {
     const scheme = urlScheme(value);
-    return scheme != null && !allowed.test(scheme);
+    return scheme != null && !SAFE_SCHEMES.test(scheme);
 }
 /* A zeroed SanitizeReport, for callers that want the counts. */
 export function emptySanitizeReport() {
@@ -171,7 +170,7 @@ function cleanStyle(elt, attr, rep) {
    qualified name: in an XML-parsed document (an EPUB chapter, an SVG) the
    prefix is whatever the file declares, so `xmlns:q="...xlink"` + `q:href=
    "javascript:..."` is a real xlink:href that a test on attr.name misses. */
-function cleanAttrs(elt, o, rep) {
+function cleanAttrs(elt, rep) {
     const local = elt.localName.toLowerCase();
     const navigableEl = local === 'a' || local === 'area';
     const isSvg = elt.namespaceURI === SVG_NS;
@@ -241,7 +240,7 @@ function cleanAttrs(elt, o, rep) {
                 // value there is a silent call home - allowed by the scheme allow-list
                 // below, but exactly what NETWORK_ATTRS exists to prevent. The URL parser
                 // treats a leading backslash as a slash, hence [\/\\].
-                if (!o.allowRemote && (scheme === 'http' || scheme === 'https' || /^[\/\\]{2}/.test(flat))) {
+                if (scheme === 'http' || scheme === 'https' || /^[\/\\]{2}/.test(flat)) {
                     drop();
                     rep.extRefs++;
                     continue;
@@ -256,10 +255,8 @@ function cleanAttrs(elt, o, rep) {
             continue;
         }
         if (NETWORK_ATTRS.has(name)) {
-            if (!o.allowRemote || isUnsafeUrl(val)) {
-                drop();
-                rep.extRefs++;
-            }
+            drop();
+            rep.extRefs++;
             continue;
         }
         if (name === 'style') {
@@ -295,7 +292,7 @@ function cleanAttrs(elt, o, rep) {
 /* Walk `root` (and, with includeRoot, root itself) removing everything unsafe.
    Explicit stack, children snapshotted before descent, so removals never
    disturb the iteration and a deep document cannot overflow the call stack. */
-function cleanTree(root, includeRoot, o, rep) {
+function cleanTree(root, includeRoot, svg, rep) {
     const stack = includeRoot ? [root] : Array.from(root.childNodes);
     while (stack.length) {
         const node = stack.pop();
@@ -326,13 +323,13 @@ function cleanTree(root, includeRoot, o, rep) {
         // An SVG preview keeps SVG elements only. An XHTML-namespace <iframe srcdoc>
         // or <p> smuggled into the SVG is HTML in the page once inserted; metadata in
         // editor namespaces (sodipodi, rdf) is merely irrelevant.
-        if (o.svg && ns !== SVG_NS) {
+        if (svg && ns !== SVG_NS) {
             if (ns === HTML_NS || ns === MATHML_NS)
                 rep.html++;
             elt.remove();
             continue;
         }
-        cleanAttrs(elt, o, rep);
+        cleanAttrs(elt, rep);
         for (const c of Array.from(elt.childNodes))
             stack.push(c);
     }
@@ -347,10 +344,9 @@ function cleanTree(root, includeRoot, o, rep) {
    for any absolutely or fixed positioned descendant, so nothing inside can be
    laid out over the rest of the site.
 
-   opts.allowRemote - keep network-loading attributes (default false).
-   opts.className   - class for the returned wrapper div. */
+   opts.className - class for the returned wrapper div. */
 export function sanitizeDoc(doc, opts = {}) {
-    const { allowRemote = false, className = '' } = opts;
+    const { className = '' } = opts;
     const root = doc.body || doc.documentElement;
     const wrapper = document.createElement('div');
     if (className)
@@ -362,7 +358,7 @@ export function sanitizeDoc(doc, opts = {}) {
     // Cleaned while still inside the inert parsed document: adopting an
     // <img src onerror> into this page first would start its load (and fire the
     // handler) before any check ran.
-    cleanTree(root, false, { allowRemote: !!allowRemote, svg: false }, emptySanitizeReport());
+    cleanTree(root, false, false, emptySanitizeReport());
     for (const child of [...root.childNodes])
         wrapper.appendChild(child);
     return wrapper;
@@ -425,7 +421,7 @@ export function sanitizeSvgDoc(doc, report) {
     // Clone inside the (inert) parsed document, clean the clone, THEN import it.
     const work = src.cloneNode(true);
     inlineSvgStyles(work);
-    cleanTree(work, true, { allowRemote: false, svg: true }, report || emptySanitizeReport());
+    cleanTree(work, true, true, report || emptySanitizeReport());
     return document.importNode(work, true);
 }
 /* Parse an HTML string and return a wrapper div holding its sanitised content. */

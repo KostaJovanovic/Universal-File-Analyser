@@ -348,3 +348,12 @@ export async function openZip(file: File, maxBytes?: number) {
     from the function rather than restated, so it cannot drift from it. Renderers
     that take an already-opened archive should use this instead of `any`. */
 export type ZipHandle = Awaited<ReturnType<typeof openZip>>;
+
+// Resolve a relationship target or href against the part it came from. A leading
+// "/" is the package root.
+export function resolveRel(basePath: string, target: string) {
+  const full = target.startsWith('/') ? target : basePath.slice(0, basePath.lastIndexOf('/') + 1) + target;
+  const out: string[] = [];
+  for (const p of full.split('/')) { if (p === '..') out.pop(); else if (p !== '.' && p !== '') out.push(p); }
+  return out.join('/');
+}

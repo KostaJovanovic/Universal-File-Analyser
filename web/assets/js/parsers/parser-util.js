@@ -23,7 +23,7 @@
      _readableText  extracted plain text, for the reader view and search
      _help          { label: explanation } per-field help, merged over LABEL_HELP
      _fileList      archive/container member listing
-     _font _rsrc _index _dir  format-specific payloads; see core/types.d.ts
+     _rsrc _index _dir format-specific payloads; see core/types.d.ts
 
    READ ONLY WHAT YOU NEED. `ctx.head` is the first 4096 bytes and is already in
    memory - free. If a structure's headers are in there, parse them and then read
@@ -31,7 +31,8 @@
    to go looking. parseBlender in renderers/proprietary.ts is the worked example:
    block headers out of `head`, then one exact slice for the thumbnail's pixels.
    Any cap you need while doing that belongs in core/limits.ts, not inline here. */
-import { el } from '../core/util.js';
+import { el, readSlice } from '../core/util.js';
+import { Reader, ascii, utf8 } from '../core/binutil.js';
 /** Cap on a decoded preview's longest edge, in px. */
 export const MAX_EDGE = 1024;
 // Build a <canvas> from an RGBA Uint8ClampedArray, scaling down so the longest
@@ -39,7 +40,8 @@ export const MAX_EDGE = 1024;
 // Shared rather than per-chunk: several chunks decode raw pixels (Netpbm, TGA,
 // QOI and DDS in parsers-image, Valve VTF in parsers-gaming) and every one of
 // them wants the same checkerboard-backed, size-capped, captioned preview.
-export function canvasFromRGBA(rgba, w, h) {
+// `caption` replaces the default "Decoded preview" line under it.
+export function canvasFromRGBA(rgba, w, h, caption) {
     if (!w || !h || w < 1 || h < 1)
         return null;
     if (rgba.length < w * h * 4)
@@ -61,7 +63,7 @@ export function canvasFromRGBA(rgba, w, h) {
             c.style.imageRendering = 'auto';
             const ctx = c.getContext('2d');
             ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, w * h * 4), w, h), 0, 0);
-            return wrapPreview(c, w, h);
+            return wrapPreview(c, w, h, caption);
         }
         // Render full-res to an offscreen canvas, then draw scaled into the visible one.
         const off = document.createElement('canvas');
@@ -74,26 +76,56 @@ export function canvasFromRGBA(rgba, w, h) {
         c.style.maxWidth = '100%';
         c.style.height = 'auto';
         c.getContext('2d').drawImage(off, 0, 0, dw, dh);
-        return wrapPreview(c, w, h);
+        return wrapPreview(c, w, h, caption);
     }
     catch (_) {
         return null;
     }
 }
 // Wrap a canvas with a checkerboard background (so transparency reads) + caption.
-function wrapPreview(canvas, w, h) {
+function wrapPreview(canvas, w, h, caption) {
     const wrap = el('div', { class: 'anr-img-preview', style: 'margin-top:12px;' });
     const board = el('div', {
         style: 'display:inline-block;background-image:linear-gradient(45deg,#bbb 25%,transparent 25%),linear-gradient(-45deg,#bbb 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#bbb 75%),linear-gradient(-45deg,transparent 75%,#bbb 75%);background-size:16px 16px;background-position:0 0,0 8px,8px -8px,-8px 0;border:1px solid var(--anr-border,#3a3a3a);max-width:100%;',
     }, canvas);
     wrap.appendChild(board);
-    wrap.appendChild(el('div', { style: 'font-size:11px;opacity:.6;margin-top:4px;' }, 'Decoded preview · ' + w + ' × ' + h + (Math.max(w, h) > MAX_EDGE ? ' (scaled)' : '')));
+    wrap.appendChild(el('div', { style: 'font-size:11px;opacity:.6;margin-top:4px;' }, caption || 'Decoded preview · ' + w + ' × ' + h + (Math.max(w, h) > MAX_EDGE ? ' (scaled)' : '')));
     return wrap;
 }
+// A PARSERS row for a format that is only named and described, never read.
+export function ident(format, note) {
+    return () => ({ 'Format': format, 'Note': note });
+}
+// A fixed-width text field (tar member names, RPM strings): UTF-8 up to the
+// first NUL, trimmed.
+export function tarStr(bytes, off, len) {
+    const max = Math.min(off + len, bytes.length);
+    let end = off;
+    while (end < max && bytes[end] !== 0)
+        end++;
+    return utf8(bytes.subarray(off, end)).trim();
+}
+const SQFS_COMP = { 1: 'gzip', 2: 'lzma', 3: 'lzo', 4: 'xz', 5: 'lz4', 6: 'zstd' };
+// The SquashFS superblock ('hsqs' little-endian, 'sqsh' big-endian), or null.
+export async function readSquashfs(file) {
+    const b = await readSlice(file, 0, 96);
+    const magic = ascii(b, 0, 4);
+    if (magic !== 'hsqs' && magic !== 'sqsh')
+        return null;
+    const little = magic === 'hsqs';
+    const r = new Reader(b, little).seek(4);
+    const inodes = r.u32(), modTime = r.u32(), blockSize = r.u32(), fragments = r.u32();
+    const compId = r.u16();
+    r.skip(6); // block log, flags, id count
+    const version = r.u16() + '.' + r.u16();
+    r.skip(8); // root inode
+    const bytesUsed = Number(r.u64());
+    return { little, inodes, modTime, blockSize, fragments, version, bytesUsed, codec: SQFS_COMP[compId], compId };
+}
 // Wrap a parser so a throw becomes null instead of rejecting renderProprietary.
-// Applied uniformly to both the built-in PARSERS map and the lazy chunk maps, so
-// a built-in parser throw is swallowed the same way a chunk parser throw already
-// was. (undefined and null are treated identically by the renderer downstream.)
+// The dispatcher applies it to every parser it calls, built-in or from a chunk,
+// so a PARSERS map never needs to. (undefined and null are treated identically
+// by the renderer downstream.)
 export function safe(fn) {
     return async (c) => { try {
         return await fn(c);

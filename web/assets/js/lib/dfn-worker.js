@@ -1,7 +1,7 @@
 /* Analyser - DeepFilterNet3 denoise Web Worker (module worker).
 
    The denoise twin of mdx-worker.js. Runs off the main thread: loads
-   onnxruntime-web (single-thread WASM, WebGPU where safe), downloads the pinned
+   onnxruntime-web (always its WASM backend, see ensureModel), downloads the pinned
    deepfilter.onnx with byte progress, then drives the pure pipeline in
    dfn-enhance.js, feeding each block of frames through the ONNX session. Posts
    { progress | done | error } back to dfn-client.js.
@@ -15,21 +15,6 @@ import { enhanceAudio } from './dfn-enhance.js';
 let ortMod = null; // onnxruntime-web module namespace
 let session = null; // InferenceSession (kept warm across runs)
 let ioMap = null; // resolved { erbIn, specIn, maskOut, coefOut } tensor names
-// True on any WebKit engine. ORT's WebGPU (jsep) backend is unstable there and can
-// hard-crash the GPU/tab process, so we force the single-threaded WASM path on
-// WebKit (mirrors mdx-worker.js).
-function isWebKit() {
-    try {
-        const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-        const iOS = /iP(hone|ad|od)/.test(ua)
-            || (/Macintosh/.test(ua) && typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1);
-        const appleWebKit = /AppleWebKit/.test(ua) && !/Chrom(e|ium)|Android/.test(ua);
-        return iOS || appleWebKit;
-    }
-    catch (_) {
-        return false;
-    }
-}
 // The URL is immutable, so this cache can safely survive reloads and releases.
 const DFN_CACHE = 'analyser-dfn-v2';
 async function deleteCachedUrl(url) {
@@ -179,9 +164,7 @@ async function ensureModel(report) {
     // near-silent, phase-scrambled clean stem with the whole voice pushed into the
     // noise track. WebGPU-vs-WASM output divergence is a known ORT-web class of bug
     // (microsoft/onnxruntime #24070, #15796). WASM single-thread is plenty fast for a
-    // speech-sized model, so correctness wins here. isWebKit() is kept only for the
-    // (now redundant) documentation of why WebKit also avoids WebGPU.
-    void isWebKit;
+    // speech-sized model, so correctness wins here.
     const executionProviders = ['wasm'];
     if (report)
         report('runtime', 0.25);

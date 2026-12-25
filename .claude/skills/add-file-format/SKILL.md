@@ -48,7 +48,7 @@ File: `web/assets/js/renderers/proprietary.js`
 - Add an entry to the `FORMATS` object: key is the lowercase extension, value is
   `{ app, icon, magic?, parse?, zip? }`. `magic` matches header bytes; `parse`
   is a hint (`'text'`/`'xml'`/`'html'`). Add a dedicated `parseXxx()` if the
-  format has a header worth decoding (see `parsePsd`, `parseDwg`, etc.).
+  format has a header worth decoding (see `parsePsd`, `parseTga`, etc.).
 - `formats.js` holds the *catalog/display*; `proprietary.js` holds the *parsing
   logic*. A purely identification-only format that just needs to be listed can
   live in `formats.js` alone, but to extract metadata it needs a `FORMATS` entry

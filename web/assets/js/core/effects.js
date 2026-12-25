@@ -97,7 +97,6 @@ function splitFrozen(targets) {
 // the 404 numeral. Guarded per element via mark._anrFx.
 //   opts.radiusHover / radiusTouch - proximity falloff in px (default 120 / 80);
 //     large type needs a wider radius or the effect never reaches past one glyph.
-//   opts.sweepDelay  - ms before the intro sweep starts (default 800).
 //   opts.sweepDuration - ms for the intro sweep to cross the mark (default 3500);
 //     a short numeral wants a quicker pass or it reads as a slow lingering glow.
 //   opts.ivHolder    - object holding the touch re-sweep interval (._iv) so a
@@ -113,11 +112,11 @@ function bindSweepFx(mark, letters, opts = {}) {
         clearInterval(ivHolder._iv);
     const RADIUS_HOVER = opts.radiusHover || 120;
     const RADIUS_TOUCH = opts.radiusTouch || 80;
-    const SWEEP_DELAY = opts.sweepDelay != null ? opts.sweepDelay : 800;
+    const SWEEP_DELAY = 800; // ms before the intro sweep starts
     const SWEEP_DURATION = opts.sweepDuration || 3500;
     let mx = -9999, my = -9999, inside = false;
     let sweep = null; // { t0, duration, sx, ex, cy, vx, radius } | null
-    let raf = 0, running = false, fxT = 0;
+    let running = false, fxT = 0;
     // Read every letter's centre in one pass, then write every weight. Reading a
     // rect immediately after writing a fontWeight forces a synchronous
     // style+layout flush, so interleaving the two cost one full-document layout
@@ -156,7 +155,7 @@ function bindSweepFx(mark, letters, opts = {}) {
             for (let i = 0; i < letters.length; i++) {
                 letters[i].el.style.fontWeight = letterWeight(letters[i], cxs[i], cys[i]);
             }
-            raf = requestAnimationFrame(frame);
+            requestAnimationFrame(frame);
         }
         else {
             // Don't overwrite to base here - leave the letters at their last hover
@@ -167,7 +166,7 @@ function bindSweepFx(mark, letters, opts = {}) {
     }
     function ensureRunning() { if (!running) {
         running = true;
-        raf = requestAnimationFrame(frame);
+        requestAnimationFrame(frame);
     } }
     function settle() {
         clearTimeout(fxT);
@@ -292,9 +291,9 @@ export function setupSectionFx() {
         };
         const unlockWidths = () => { for (const l of letters)
             l.el.style.width = ''; };
-        let mx = -9999, my = -9999, inside = false, raf = 0, running = false, fxT = 0;
+        let mx = -9999, my = -9999, inside = false, running = false, fxT = 0;
         // Read all centres, then write all weights - see the note on readCentres()
-        // in the section-heading effect above. Interleaved, this forced one
+        // in bindSweepFx above. Interleaved, this forced one
         // full-document layout per letter per frame.
         const cxs = [], cys = [];
         const readCentres = () => {
@@ -325,7 +324,7 @@ export function setupSectionFx() {
                 for (let i = 0; i < letters.length; i++) {
                     letters[i].el.style.fontWeight = weight(letters[i], cxs[i], cys[i]);
                 }
-                raf = requestAnimationFrame(frame);
+                requestAnimationFrame(frame);
             }
             else {
                 // Leave letters at their last hover weight so settle() can ease them
@@ -347,7 +346,7 @@ export function setupSectionFx() {
                 l.el.style.transition = ''; }, 200);
             if (!running) {
                 running = true;
-                raf = requestAnimationFrame(frame);
+                requestAnimationFrame(frame);
             }
         });
         section.addEventListener('mousemove', (e) => { mx = e.clientX; my = e.clientY; });
@@ -384,10 +383,10 @@ export function setupNotFoundFx() {
 // footer mark) and guarded per element, so repeated boots / overlay opens never
 // double-bind. The "N formats" note is lifted out before the split so it keeps its
 // own lighter weight and muted colour, then put back after the letters.
-export function setupFmtHeaderFx(root = document) {
+export function setupFmtHeaderFx() {
     if (!window.matchMedia('(hover:hover) and (pointer:fine)').matches)
         return;
-    root.querySelectorAll('.fmt-section-label').forEach((label) => {
+    document.querySelectorAll('.fmt-section-label').forEach((label) => {
         if (label._anrLetterFx)
             return;
         const note = label.querySelector('.fmt-section-note');
@@ -421,9 +420,9 @@ function bindLetterFx(mark) {
     };
     const unlockWidths = () => { for (const l of letters)
         l.el.style.width = ''; };
-    let mx = -9999, my = -9999, inside = false, raf = 0, running = false, fxT = 0;
+    let mx = -9999, my = -9999, inside = false, running = false, fxT = 0;
     // Read all centres, then write all weights - see the note on readCentres() in
-    // the section-heading effect above.
+    // bindSweepFx above.
     const cxs = [], cys = [];
     const readCentres = () => {
         for (let i = 0; i < letters.length; i++) {
@@ -451,7 +450,7 @@ function bindLetterFx(mark) {
             for (let i = 0; i < letters.length; i++) {
                 letters[i].el.style.fontWeight = String(weight(letters[i], cxs[i], cys[i]));
             }
-            raf = requestAnimationFrame(frame);
+            requestAnimationFrame(frame);
         }
         else {
             running = false;
@@ -470,7 +469,7 @@ function bindLetterFx(mark) {
             l.el.style.transition = ''; }, 200);
         if (!running) {
             running = true;
-            raf = requestAnimationFrame(frame);
+            requestAnimationFrame(frame);
         }
     });
     mark.addEventListener('mousemove', (e) => { mx = e.clientX; my = e.clientY; });

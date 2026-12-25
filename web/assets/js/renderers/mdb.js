@@ -4,7 +4,7 @@
    a Jet/ACE database fully in the browser: lists the user tables with their
    columns and row counts, and shows a sample of rows from each - the same
    table UI as the spreadsheet viewers. Nothing is uploaded. */
-import { el, row, fmtBytes, integrityCard, errorCard, tooLargeCard, loadScript } from '../core/util.js';
+import { el, row, fileExt, fmtBytes, integrityCard, errorCard, tooLargeCard, loadScript } from '../core/util.js';
 import { WALL_PARSE } from '../core/limits.js';
 const MDB_URL = 'assets/vendor/mdb/mdb.js';
 async function loadMdb() {
@@ -61,7 +61,7 @@ export async function renderMdb(file, resultsEl) {
         return;
     }
     resultsEl.innerHTML = '';
-    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    const ext = fileExt(file.name);
     // ---- Metadata ----
     const metaCard = el('div', { class: 'anr-card' });
     metaCard.appendChild(el('h3', {}, 'Access database'));
@@ -115,8 +115,9 @@ export async function renderMdb(file, resultsEl) {
         try {
             data = t.table.getData({ rowLimit: ROW_CAP });
         }
-        catch (_) {
-            data = [];
+        catch (e) {
+            wrap.appendChild(el('p', { class: 'anr-hint' }, 'This table could not be read: ' + (e && e.message || 'its data is damaged') + '.'));
+            return;
         }
         const table = el('table', { class: 'anr-xlsx-table' });
         const thead = el('tr', {}, [el('th', { class: 'anr-xlsx-corner' }, '')]);

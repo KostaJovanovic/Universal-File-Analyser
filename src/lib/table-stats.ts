@@ -53,8 +53,7 @@ export function parseDateValue(val: unknown, monthFirst?: boolean|undefined) {
     if (dayFirstOk) return Date.UTC(y, b - 1, a);
     if (monthFirstOk) return Date.UTC(y, a - 1, b);
   }
-  const t = Date.parse(s);
-  return isNaN(t) ? NaN : t;
+  return Date.parse(s);
 }
 
 // Proof, not a guess: a D/M/Y-shaped value that parses only as month-first
@@ -91,8 +90,7 @@ export function inferColumnTypes(rows: any[], colCount: number) {
       if (val === '') continue;
       if (looksLikeDate(val)) dateCount++;
       else {
-        const n = Number(val);
-        if (!isNaN(n) && val !== '') numCount++;
+        if (!isNaN(Number(val))) numCount++;
         else textCount++;
       }
     }
@@ -114,7 +112,8 @@ export function toNumber(cell: unknown) {
   return Number(s);
 }
 
-// Typed, non-empty values of column c across rows, per its inferred type.
+// Non-empty values of column c across rows: numbers for a number column, the
+// cell text for every other type (dates are counted and shown as written).
 export function columnValues(rows: any[], c: number, type: string) {
   const out: any[] = [];
   for (const r of rows) {
@@ -123,9 +122,6 @@ export function columnValues(rows: any[], c: number, type: string) {
     if (type === 'number') {
       const n = Number(raw);
       if (!isNaN(n)) out.push(n);
-    } else if (type === 'date') {
-      const t = parseDateValue(raw);
-      if (!isNaN(t)) out.push(t);
     } else {
       out.push(raw);
     }

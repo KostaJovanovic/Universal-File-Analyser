@@ -41,7 +41,7 @@ export function droneFire(d: Drone, ang: number) {
     return 0.22;
   }
   if (d.weapon === 'machine') { spawnBulletAt(d.x, d.y, ang + rand(-3, 3) * Math.PI / 180, 1080 * S, 0.9); return 0.1; }
-  if (d.weapon === 'sniper') { spawnBulletAt(d.x, d.y, ang, 1080 * S, Infinity, true, 1); return 0.5; }
+  if (d.weapon === 'sniper') { spawnBulletAt(d.x, d.y, ang, 1080 * S, 3, true, 1); return 0.5; }
   if (d.weapon === 'homing') { spawnMissileFrom(d.x, d.y, ang); return 0.5; }   // flat 2/sec
   spawnBulletAt(d.x, d.y, ang, 540 * S, 0.9); return 0.22;   // normal
 }

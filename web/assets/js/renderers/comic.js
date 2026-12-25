@@ -5,12 +5,12 @@
    are image files inside the archive; they're extracted on demand so a 200-page
    comic doesn't build hundreds of object URLs up front. CBZ is a ZIP, CBT a TAR,
    and CBR/CB7 go through the lazy libarchive (unrar/7z) WASM loader. */
-import { el, row, rowHelp, fmtBytes, errorCard, integrityCard, isLowMemoryDevice } from '../core/util.js';
+import { el, row, rowHelp, fileExt, fmtBytes, errorCard, integrityCard, isLowMemoryDevice } from '../core/util.js';
 import { openZip } from './zip.js';
 import { openTar } from '../lib/stream-archive.js';
-import { DECOMP_ENTRY_MAX } from '../core/limits.js';
+import { DECOMP_ENTRY_MAX, MOBILE_WALL } from '../core/limits.js';
 const IMG_RE = /\.(jpe?g|png|gif|webp|avif|bmp|jxl)$/i;
-const NATIVE_RE = /\.(jpe?g|png|gif|webp|avif)$/i; // formats <img> can display directly
+const NATIVE_RE = /\.(jpe?g|png|gif|webp|avif|bmp)$/i; // formats <img> can display directly
 const natCmp = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
 // .cbt is a TAR: walked header by header with slices of the file (openTar in
 // lib/stream-archive.ts), so a large one is never read whole. Returns image page
@@ -64,7 +64,11 @@ function parseComicInfo(xml) {
     const out = {};
     if (!xml)
         return out;
-    const grab = (tag) => { const m = xml.match(new RegExp('<' + tag + '>([\\s\\S]*?)</' + tag + '>', 'i')); return m ? m[1].trim() : null; };
+    const root = new DOMParser().parseFromString(xml.trim(), 'application/xml').documentElement;
+    const grab = (tag) => {
+        const n = [...root.children].find((c) => c.localName.toLowerCase() === tag.toLowerCase());
+        return n ? n.textContent.trim() : null;
+    };
     for (const [tag, label] of [
         ['Series', 'Series'], ['Title', 'Title'], ['Number', 'Issue'], ['Count', 'Issue count'],
         ['Volume', 'Volume'], ['Writer', 'Writer'], ['Penciller', 'Penciller'], ['Inker', 'Inker'],
@@ -106,12 +110,12 @@ export async function renderComic(file, resultsEl, extOverride) {
     const pageUrls = new Set();
     _comicRenders.push({ el: resultsEl, urls: pageUrls });
     resultsEl.appendChild(el('div', { class: 'anr-info' }, `Opening "${file.name}"…`));
-    const ext = extOverride || (file.name.split('.').pop() || '').toLowerCase();
-    // A comic archive is read whole into memory (or a WASM heap for cbr/cb7), and
-    // these run to hundreds of MB - a reliable tab-crash on a phone. Bail with a
-    // clear notice on memory-constrained devices rather than taking the tab down.
-    const COMIC_MOBILE_LIMIT = 250 * 1024 * 1024;
-    if (isLowMemoryDevice() && file.size > COMIC_MOBILE_LIMIT) {
+    const ext = extOverride || fileExt(file.name);
+    // A .cbr / .cb7 is read whole into the libarchive WASM heap, and these run to
+    // hundreds of MB - a reliable tab-crash on a phone. Bail with a clear notice on
+    // memory-constrained devices rather than taking the tab down. (.cbz and .cbt
+    // are read a page at a time, so any size opens.)
+    if (isLowMemoryDevice() && (ext === 'cbr' || ext === 'cb7') && file.size > MOBILE_WALL) {
         resultsEl.innerHTML = '';
         resultsEl.appendChild(errorCard(`This comic is ${fmtBytes(file.size)}, too large to open on a mobile device without running out of memory. Try it on a desktop browser.`));
         resultsEl.appendChild(integrityCard(file));
@@ -188,7 +192,8 @@ export async function renderComic(file, resultsEl, extOverride) {
             onLast: () => openReader(last),
         };
         const open = (src) => openLightbox(src, 'Page ' + (i + 1), title, null, false, false, nav);
-        if (!urlCache.has(i))
+        const waiting = !urlCache.has(i);
+        if (waiting)
             open(''); // "Loading…" while a slow page unpacks
         let url = 'data:,'; // an unreadable page: the viewer says it could not be displayed
         try {
@@ -196,6 +201,9 @@ export async function renderComic(file, resultsEl, extOverride) {
         }
         catch (_) { /* keep data:, */ }
         if (seq !== comicShowSeq)
+            return;
+        // Closed while it said "Loading…": opening again would bring it back up.
+        if (waiting && document.querySelector('.lightbox:not(.anr-doc-lightbox)').hidden)
             return;
         open(url);
         if (i < last)
@@ -231,9 +239,9 @@ export async function renderComic(file, resultsEl, extOverride) {
         thumb.appendChild(cap);
         thumb.addEventListener('click', () => openReader(i));
         thumbContainer.appendChild(thumb);
-        // Decode the page (libarchive/zip may yield bmp/jxl which <img> can't show -
-        // those still open in the reader, just without a thumbnail image). Anything
-        // that will never produce a picture stops sweeping immediately.
+        // Decode the page (<img> can't show jxl in most browsers - those pages still
+        // have a slot here, just without a thumbnail image). Anything that will never
+        // produce a picture stops sweeping immediately.
         const settle = () => box.classList.add('is-loaded');
         if (native) {
             img.addEventListener('load', settle, { once: true });

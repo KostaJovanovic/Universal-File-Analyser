@@ -60,7 +60,7 @@ function xzDeclaredSize(b) {
 // one buffer of that size, so the bytes are held once. Otherwise (or if the
 // declaration turns out short) the chunks are kept and joined at the end, and
 // each is dropped as soon as it has been copied.
-export async function xzDecompress(bytes, maxOut = DECOMP_OUTPUT_MAX) {
+export async function xzDecompress(input, maxOut = DECOMP_OUTPUT_MAX) {
     try {
         if (!(window.xzwasm && window.xzwasm.XzReadableStream)) {
             await loadScript('assets/vendor/xzwasm/xzwasm.min.js');
@@ -68,7 +68,6 @@ export async function xzDecompress(bytes, maxOut = DECOMP_OUTPUT_MAX) {
         const XzReadableStream = window.xzwasm && window.xzwasm.XzReadableStream;
         if (typeof XzReadableStream !== 'function')
             return null;
-        const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
         // Feed the compressed bytes in as a one-shot ReadableStream; xzwasm pulls
         // from it and emits decompressed chunks through the Streams API.
         const compressedStream = new Response(input).body;

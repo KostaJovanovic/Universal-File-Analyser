@@ -3,7 +3,7 @@
    sized by byte size and coloured by category, nested inside folder frames.
    Canvas-based, with hover tooltips and click-to-analyse. */
 
-import { el, fmtBytes } from '../core/util.js';
+import { copyText, el, fmtBytes } from '../core/util.js';
 
 /** A rectangle in canvas pixels. The whole layout pass is expressed in these. */
 interface Rect { x: number; y: number; w: number; h: number }
@@ -44,10 +44,12 @@ function isDark() {
 
 // ---------- squarified layout (one level) ----------
 
-function aspectRatio(row: any[], sideLen: number, totalArea: number) {
-  if (!row.length || !sideLen || !totalArea) return Infinity;
+// Worst tile shape in a row laid along `sideLen`, its thickness taken from the
+// other side of the rect (`depthLen`). Both in pixels.
+function aspectRatio(row: any[], sideLen: number, depthLen: number, totalSize: number) {
+  if (!row.length || !sideLen || !totalSize) return Infinity;
   const rowArea = row.reduce((s, r) => s + r.size, 0);
-  const thickness = (rowArea / totalArea) * (totalArea / sideLen);
+  const thickness = (rowArea / totalSize) * depthLen;
   let worst = 0;
   for (const item of row) {
     const span = (item.size / rowArea) * sideLen;
@@ -100,7 +102,7 @@ function squarify(children: Entry[], rect: Rect): Placed[] {
 
   while (i < n) {
     const vertical = curRect.w >= curRect.h;
-    const sideLen = vertical ? curRect.h : curRect.w;
+    const sideLen = vertical ? curRect.h : curRect.w, depthLen = vertical ? curRect.w : curRect.h;
 
     // Total of all not-yet-placed items (this row + everything after).
     const remTotal = suffix[i];
@@ -109,7 +111,7 @@ function squarify(children: Entry[], rect: Rect): Placed[] {
     i++;
     while (i < n) {
       const candidate = [...row, sorted[i]];
-      if (aspectRatio(candidate, sideLen, remTotal) <= aspectRatio(row, sideLen, remTotal)) {
+      if (aspectRatio(candidate, sideLen, depthLen, remTotal) <= aspectRatio(row, sideLen, depthLen, remTotal)) {
         row.push(sorted[i]);
         i++;
       } else {
@@ -154,11 +156,10 @@ function buildHierarchy(items: any[]) {
   return root;
 }
 
-// Category whose files take up the most bytes in this folder - used to colour a
-// collapsed (too-dense-to-draw) folder block.
-function dominantCategory(node: HNode) {
+// Category whose files take up the most bytes - used to colour a collapsed
+// (too-dense-to-draw) folder block and a pooled block of tiny files.
+function dominantCategory(cb: Record<string, number>) {
   let best = 'other', bestV = -1;
-  const cb = node.catBytes || {};
   for (const k in cb) { if (cb[k] > bestV) { bestV = cb[k]; best = k; } }
   return best;
 }
@@ -213,9 +214,7 @@ function layoutNode(node: any, rect: Rect, depth: number, out: Layout) {
   if (tiny.length >= AGG_MIN_FILES) {
     let bytes = 0; const catB: any = {};
     for (const e of tiny) { bytes += e.size; const c = e.file.category || 'other'; catB[c] = (catB[c] || 0) + e.size; }
-    let cat = 'other', cv = -1;
-    for (const k in catB) if (catB[k] > cv) { cv = catB[k]; cat = k; }
-    const agg = { files: tiny.map((e) => e.file), count: tiny.length, bytes, cat };
+    const agg = { files: tiny.map((e) => e.file), count: tiny.length, bytes, cat: dominantCategory(catB) };
     layoutEntries = [...dirEntries, ...keptFiles, { size: bytes, aggregate: agg }];
   }
 
@@ -262,6 +261,13 @@ function contrastText(hex: string) {
   return lum > 0.55 ? '#000000' : '#ffffff';
 }
 
+// Shorten `s` with an ellipsis to fit `maxW` in the font the context has now.
+function fitText(ctx: CanvasRenderingContext2D, s: string, maxW: number) {
+  if (ctx.measureText(s).width <= maxW) return s;
+  while (s.length > 2 && ctx.measureText(s + '…').width > maxW) s = s.slice(0, -1);
+  return s + '…';
+}
+
 export function renderTreemap(canvas: HTMLCanvasElement, items: any[], opts: any) {
   const ctx = canvas.getContext('2d')!;
   const dpr = window.devicePixelRatio || 1;
@@ -277,7 +283,7 @@ export function renderTreemap(canvas: HTMLCanvasElement, items: any[], opts: any
   layoutNode(view, { x: 0, y: 0, w, h }, 0, out);
 
   if (!out.files.length && !out.collapsed.length && !out.aggregates.length) {
-    ctx.fillStyle = isDark() ? '#888' : '#888';
+    ctx.fillStyle = '#888';
     ctx.font = '12px "Geist Mono", ui-monospace, monospace';
     ctx.textAlign = 'center';
     ctx.fillText('No files to display', w / 2, h / 2);
@@ -302,7 +308,6 @@ export function renderTreemap(canvas: HTMLCanvasElement, items: any[], opts: any
   }
 
   // 2) Files (leaf tiles) with bevel cushion
-  ctx.font = '11px "Geist Mono", ui-monospace, monospace';
   ctx.textBaseline = 'top';
   for (const f of out.files) {
     const x = f.x + PAD / 2, y = f.y + PAD / 2;
@@ -326,14 +331,8 @@ export function renderTreemap(canvas: HTMLCanvasElement, items: any[], opts: any
     if (fw >= LABEL_MIN_W && fh >= LABEL_MIN_H) {
       const name = f.item.path.split('/').pop() || f.item.path;
       ctx.fillStyle = contrastText(color);
-      const maxW = fw - 7;
-      let label = name;
-      if (ctx.measureText(label).width > maxW) {
-        while (label.length > 2 && ctx.measureText(label + '…').width > maxW) label = label.slice(0, -1);
-        label += '…';
-      }
       ctx.font = '11px "Geist Mono", ui-monospace, monospace';
-      ctx.fillText(label, x + 4, y + 3);
+      ctx.fillText(fitText(ctx, name, fw - 7), x + 4, y + 3);
       if (fh >= LABEL_MIN_H + 13) {
         ctx.globalAlpha = 0.75;
         ctx.font = '10px "Geist Mono", ui-monospace, monospace';
@@ -350,7 +349,7 @@ export function renderTreemap(canvas: HTMLCanvasElement, items: any[], opts: any
   for (const c of out.collapsed) {
     const x = c.x + PAD / 2, y = c.y + PAD / 2;
     const cw = Math.max(c.w - PAD, 0.5), ch = Math.max(c.h - PAD, 0.5);
-    const color = opts.categoryColor(dominantCategory(c.node));
+    const color = opts.categoryColor(dominantCategory(c.node.catBytes));
 
     ctx.fillStyle = color;
     ctx.fillRect(x, y, cw, ch);
@@ -366,15 +365,9 @@ export function renderTreemap(canvas: HTMLCanvasElement, items: any[], opts: any
 
     if (cw >= LABEL_MIN_W && ch >= LABEL_MIN_H) {
       const tcol = contrastText(color);
-      const maxW = cw - 8;
-      let name = (c.node.name || 'folder') + '/';
       ctx.fillStyle = tcol;
       ctx.font = '700 11px "Geist Mono", ui-monospace, monospace';
-      if (ctx.measureText(name).width > maxW) {
-        while (name.length > 2 && ctx.measureText(name + '…').width > maxW) name = name.slice(0, -1);
-        name += '…';
-      }
-      ctx.fillText(name, x + 4, y + 3);
+      ctx.fillText(fitText(ctx, (c.node.name || 'folder') + '/', cw - 8), x + 4, y + 3);
       if (ch >= LABEL_MIN_H + 14) {
         ctx.globalAlpha = 0.8;
         ctx.font = '10px "Geist Mono", ui-monospace, monospace';
@@ -418,13 +411,7 @@ export function renderTreemap(canvas: HTMLCanvasElement, items: any[], opts: any
       const tcol = contrastText(color);
       ctx.fillStyle = tcol;
       ctx.font = '700 11px "Geist Mono", ui-monospace, monospace';
-      let lab = a.agg.count.toLocaleString() + ' files';
-      const maxW = aw - 8;
-      if (ctx.measureText(lab).width > maxW) {
-        while (lab.length > 2 && ctx.measureText(lab + '…').width > maxW) lab = lab.slice(0, -1);
-        lab += '…';
-      }
-      ctx.fillText(lab, x + 4, y + 3);
+      ctx.fillText(fitText(ctx, a.agg.count.toLocaleString() + ' files', aw - 8), x + 4, y + 3);
       if (ah >= LABEL_MIN_H + 14) {
         ctx.globalAlpha = 0.8;
         ctx.font = '10px "Geist Mono", ui-monospace, monospace';
@@ -443,20 +430,14 @@ export function renderTreemap(canvas: HTMLCanvasElement, items: any[], opts: any
       ctx.fillStyle = headerText;
       ctx.font = '700 10px "Geist Mono", ui-monospace, monospace';
       ctx.textBaseline = 'middle';
-      const maxW = d.w - 8;
-      let name = d.node.name || 'root';
-      if (ctx.measureText(name).width > maxW) {
-        while (name.length > 2 && ctx.measureText(name + '…').width > maxW) name = name.slice(0, -1);
-        name += '…';
-      }
-      ctx.fillText(name, d.x + 4, d.y + d.headerH / 2 + PAD);
+      ctx.fillText(fitText(ctx, d.node.name || 'root', d.w - 8), d.x + 4, d.y + d.headerH / 2 + PAD);
       ctx.textBaseline = 'top';
     }
   }
 
   canvas._fileRects = out.files;
-  canvas._collapsedRects = out.collapsed.map((c) => ({ x: c.x, y: c.y, w: c.w, h: c.h, node: c.node }));
-  canvas._aggregateRects = out.aggregates.map((a) => ({ x: a.x, y: a.y, w: a.w, h: a.h, agg: a.agg }));
+  canvas._collapsedRects = out.collapsed;
+  canvas._aggregateRects = out.aggregates;
   canvas._headerRects = out.dirs
     .filter((d) => d.headerH > 0)
     .map((d) => ({ x: d.x, y: d.y, w: d.w, h: d.headerH, node: d.node }));
@@ -509,18 +490,11 @@ function showFileMenu(clientX: number, clientY: number, item: any, onConfirm: ()
   document.body.appendChild(menu);
   _tmMenu = menu;
 
-  copyBtn.addEventListener('click', () => {
-    const path = (item.path || name).replace(/\\/g, '/');
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(path).catch(() => {});
-    } else {
-      const ta = document.createElement('textarea');
-      ta.value = path; document.body.appendChild(ta); ta.select();
-      try { document.execCommand('copy'); } catch (_) {}
-      ta.remove();
-    }
-    copyBtn.textContent = 'Copied ✓';
-    setTimeout(closeFileMenu, 600);
+  copyBtn.addEventListener('click', async () => {
+    const ok = await copyText((item.path || name).replace(/\\/g, '/'));
+    copyBtn.textContent = ok ? 'Copied ✓' : 'Copy failed';
+    // By then another file's menu may be the open one.
+    setTimeout(() => { if (_tmMenu === menu) closeFileMenu(); }, 600);
   });
 
   const mw = menu.offsetWidth, mh = menu.offsetHeight;

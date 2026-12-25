@@ -22,6 +22,12 @@ function aviAudioCtx() {
         _aviAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
     return _aviAudioCtx;
 }
+// WAVEFORMATEX wFormatTag values seen in AVI files.
+const WAV_TAG_NAMES = {
+    1: 'PCM', 2: 'MS ADPCM', 3: 'IEEE Float', 6: 'A-law', 7: 'µ-law', 0x11: 'IMA ADPCM',
+    0x50: 'MP2', 0x55: 'MP3', 0xFF: 'AAC', 0x160: 'WMA v1', 0x161: 'WMA v2', 0x162: 'WMA Pro',
+    0x163: 'WMA Lossless', 0x2000: 'AC-3', 0x2001: 'DTS', 0xFFFE: 'WAVE_FORMAT_EXTENSIBLE',
+};
 // Read just the AVI header chunks (avih/strh/strf) from the first 8 KB. Returns
 // { width, height, fps, duration, totalFrames, codec, audioCodec, audioFormat }
 // or null if the file isn't an AVI / has no video stream.
@@ -57,8 +63,6 @@ export async function parseAviHeader(file) {
             lastStreamType = fccType;
             if (fccType === 'vids')
                 info.codec = fccHandler.trim() || undefined;
-            if (fccType === 'auds')
-                info.audioCodec = fccHandler.trim() || undefined;
         }
         if (ckId === 'strf' && lastStreamType === 'auds' && pos + 8 + 16 <= size) {
             const d = pos + 8;
@@ -70,6 +74,9 @@ export async function parseAviHeader(file) {
                 blockAlign: view.getUint16(d + 12, true),
                 bitsPerSample: view.getUint16(d + 14, true)
             };
+            // Named from the format tag: strh's fccHandler is 0 or 1 for sound, not a codec.
+            const t = info.audioFormat.formatTag;
+            info.audioCodec = WAV_TAG_NAMES[t] || '0x' + t.toString(16);
         }
         if (ckId === 'LIST') {
             pos += 12;
@@ -83,7 +90,7 @@ export async function parseAviHeader(file) {
 // standalone JPEG) and PCM audio (01wb). When the audio is uncompressed PCM
 // (formatTag 1), decode it into an AudioBuffer. Returns { videoFrames, audioBuffer? }
 // or null. Capped at 500 MB since it reads the whole file into memory.
-export async function extractAviData(file, aviInfo) {
+async function extractAviData(file, aviInfo) {
     if (file.size > AVI_EXTRACT_MAX)
         return null;
     const buf = await file.arrayBuffer();
@@ -189,7 +196,6 @@ export async function extractAviData(file, aviInfo) {
 // audio format) -> AudioBuffer. Shared by both paths: the eager one concatenates
 // the 01wb chunks in memory, the streamed one gathers them window by window.
 function pcmToAudioBuffer(pcm, fmt) {
-    const totalSize = pcm.length;
     const bytesPerSample = fmt.bitsPerSample / 8;
     // Only whole-byte 8/16/24/32-bit integer PCM decodes below; anything else (12-bit,
     // or a channel count Web Audio refuses - createBuffer throws past 32) is reported
@@ -199,9 +205,7 @@ function pcmToAudioBuffer(pcm, fmt) {
     if (!(fmt.channels >= 1 && fmt.channels <= 32))
         return null;
     const frameSize = bytesPerSample * fmt.channels;
-    if (!frameSize)
-        return null;
-    const totalFrames = Math.floor(totalSize / frameSize);
+    const totalFrames = Math.floor(pcm.length / frameSize);
     if (totalFrames <= 0)
         return null;
     const sr = (fmt.sampleRate >= 3000 && fmt.sampleRate <= 384000) ? fmt.sampleRate : 44100;
@@ -211,8 +215,6 @@ function pcmToAudioBuffer(pcm, fmt) {
         const chData = audioBuf.getChannelData(ch);
         for (let i = 0; i < totalFrames; i++) {
             const bytePos = i * frameSize + ch * bytesPerSample;
-            if (bytePos + bytesPerSample > totalSize)
-                break;
             if (bytesPerSample === 2)
                 chData[i] = pcmView.getInt16(bytePos, true) / 0x8000;
             else if (bytesPerSample === 1)
@@ -417,8 +419,8 @@ async function indexByScan(file, movi, video, audio, onProgress) {
 // interleaved with the video across the whole file, so this reads forward in
 // windows and takes only what falls inside each - one sequential pass, not
 // thousands of tiny reads.
-async function gatherPcm(file, audio, maxBytes) {
-    const total = Math.min(audio.bytes, maxBytes);
+async function gatherPcm(file, audio) {
+    const total = audio.bytes;
     const pcm = new Uint8Array(total);
     let written = 0, i = 0;
     while (i < audio.n && written < total) {
@@ -510,7 +512,7 @@ export async function openAviData(file, aviInfo, onProgress) {
         return {
             source: arrayFrameSource(eager.videoFrames),
             audioBuffer: eager.audioBuffer || null,
-            streamed: false, audioSkipped: false, audioBytes: 0, indexTruncated: false,
+            streamed: false, audioSkipped: false, indexTruncated: false,
         };
     }
     const video = chunkList(), audio = chunkList();
@@ -543,7 +545,7 @@ export async function openAviData(file, aviInfo, onProgress) {
     if (audio.n && fmt && fmt.formatTag === 1 && fmt.bitsPerSample) {
         if (audio.bytes <= AVI_AUDIO_PCM_MAX) {
             try {
-                const pcm = await gatherPcm(file, audio, AVI_AUDIO_PCM_MAX);
+                const pcm = await gatherPcm(file, audio);
                 audioBuffer = pcmToAudioBuffer(pcm, fmt);
             }
             catch (_) {
@@ -557,14 +559,17 @@ export async function openAviData(file, aviInfo, onProgress) {
     return {
         source: lazyFrameSource(file, video),
         audioBuffer, streamed: true, audioSkipped,
-        audioBytes: audio.bytes,
         indexTruncated: video.n >= AVI_INDEX_MAX,
     };
 }
-// Encode an AudioBuffer as a 16-bit PCM WAV Blob (interleaved), so the extracted
-// AVI audio can be handed to a normal <audio> element.
-export function encodeWav(audioBuf) {
-    const ch = audioBuf.numberOfChannels, sr = audioBuf.sampleRate, len = audioBuf.length;
+// Encode decoded audio as a 16-bit PCM WAV Blob (interleaved). `segs` lists the
+// [start, end) sample ranges to keep, in play order; they are read in place, so an
+// edit of a long file costs the WAV and nothing more.
+export function encodeWav(audioBuf, segs = [[0, audioBuf.length]]) {
+    const ch = audioBuf.numberOfChannels, sr = audioBuf.sampleRate;
+    let len = 0;
+    for (const [a, b] of segs)
+        len += b - a;
     const block = ch * 2, dataSize = len * block;
     const buf = new ArrayBuffer(44 + dataSize);
     const v = new DataView(buf);
@@ -595,11 +600,13 @@ export function encodeWav(audioBuf) {
     const chData = [];
     for (let c = 0; c < ch; c++)
         chData.push(audioBuf.getChannelData(c));
-    for (let i = 0; i < len; i++) {
-        for (let c = 0; c < ch; c++) {
-            let s = Math.max(-1, Math.min(1, chData[c][i]));
-            v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-            o += 2;
+    for (const [a, b] of segs) {
+        for (let i = a; i < b; i++) {
+            for (let c = 0; c < ch; c++) {
+                const s = Math.max(-1, Math.min(1, chData[c][i]));
+                v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+                o += 2;
+            }
         }
     }
     return new Blob([buf], { type: 'audio/wav' });

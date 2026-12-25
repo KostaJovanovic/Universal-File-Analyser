@@ -8,7 +8,7 @@
    ============================================================================ */
 
 import { el, rowHelp, buildReadout, fmtBytes, integrityCard, errorCard, type ElChild } from '../core/util.js';
-import { HASH_FILE_MAX, ODF_SPACE_RUN_MAX } from '../core/limits.js';
+import { ODF_SPACE_RUN_MAX } from '../core/limits.js';
 import { openZip } from './zip.js';
 import { paginateFlow, pagedPreviewCard, pagedTextCard, makePage, pagePreviewSkeleton } from './paged.js';
 
@@ -226,16 +226,30 @@ function renderList(list: any, styles: any, imageMap: any, level: number) {
   return ul;
 }
 
+// Every row of a table, including those inside a repeated heading or an outline group.
+function rowsOf(tbl: any): any[] {
+  const out: any[] = [];
+  for (const c of tbl.children) {
+    if (isEl(c, 'table', 'table-row')) out.push(c);
+    else if (isEl(c, 'table', 'table-header-rows') || isEl(c, 'table', 'table-row-group') || isEl(c, 'table', 'table-rows')) out.push(...rowsOf(c));
+  }
+  return out;
+}
+
 function renderTable(tbl: any, styles: any, imageMap: any) {
   const table = document.createElement('table');
   table.style.cssText = 'border-collapse:collapse;width:100%;margin:12px 0;';
-  for (const tr of childEls(tbl, 'table', 'table-row')) {
+  for (const tr of rowsOf(tbl)) {
     const rowEl = document.createElement('tr');
+    // Cells hidden by a merge are covered-table-cell elements; colSpan / rowSpan
+    // on the merged cell stands in for them.
     for (const tc of childEls(tr, 'table', 'table-cell')) {
       const td = document.createElement('td');
       td.style.cssText = 'border:1px solid #c9c9c9;padding:6px 8px;vertical-align:top;';
       const span = parseInt(attrNS(tc, 'table', 'number-columns-spanned'), 10);
       if (span > 1) td.colSpan = span;
+      const down = parseInt(attrNS(tc, 'table', 'number-rows-spanned'), 10);
+      if (down > 1) td.rowSpan = down;
       for (const c of tc.children) {
         if (isEl(c, 'text', 'p') || isEl(c, 'text', 'h')) td.appendChild(renderParagraph(c, styles, imageMap));
         else if (isEl(c, 'text', 'list')) td.appendChild(renderList(c, styles, imageMap, 0));
@@ -318,37 +332,39 @@ function infoCard(file: File, kindLabel: ElChild | ElChild[], meta: any) {
 
 // ---------- ODS: spreadsheet ----------
 
+// The cell's own paragraphs only: a comment (office:annotation) holds text:p too.
 function cellText(tc: Element) {
-  let out = '';
-  for (const p of elsNS(tc, 'text', 'p')) {
-    if (out) out += '\n';
-    out += p.textContent;
+  return childEls(tc, 'text', 'p').map((p) => p.textContent).join('\n');
+}
+
+// Materialise a sheet's rows and columns, honouring repeats but capping the
+// expansion, so a sheet that declares thousands of empty trailing columns stays
+// sane. Trailing empty cells and rows are trimmed.
+function readGrid(tableEl: Element, maxCols: number, maxRows: number) {
+  const grid: string[][] = [];
+  for (const tr of rowsOf(tableEl)) {
+    const rowRep = Math.min(parseInt(attrNS(tr, 'table', 'number-rows-repeated'), 10) || 1, maxRows);
+    const cells: string[] = [];
+    for (const tc of tr.children) {
+      // A cell hidden by a merge still takes its column.
+      const covered = isEl(tc, 'table', 'covered-table-cell');
+      if (!covered && !isEl(tc, 'table', 'table-cell')) continue;
+      const rep = Math.min(parseInt(attrNS(tc, 'table', 'number-columns-repeated'), 10) || 1, maxCols);
+      const txt = covered ? '' : cellText(tc);
+      for (let i = 0; i < rep && cells.length < maxCols; i++) cells.push(txt);
+    }
+    while (cells.length && !cells[cells.length - 1]) cells.pop();
+    for (let r = 0; r < rowRep && grid.length < maxRows; r++) grid.push(cells.slice());
   }
-  return out;
+  while (grid.length && grid[grid.length - 1].every((c) => !c)) grid.pop();
+  return grid;
 }
 
 function renderSheetPage(tableEl: Element) {
   const page = makePage('sheet');
   page.appendChild(el('div', { class: 'anr-sheet-name' }, attrNS(tableEl, 'table', 'name') || 'Sheet'));
 
-  // Materialise rows/cols, honouring repeats but capping the expansion so a
-  // sheet that declares thousands of empty trailing columns stays sane.
-  const MAX_COLS = 60, MAX_ROWS = 300;
-  const grid = [];
-  for (const tr of childEls(tableEl, 'table', 'table-row')) {
-    const rowRep = Math.min(parseInt(attrNS(tr, 'table', 'number-rows-repeated'), 10) || 1, MAX_ROWS);
-    const cells = [];
-    for (const tc of childEls(tr, 'table', 'table-cell')) {
-      const rep = Math.min(parseInt(attrNS(tc, 'table', 'number-columns-repeated'), 10) || 1, MAX_COLS);
-      const txt = cellText(tc);
-      for (let i = 0; i < rep && cells.length < MAX_COLS; i++) cells.push(txt);
-    }
-    // Trim trailing empties on the row.
-    while (cells.length && !cells[cells.length - 1]) cells.pop();
-    for (let r = 0; r < rowRep && grid.length < MAX_ROWS; r++) grid.push(cells.slice());
-  }
-  // Trim trailing all-empty rows.
-  while (grid.length && grid[grid.length - 1].every((c: any) => !c)) grid.pop();
+  const grid = readGrid(tableEl, 60, 300);
   if (!grid.length) { page.appendChild(el('p', { style: 'color:#888;' }, '(empty sheet)')); return page; }
 
   const cols = grid.reduce((m, r) => Math.max(m, r.length), 0);
@@ -367,29 +383,16 @@ function renderSheetPage(tableEl: Element) {
 }
 
 // Materialise a table:table into a plain { headers, rows } grid for the
-// table-analysis workbench - the same repeat-expansion as renderSheetPage's
-// visual preview, but with much larger caps since the grid virtualises rows.
+// table-analysis workbench, with much larger caps than renderSheetPage's visual
+// preview since the grid virtualises rows.
 function extractSheetGrid(tableEl: any) {
-  const MAX_COLS = 2000, MAX_ROWS = 200000;
-  const grid: any[] = [];
-  for (const tr of childEls(tableEl, 'table', 'table-row')) {
-    const rowRep = Math.min(parseInt(attrNS(tr, 'table', 'number-rows-repeated'), 10) || 1, MAX_ROWS);
-    const cells = [];
-    for (const tc of childEls(tr, 'table', 'table-cell')) {
-      const rep = Math.min(parseInt(attrNS(tc, 'table', 'number-columns-repeated'), 10) || 1, MAX_COLS);
-      const txt = cellText(tc);
-      for (let i = 0; i < rep && cells.length < MAX_COLS; i++) cells.push(txt);
-    }
-    while (cells.length && !cells[cells.length - 1]) cells.pop();
-    for (let r = 0; r < rowRep && grid.length < MAX_ROWS; r++) grid.push(cells.slice());
-  }
-  while (grid.length && grid[grid.length - 1].every((c: any) => !c)) grid.pop();
+  const grid = readGrid(tableEl, 2000, 200000);
   if (!grid.length) return null;
   const cols = grid.reduce((m, r) => Math.max(m, r.length), 0);
   const pad = (r: any[]) => Array.from({ length: cols }, (_, c) => r[c] || '');
   const headers = pad(grid[0]);
   const rows = grid.slice(1).map(pad);
-  return { headers, rows, totalRows: rows.length };
+  return { headers, rows };
 }
 
 // ---------- ODP: presentation ----------
@@ -526,15 +529,12 @@ export async function renderOdf(file: File, container: HTMLElement, kind: string
 
     const infoCardEl = infoCard(file, kindLabel, meta);
     container.appendChild(infoCardEl);
-    container.insertBefore(pagedPreviewCard(pages, {
-      title: 'Page previews',
-      label: pageLabel,
-    }), infoCardEl);
+    container.insertBefore(pagedPreviewCard(pages, { label: pageLabel }), infoCardEl);
     if (pageTexts.some((t) => t.trim())) {
       container.appendChild(pagedTextCard(pageTexts, { label: pageLabel }));
     }
 
-    if (file.size <= HASH_FILE_MAX) container.appendChild(integrityCard(file));
+    container.appendChild(integrityCard(file));
   } catch (e) {
     container.innerHTML = '';
     container.appendChild(errorCard('Could not read document: ' + (e && e.message || 'unknown error')));

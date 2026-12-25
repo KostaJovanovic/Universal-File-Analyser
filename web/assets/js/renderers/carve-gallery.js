@@ -20,9 +20,8 @@
    Analyse / Download actions overlaid on hover (see /test for the demo). */
 import { el, keyOpen, downloadBlob } from '../core/util.js';
 import { decodeJpegPartial, detectCorruptCut } from './jpeg-salvage.js';
+import { repairJpeg, ensureJpegHuffman } from './photo-recover.js';
 import { CARVE_THUMB_EDGE } from '../core/limits.js';
-// Longest edge of a gallery thumbnail - see CARVE_THUMB_EDGE in limits.js.
-const THUMB_MAX = CARVE_THUMB_EDGE;
 // Only one lightbox image is open at a time, so only one URL is kept alive.
 let lbUrl = null;
 // Per decoded thumbnail: whether it was drawn by the salvage decoder, and its
@@ -43,7 +42,7 @@ function openCarve(thumb) {
     const open = (url) => {
         lbUrl = url;
         import('./photo.js').then(({ openLightbox, closeLightbox }) => {
-            const actions = [{ label: 'Download', onClick: () => downloadCarve(file) }];
+            const actions = [{ label: 'Download', onClick: () => downloadBlob(file.name, file) }];
             if (info.onAnalyse)
                 actions.unshift({ label: 'Analyse', onClick: () => { closeLightbox(); info.onAnalyse(); } });
             openLightbox(url, 'Carved image', file.name, null, false, false, {
@@ -80,11 +79,6 @@ function openCarve(thumb) {
                 open(URL.createObjectURL(blob));
         }, 'image/png');
     }).catch(() => { });
-}
-// Save a carve. The URL is built on click and released afterwards, so a gallery
-// of 48 carves doesn't hold 48 object URLs open for the life of the page.
-function downloadCarve(file) {
-    downloadBlob(file.name, file);
 }
 // Downscale an Image or canvas into a fresh canvas whose long edge is <= maxD.
 function downscaleTo(src, maxD) {
@@ -156,7 +150,7 @@ function decodeThumb(thumb) {
                     return;
                 }
                 // Only the downscaled thumbnail is kept; the lightbox re-decodes on click.
-                const small = downscaleTo(full, THUMB_MAX);
+                const small = downscaleTo(full, CARVE_THUMB_EDGE);
                 const partial = full._thumb || full._realFrac <= 0.95;
                 full.width = full.height = 0; // release the full-res backing store
                 show(small, true, partial);
@@ -176,7 +170,7 @@ function decodeThumb(thumb) {
                 salvage();
                 return;
             }
-            const cv = downscaleTo(im, THUMB_MAX);
+            const cv = downscaleTo(im, CARVE_THUMB_EDGE);
             const ctx = cv.getContext('2d');
             let frac = 1, corrupt = false;
             try {
@@ -206,9 +200,9 @@ function decodeThumb(thumb) {
 }
 // Fraction of the decoded thumbnail that is the browser's "no data" fill: fully
 // transparent (untouched canvas) or the exact mid-gray 128,128,128 an incomplete
-// JPEG leaves behind. 0 = a full picture, ~1 = nothing decoded. Used only to set a
-// tooltip hint now - nothing is hidden by it; every carve that produced a raster is
-// shown. The narrow ±2 gray band avoids catching a genuinely grey photo.
+// JPEG leaves behind. 0 = a full picture, ~1 = nothing decoded. Sets the tooltip
+// hint, and at 0.99 or more sends a JPEG to the salvage decoder (here and in the
+// disk-image scan). The narrow ±2 gray band avoids catching a genuinely grey photo.
 export function emptyFraction(ctx, w, h) {
     try {
         const d = ctx.getImageData(0, 0, w, h).data;
@@ -287,7 +281,7 @@ export function createCarveGallery() {
             actions.appendChild(an);
         }
         const dl = el('button', { type: 'button', class: 'anr-carve-btn' }, 'Download');
-        dl.addEventListener('click', (e) => { e.stopPropagation(); downloadCarve(file); });
+        dl.addEventListener('click', (e) => { e.stopPropagation(); downloadBlob(file.name, file); });
         actions.appendChild(dl);
         thumb.appendChild(actions);
         cell.appendChild(thumb);
@@ -298,5 +292,23 @@ export function createCarveGallery() {
         return cell;
     }
     return { grid, add };
+}
+const MIME = { jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp' };
+// The gallery's grid for a list of carves, each repaired first so it decodes.
+export function carveGrid(bytes, carved, onAnalyse) {
+    const gallery = createCarveGallery();
+    gallery.grid.style.marginTop = '10px';
+    carved.forEach((c, k) => {
+        let sub = bytes.subarray(c.start, c.end);
+        if (c.format === 'jpeg') {
+            const r = repairJpeg(sub);
+            if (r.data)
+                sub = r.data; // close off a cut-off carve
+            sub = ensureJpegHuffman(sub); // graft standard tables onto a tableless MJPEG frame
+        }
+        const file = new File([sub], 'carved_' + (k + 1) + '.' + c.format, { type: MIME[c.format] || 'application/octet-stream' });
+        gallery.add({ file, format: c.format, width: c.width, height: c.height, complete: c.complete, onAnalyse: () => onAnalyse(file) });
+    });
+    return gallery.grid;
 }
 //# sourceMappingURL=carve-gallery.js.map

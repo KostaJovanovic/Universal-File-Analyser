@@ -6,6 +6,7 @@
    a scanned page can take a moment, so the pager is disabled while a page renders. */
 
 import { el, row, h3help, fmtBytes, errorCard, loadScript, isLowMemoryDevice } from '../core/util.js';
+import { MOBILE_WALL } from '../core/limits.js';
 
 const DJVU_URL = 'assets/vendor/djvu/djvu.js';
 
@@ -19,11 +20,9 @@ export async function renderDjvu(file: File, resultsEl: HTMLElement) {
   resultsEl.innerHTML = '';
   resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading DjVu document "${file.name}"…`));
 
-  // The whole document is read into memory and decoded page-by-page in a WASM
-  // heap; a large scanned DjVu can crash the tab on a phone. Bail gracefully on
-  // memory-constrained devices.
-  const DJVU_MOBILE_LIMIT = 200 * 1024 * 1024;
-  if (isLowMemoryDevice() && file.size > DJVU_MOBILE_LIMIT) {
+  // The whole document is read into memory; a large scanned DjVu can crash the tab
+  // on a phone. Bail gracefully on memory-constrained devices.
+  if (isLowMemoryDevice() && file.size > MOBILE_WALL) {
     resultsEl.innerHTML = '';
     resultsEl.appendChild(errorCard(`This DjVu document is ${fmtBytes(file.size)}, too large to open on a mobile device without running out of memory. Try it on a desktop browser.`));
     return;
@@ -84,15 +83,16 @@ export async function renderDjvu(file: File, resultsEl: HTMLElement) {
     busy = true;
     prev.disabled = next.disabled = true;
     status.textContent = 'Rendering page ' + n + ' of ' + count + '…';
+    cur = n;             // before the try: Prev and Next must step past a page that fails
     try {
       const page = await doc.getPage(n);
       const img = page.getImageData();
       canvas.width = img.width; canvas.height = img.height;
       canvas.getContext('2d')!.putImageData(img, 0, 0);
-      cur = n;
       status.textContent = 'Page ' + n + ' of ' + count;
     } catch (e) {
-      status.textContent = 'Could not render page ' + n + '.';
+      canvas.width = canvas.height = 0;          // not the page before it
+      status.textContent = 'Could not render page ' + n + ' of ' + count + '.';
     }
     busy = false;
     prev.disabled = cur <= 1; next.disabled = cur >= count;

@@ -21,9 +21,10 @@ import { buildMpoImagesCard } from './mpo.js';
 import { buildTiffPagesCard, decodeTiffStreamed, decodeTiffRegion } from './tiff.js';
 import { buildEmbeddedImagesCard } from './embedded-images.js';
 import { computeElaCanvas, analyzeJpegQuantization, computeJpegGhosts, lsbChiSquare, parseXmpHistory, checkIptcDigest } from './photo-forensics.js';
-import { diagnoseImage, repairJpeg, repairPng, decodePngPartial, extractJpegTables, spliceJpegHeader, rebuildHeaderlessJpeg, carveImages, repairHeifContainer, ensureJpegHuffman } from './photo-recover.js';
-import { createCarveGallery } from './carve-gallery.js';
+import { diagnoseImage, repairJpeg, repairPng, decodePngPartial, extractJpegTables, spliceJpegHeader, rebuildHeaderlessJpeg, carveImages, repairHeifContainer } from './photo-recover.js';
+import { carveGrid } from './carve-gallery.js';
 import { decodeJpegPartial } from './jpeg-salvage.js';
+import { gcd, aspectRatio, advPanel, progressBlock } from './media-ui.js';
 import { attachImageScrub } from './scrub.js';
 import { buildC2paCard, readC2pa } from './c2pa.js';
 import { buildAiSignalsCard } from './ai-signals.js';
@@ -62,9 +63,6 @@ function rawUndecodableBanner() {
     'This camera RAW couldn’t be turned into a picture here - there’s no usable embedded preview and the bundled decoders don’t support this sensor format. The file itself is fine; any metadata below was read straight from the bytes.');
 }
 
-// Shown when the browser can't display the image: the banner above (or a caller-
-// supplied one), basic file info, and any EXIF/IPTC/XMP metadata exifr can still
-// read from the raw bytes.
 // ---------- broken / corrupt image salvage ----------
 // The still-image twin of the video recovery path: when the browser refuses to
 // paint a recognised image, photo-recover.js diagnoses the damage and we offer to
@@ -105,6 +103,21 @@ function canvasToPngFile(cv: HTMLCanvasElement, name: string) {
   return new Promise<File|null>((res) => cv.toBlob((b) => res(b ? new File([b], name, { type: 'image/png' }) : null), 'image/png'));
 }
 
+// Drawing a large <img> decodes the whole picture again each time, so the checks that
+// only want a small version draw from one shared 800 px copy instead.
+const smallCopies = new WeakMap<Drawable, HTMLCanvasElement>();
+function smallCopy(img: Drawable): CanvasImageSource {
+  const cached = smallCopies.get(img);
+  if (cached) return cached;
+  const nw = img.naturalWidth, nh = img.naturalHeight, s = 800 / Math.max(nw, nh);
+  if (!(s < 0.5)) return img;
+  const cv = document.createElement('canvas');
+  cv.width = Math.max(1, Math.round(nw * s)); cv.height = Math.max(1, Math.round(nh * s));
+  cv.getContext('2d')!.drawImage(img, 0, 0, cv.width, cv.height);
+  smallCopies.set(img, cv);
+  return cv;
+}
+
 // Cheap gate: does the browser's decode look anything other than a clean photo? A
 // corrupt JPEG never paints as a clean picture - it comes back with a grey "no data"
 // band or saturated colour-block garbage - so a perfectly clean canvas means a healthy
@@ -118,7 +131,7 @@ function browserCanvasSuspicious(img: Drawable) {
     const s = Math.min(1, 384 / Math.max(nw, nh));
     const w = Math.max(1, Math.round(nw * s)), h = Math.max(1, Math.round(nh * s));
     const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
-    const ctx = cv.getContext('2d')!; ctx.drawImage(img, 0, 0, w, h);
+    const ctx = cv.getContext('2d')!; ctx.drawImage(smallCopy(img), 0, 0, w, h);
     const d = ctx.getImageData(0, 0, w, h).data, total = w * h;
     let grey = 0, garb = 0;
     for (let i = 0; i < d.length; i += 4) {
@@ -185,6 +198,33 @@ async function renderPhotoRecovery(file: File, bytes: Uint8Array<ArrayBuffer>, d
     out.appendChild(el('div', { class: 'anr-btn-row', style: 'margin-top:12px;' }, [analyse, dl, ...(extra || [])]));
   }
 
+  // A picker for a healthy photo from the same camera; `rebuild` turns its bytes into
+  // the recovered JPEG, or a line saying why it could not.
+  function askForReference(help: string, hint: string, busy: string,
+    rebuild: (ref: Uint8Array<ArrayBuffer>, name: string) => { data: BlobPart; note: string } | string) {
+    const [rpH, rpHelp] = h3help('Reference photo needed', help);
+    out.appendChild(rpH); out.appendChild(rpHelp);
+    out.appendChild(el('p', { class: 'anr-hint' }, hint));
+    const inp = el('input', { type: 'file', accept: 'image/jpeg,.jpg,.jpeg', style: 'display:none' });
+    const pick = el('button', { type: 'button', class: 'anr-btn' }, 'Choose reference photo…');
+    pick.addEventListener('click', () => inp.click());
+    out.appendChild(el('div', { class: 'anr-btn-row' }, [inp, pick]));
+    const note = el('p', { class: 'anr-hint' }, '');
+    out.appendChild(note);
+    inp.addEventListener('change', async () => {
+      const ref = inp.files && inp.files[0];
+      if (!ref) return;
+      pick.textContent = ref.name;
+      note.textContent = busy + ' “' + ref.name + '”…';
+      let refBytes = new Uint8Array();   // an unreadable file is refused by rebuild like any bad reference
+      try { refBytes = new Uint8Array(await ref.arrayBuffer()); } catch (_) {}
+      const got = rebuild(refBytes, ref.name);
+      if (typeof got === 'string') { note.textContent = got; return; }
+      note.innerHTML = '';
+      await present(new File([got.data], base + '.recovered.jpg', { type: 'image/jpeg' }), got.note);
+    });
+  }
+
   // ---- JPEG ----
   if (diag.format === 'jpeg') {
     // Headerless scan: the whole header is gone, only entropy data survives. There's
@@ -197,31 +237,16 @@ async function renderPhotoRecovery(file: File, bytes: Uint8Array<ArrayBuffer>, d
       // reference picker so it sits directly under that card - it's the one
       // action that gets the picture back - and keep the diagnosis below it.
       resultsEl.insertBefore(out, diagCard);
-      {
-        const [rpH, rpHelp] = h3help('Reference photo needed',
-          'The JPEG header is gone - only the compressed image data survives. Analyser rebuilds a working header from your reference photo so this file decodes. How much of the picture returns depends on how much was lost with the header.');
-        out.appendChild(rpH); out.appendChild(rpHelp);
-      }
-      out.appendChild(el('p', { class: 'anr-hint' },
-        'Pick a healthy photo from the same camera - same resolution and mode:'));
-      const inp = el('input', { type: 'file', accept: 'image/jpeg,.jpg,.jpeg', style: 'display:none' });
-      const pick = el('button', { type: 'button', class: 'anr-btn' }, 'Choose reference photo…');
-      pick.addEventListener('click', () => inp.click());
-      out.appendChild(el('div', { class: 'anr-btn-row' }, [inp, pick]));
-      const note = el('p', { class: 'anr-hint' }, '');
-      out.appendChild(note);
-      inp.addEventListener('change', async () => {
-        const ref = inp.files && inp.files[0];
-        if (!ref) return;
-        pick.textContent = ref.name;
-        note.textContent = 'Rebuilding the header from “' + ref.name + '”…';
-        let rebuilt = null;
-        try { rebuilt = rebuildHeaderlessJpeg(bytes, new Uint8Array(await ref.arrayBuffer())); } catch (_) {}
-        if (!rebuilt || !rebuilt.data) { note.textContent = 'Couldn’t read a usable header from that photo. Pick a healthy JPEG from the same camera.'; return; }
-        note.innerHTML = '';
-        const f = new File([rebuilt.data], base + '.recovered.jpg', { type: 'image/jpeg' });
-        await present(f, 'Rebuilt the missing header using “' + ref.name + '” (' + (rebuilt.width || '?') + ' × ' + (rebuilt.height || '?') + '). Any part of the picture lost with the header appears corrupted or blank.');
-      });
+      askForReference(
+        'The JPEG header is gone - only the compressed image data survives. Analyser rebuilds a working header from your reference photo so this file decodes. How much of the picture returns depends on how much was lost with the header.',
+        'Pick a healthy photo from the same camera - same resolution and mode:',
+        'Rebuilding the header from',
+        (ref, name) => {
+          let rebuilt = null;
+          try { rebuilt = rebuildHeaderlessJpeg(bytes, ref); } catch (_) {}
+          if (!rebuilt || !rebuilt.data) return 'Couldn’t read a usable header from that photo. Pick a healthy JPEG from the same camera.';
+          return { data: rebuilt.data, note: 'Rebuilt the missing header using “' + name + '” (' + (rebuilt.width || '?') + ' × ' + (rebuilt.height || '?') + '). Any part of the picture lost with the header appears corrupted or blank.' };
+        });
       return;
     }
     // Tolerant decode first: a JPEG whose scan is truncated or corrupt partway is
@@ -264,33 +289,18 @@ async function renderPhotoRecovery(file: File, bytes: Uint8Array<ArrayBuffer>, d
       return;
     }
     if (rep.needsReference) {
-      {
-        const [rpH, rpHelp] = h3help('Reference photo needed',
-          'The JPEG header (its quantisation / Huffman tables) is damaged, so the picture data can’t be decoded on its own. Analyser rebuilds the header from your reference so the scan data decodes.');
-        out.appendChild(rpH); out.appendChild(rpHelp);
-      }
-      out.appendChild(el('p', { class: 'anr-hint' },
-        'Pick a healthy photo from the same camera, shot in the same mode:'));
-      const inp = el('input', { type: 'file', accept: 'image/jpeg,.jpg,.jpeg', style: 'display:none' });
-      const pick = el('button', { type: 'button', class: 'anr-btn' }, 'Choose reference photo…');
-      pick.addEventListener('click', () => inp.click());
-      out.appendChild(el('div', { class: 'anr-btn-row' }, [inp, pick]));
-      const note = el('p', { class: 'anr-hint' }, '');
-      out.appendChild(note);
-      inp.addEventListener('change', async () => {
-        const ref = inp.files && inp.files[0];
-        if (!ref) return;
-        pick.textContent = ref.name;
-        note.textContent = 'Borrowing tables from “' + ref.name + '”…';
-        let tables = null;
-        try { tables = extractJpegTables(new Uint8Array(await ref.arrayBuffer())); } catch (_) {}
-        if (!tables) { note.textContent = 'Couldn’t read tables from that photo. Pick a healthy JPEG from the same camera.'; return; }
-        const spliced = spliceJpegHeader(bytes, tables);
-        if (!spliced) { note.textContent = 'Couldn’t rebuild the header - no scan data could be located in the broken file.'; return; }
-        note.innerHTML = '';
-        const f = new File([spliced], base + '.recovered.jpg', { type: 'image/jpeg' });
-        await present(f, 'Rebuilt the damaged header using tables borrowed from “' + ref.name + '” (' + (tables.width || '?') + ' × ' + (tables.height || '?') + ').');
-      });
+      askForReference(
+        'The JPEG header (its quantisation / Huffman tables) is damaged, so the picture data can’t be decoded on its own. Analyser rebuilds the header from your reference so the scan data decodes.',
+        'Pick a healthy photo from the same camera, shot in the same mode:',
+        'Borrowing tables from',
+        (ref, name) => {
+          let tables = null;
+          try { tables = extractJpegTables(ref); } catch (_) {}
+          if (!tables) return 'Couldn’t read tables from that photo. Pick a healthy JPEG from the same camera.';
+          const data = spliceJpegHeader(bytes, tables);
+          if (!data) return 'Couldn’t rebuild the header - no scan data could be located in the broken file.';
+          return { data, note: 'Rebuilt the damaged header using tables borrowed from “' + name + '” (' + (tables.width || '?') + ' × ' + (tables.height || '?') + ').' };
+        });
       return;
     }
     // No scan at all: only the header made it into this file (typical of a photo
@@ -361,30 +371,17 @@ async function renderPhotoRecovery(file: File, bytes: Uint8Array<ArrayBuffer>, d
   }
 
   // ---- carving (unrecognised blob / wrong extension / disk fragment) ----
-  const carved = (diag.carved && diag.carved.length) ? diag.carved : carveImages(bytes);
+  const carved = carveImages(bytes);
   out.appendChild(el('p', {}, 'Found ' + carved.length + ' embedded image' + (carved.length === 1 ? '' : 's') + ' in the data:'));
   // Bare thumbnails with their Analyse / Download actions overlaid on hover, each
   // decoding lazily as it scrolls into view - so the rest of the salvage report
   // never waits on them (carve-gallery.js).
-  const gallery = createCarveGallery();
-  gallery.grid.style.marginTop = '10px';
-  const MIME: Record<string, string> = { jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp' };
-  for (let k = 0; k < carved.length; k++) {
-    const c = carved[k];
-    let sub = bytes.subarray(c.start, c.end);
-    if (c.format === 'jpeg') {
-      const r = repairJpeg(sub); if (r.data) sub = r.data as Uint8Array<ArrayBuffer>;   // append EOI to a cut-off carve
-      sub = ensureJpegHuffman(sub) as Uint8Array<ArrayBuffer>;   // graft standard tables onto a tableless MJPEG frame
-    }
-    const cf = new File([sub], 'carved_' + (k + 1) + '.' + c.format, { type: MIME[c.format] || 'application/octet-stream' });
-    gallery.add({
-      file: cf, format: c.format, width: c.width, height: c.height, complete: c.complete,
-      onAnalyse: () => renderPhoto(cf, resultsEl, { salvaged: true, sourceFile: file }),
-    });
-  }
-  out.appendChild(gallery.grid);
+  out.appendChild(carveGrid(bytes, carved, (f) => renderPhoto(f, resultsEl, { salvaged: true, sourceFile: file })));
 }
 
+// Shown when the browser can't display the image: the banner above (or a caller-
+// supplied one), basic file info, and any EXIF/IPTC/XMP metadata exifr can still
+// read from the raw bytes.
 async function renderUndisplayableImage(file: File, ext: string, resultsEl: HTMLElement, bannerNode?: HTMLDivElement|undefined) {
   resultsEl.appendChild(bannerNode || undecodableImageBanner(ext));
   const info = el('div', { class: 'anr-card' });
@@ -601,14 +598,6 @@ export function pickOcrLanguage(opts: any = {}) {
 }
 
 // ---------- helpers ----------
-function gcd(a: number, b: number): number { return b ? gcd(b, a % b) : a; }
-
-function aspectRatio(w: number, h: number) {
-  if (!w || !h) return '-';
-  const d = gcd(w, h);
-  return `${w / d}:${h / d}  (${(w / h).toFixed(4)})`;
-}
-
 // Decode a blob to its pixel dimensions via a throwaway <img>. Used by the EXIF
 // thumbnail-proportion check; resolves null if the browser can't decode it.
 function decodeImageDims(blob: Blob|MediaSource): Promise<{ w: number; h: number } | null> {
@@ -671,6 +660,7 @@ const WHITE_BAL: Record<number, string> = { 0:'Auto',1:'Manual' };
 function fmtShutter(s: number|null) {
   if (s == null) return null;
   if (s >= 1) return s + ' s';
+  if (s >= 0.3) return +s.toFixed(1) + ' s';   // 0.8 s is not 1/1 s
   return '1/' + Math.round(1 / s) + ' s';
 }
 function fmtFNumber(n: string|number|null)    { return n != null ? 'f/' + (+n).toFixed(1) : null; }
@@ -886,11 +876,14 @@ function buildExifSections(exif: any) {
   if (exif.OffsetTime)       time.push(['UTC offset', exif.OffsetTime]);
   if (time.length) sections.push({ title: 'Date / time', rows: time });
 
+  // exifr gives these tags as words ('Rotate 90 CW', 'cm'); a value that came only
+  // from XMP can still be the raw number.
   const image = [];
-  if (exif.Orientation != null) image.push(['Orientation', (ORIENTATIONS[exif.Orientation] || exif.Orientation) + '  (' + exif.Orientation + ')']);
+  const perCm = exif.ResolutionUnit === 3 || exif.ResolutionUnit === 'cm';
+  if (exif.Orientation != null) image.push(['Orientation', ORIENTATIONS[exif.Orientation] ? ORIENTATIONS[exif.Orientation] + '  (' + exif.Orientation + ')' : exif.Orientation]);
   if (exif.ColorSpace)          image.push(['Colour space', exif.ColorSpace === 1 ? 'sRGB' : (exif.ColorSpace === 2 ? 'Adobe RGB' : exif.ColorSpace), 'The range of colours the image is meant to be shown in. sRGB is the standard for screens and the web; Adobe RGB covers more colours, mainly for print work.']);
-  if (exif.XResolution)         image.push(['X resolution', exif.XResolution + ' ' + (exif.ResolutionUnit === 3 ? 'dpcm' : 'dpi'), 'The intended print density - dots per inch (dpi) or per centimetre (dpcm). It only affects printed size, not how many pixels the image has or how it looks on screen.']);
-  if (exif.YResolution)         image.push(['Y resolution', exif.YResolution + ' ' + (exif.ResolutionUnit === 3 ? 'dpcm' : 'dpi'), 'The intended print density - dots per inch (dpi) or per centimetre (dpcm). It only affects printed size, not how many pixels the image has or how it looks on screen.']);
+  if (exif.XResolution)         image.push(['X resolution', exif.XResolution + ' ' + (perCm ? 'dpcm' : 'dpi'), 'The intended print density - dots per inch (dpi) or per centimetre (dpcm). It only affects printed size, not how many pixels the image has or how it looks on screen.']);
+  if (exif.YResolution)         image.push(['Y resolution', exif.YResolution + ' ' + (perCm ? 'dpcm' : 'dpi'), 'The intended print density - dots per inch (dpi) or per centimetre (dpcm). It only affects printed size, not how many pixels the image has or how it looks on screen.']);
   if (image.length) sections.push({ title: 'Image', rows: image });
 
   // Privacy - the identifying details carried in the metadata (GPS, serials,
@@ -1261,7 +1254,7 @@ function evDescriptor(ev: number) {
   if (ev >= 2) return 'dark indoors';
   return 'night / very low light';
 }
-function opticsRows(exif: any, meanLuma: number|null) {
+function opticsRows(exif: any, meanLuma: number) {
   if (!exif) return [];
   const num = (v: any) => { const n = (typeof v === 'object' && v !== null) ? NaN : parseFloat(v); return isFinite(n) ? n : NaN; };
   const rows = [];
@@ -1293,39 +1286,15 @@ function opticsRows(exif: any, meanLuma: number|null) {
     if (iso > 0) ev -= Math.log2(iso / 100);
     const evR = Math.round(ev);
     rows.push(['Exposure value (ISO 100)', 'EV ' + evR + ' - ' + evDescriptor(evR), 'A single number summing up how much light the exposure settings let in, with a plain-language guess at the scene brightness. Lower numbers mean darker conditions.']);
-    const flash = exif.Flash && (typeof exif.Flash === 'object' ? exif.Flash.fired : (num(exif.Flash) & 1));
-    if (!flash && meanLuma != null) {
+    // exifr words every fired value as 'Flash fired…' or 'Strobe return light…'.
+    const flash = exif.Flash && (typeof exif.Flash === 'object' ? exif.Flash.fired
+      : /\bfired\b|^strobe/i.test(exif.Flash) || (num(exif.Flash) & 1));
+    if (!flash) {
       if (evR <= 5 && meanLuma > 150) rows.push(['⚠ Note', 'The frame is brighter than these low-light settings imply']);
       else if (evR >= 14 && meanLuma < 60) rows.push(['⚠ Note', 'The frame is darker than these bright-light settings imply']);
     }
   }
   return rows;
-}
-
-// A collapsible <details> panel for the Advanced card. Pass `help` to add a [?]
-// info button to the summary (its panel shows inside the body when the panel is
-// open, matching the LSB panel). Returns { det, body }; callers fill body and
-// append det.
-// One part of the Advanced card. The card itself is the single dropdown now, so a
-// part is a FLAT labelled block (an .anr-readout-section-style sub-heading with its
-// content below), not a disclosure of its own. Returns the same { det, body } shape
-// the call sites already use - `det` is simply a plain div rather than a <details>.
-function advPanel(title: ElChild | ElChild[], help: string) {
-  const det = el('div', { class: 'anr-adv-part' });
-  const head = el('div', { class: 'anr-adv-parthead' }, title);
-  let panel = null;
-  if (help) {
-    head.appendChild(document.createTextNode(' '));
-    const btn = el('button', { type: 'button', class: 'anr-info-btn', title: 'Info' }, '[?]');
-    panel = el('div', { class: 'anr-info-panel is-hidden', html: help });
-    wireInfoToggle(btn, panel);
-    head.appendChild(btn);
-  }
-  det.appendChild(head);
-  const body = el('div');
-  if (panel) body.appendChild(panel);
-  det.appendChild(body);
-  return { det, body };
 }
 
 // Like h3help, but for a `.anr-readout-section` sub-heading: returns
@@ -1340,7 +1309,6 @@ function sectionHelp(title: string, helpHtml: string) {
   return [wrap, panel];
 }
 
-// Personally-identifying / sensitive metadata fields, for the privacy report.
 // Coerce an EXIF/XMP value that may arrive as an object (XMP language
 // alternatives like {'x-default': ...}, an exifr {value: ...} wrapper) or an
 // array into readable text, instead of the "[object Object]" a bare String()
@@ -1358,6 +1326,7 @@ function exifText(v: any): string {
   return String(v);
 }
 
+// Personally-identifying / sensitive metadata fields, for the privacy report.
 function privacyRows(exif: any) {
   if (!exif) return [];
   const rows: [string, string][] = [];
@@ -1458,16 +1427,18 @@ function detectFocusRegion(imgData: ImageData, gridSize: number) {
 // ---------- color statistics ----------
 function computeColorStats(imgData: ImageData) {
   const d = imgData.data, total = imgData.width * imgData.height;
-  let rSum = 0, gSum = 0, bSum = 0, shadows = 0, midtones = 0, highlights = 0;
+  let rSum = 0, gSum = 0, bSum = 0, lumSum = 0, shadows = 0, midtones = 0, highlights = 0;
   for (let i = 0; i < d.length; i += 4) {
     rSum += d[i]; gSum += d[i + 1]; bSum += d[i + 2];
     const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    lumSum += lum;
     if (lum < 64) shadows++;
     else if (lum < 192) midtones++;
     else highlights++;
   }
   return {
     avgR: Math.round(rSum / total), avgG: Math.round(gSum / total), avgB: Math.round(bSum / total),
+    meanLuma: lumSum / total,
     shadows: ((shadows / total) * 100).toFixed(1),
     midtones: ((midtones / total) * 100).toFixed(1),
     highlights: ((highlights / total) * 100).toFixed(1)
@@ -1475,6 +1446,8 @@ function computeColorStats(imgData: ImageData) {
 }
 
 // ---------- perceptual hash (pHash) ----------
+// Hashes the original, not smallCopy(): /compare marks two pHash values as equal or
+// different, and only one of a photo and its thumbnail would go through the copy.
 function computePHash(img: Drawable) {
   const S = 32;
   const cv = document.createElement('canvas');
@@ -1516,7 +1489,7 @@ async function detectQrCode(img: Drawable) {
   const w = Math.round(img.naturalWidth * scale), h = Math.round(img.naturalHeight * scale);
   const cv = document.createElement('canvas');
   cv.width = w; cv.height = h;
-  cv.getContext('2d')!.drawImage(img, 0, 0, w, h);
+  cv.getContext('2d')!.drawImage(smallCopy(img), 0, 0, w, h);
   return window.jsQR(cv.getContext('2d')!.getImageData(0, 0, w, h).data, w, h);
 }
 
@@ -1559,7 +1532,7 @@ function getPixelData(img: Drawable) {
   const cv = document.createElement('canvas');
   cv.width = w; cv.height = h;
   const c = cv.getContext('2d', { willReadFrequently: true })!;
-  c.drawImage(img, 0, 0, w, h);
+  c.drawImage(img, 0, 0, w, h);   // the original, not smallCopy(): the sharpness scale was set on this
   return c.getImageData(0, 0, w, h);
 }
 
@@ -1730,25 +1703,15 @@ function makeOcrCard(file: File, img: Drawable) {
   const runBtn = el('button', { type: 'button', class: 'anr-btn' }, 'Extract text');
   detContent.appendChild(el('div', { class: 'anr-btn-row' }, [runBtn]));
 
-  const progressWrap  = el('div', { class: 'anr-progress', style: 'display:none' });
-  const progressBar   = el('div', { class: 'anr-progress-bar' }, '[                    ]');
-  const progressLabel = el('div', { class: 'anr-progress-label' }, '');
-  progressWrap.appendChild(progressBar);
-  progressWrap.appendChild(progressLabel);
+  const { bar: progressBar, label: progressLabel, wrap: progressWrap } = progressBlock('', true);
   detContent.appendChild(progressWrap);
-
-  function setBar(frac: number) {
-    const ch = parseFloat(getComputedStyle(progressBar).fontSize) * 0.6 || 8;
-    const total = Math.max(10, Math.floor((progressBar.parentElement!.clientWidth - ch * 2) / ch));
-    const filled = Math.round(Math.max(0, Math.min(1, frac)) * total);
-    progressBar.innerHTML = '[<span class="anr-bar-fill">' + '/'.repeat(filled) + '</span>' + ' '.repeat(total - filled) + ']';
-  }
 
   const out = el('pre', { class: 'anr-ocr-text' });
   detContent.appendChild(out);
 
   let busy = false;
   let activeWorker: any = null;
+  let runId = 0;   // stop() moves it on, so a run still loading its worker sees it is over
 
   async function run() {
     if (busy) return;
@@ -1756,33 +1719,36 @@ function makeOcrCard(file: File, img: Drawable) {
     const lang = await pickOcrLanguage({ title: 'OCR language' });
     if (!lang) return;
     busy = true;
+    const id = ++runId;
     runBtn.textContent = 'Stop';
     out.textContent = '';
     progressWrap.style.display = '';
-    setBar(0);
+    progressBar.set(0);
     progressLabel.textContent = 'starting…';
 
     const setProgress = (m: any) => {
-      if (m && m.progress != null) {
+      if (id === runId && m && m.progress != null) {
         const status = m.status || 'working';
         const isRecognising = status === 'recognizing text';
-        setBar(isRecognising ? m.progress : 0);
+        progressBar.set(isRecognising ? m.progress : 0);
         progressLabel.textContent = status + '  ' + (m.progress * 100).toFixed(0) + '%';
       }
     };
 
     try {
       const T = await ensureTesseract();
-      activeWorker = await T.createWorker(lang, undefined, {
+      const worker = await T.createWorker(lang, undefined, {
         logger: setProgress,
         workerPath: 'assets/vendor/tesseract/worker.min.js',
         langPath: ocrLangPath(lang),
         corePath: 'assets/vendor/tesseract'
       });
+      if (id !== runId) { worker.terminate(); return; }
+      activeWorker = worker;
       progressLabel.textContent = 'Recognising…';
-      const r = await activeWorker.recognize(ocrInputFor());
-      await activeWorker.terminate();
-      activeWorker = null;
+      const r = await worker.recognize(ocrInputFor());
+      if (id !== runId) return;
+      await worker.terminate();
       const MIN_CONF = 60;
       const MIN_WORD_LEN = 2;
       const words = (r.data && r.data.words) || [];
@@ -1798,29 +1764,29 @@ function makeOcrCard(file: File, img: Drawable) {
         }
         out.textContent = Object.values(lines).map(ws => ws.join(' ')).join('\n');
       }
-      setBar(1);
+      progressBar.set(1);
       progressLabel.textContent = good.length ? 'done' : 'no text found';
     } catch (e) {
-      if (!busy) {
-        out.textContent = '';
-        progressLabel.textContent = 'stopped';
-      } else {
-        out.textContent = '[OCR failed: ' + (e && e.message ? e.message : e) + ']';
-        progressLabel.textContent = 'failed';
-      }
+      if (id !== runId) return;
+      out.textContent = '[OCR failed: ' + (e && e.message ? e.message : e) + ']';
+      progressLabel.textContent = 'failed';
     } finally {
-      busy = false;
-      activeWorker = null;
-      runBtn.textContent = 'Extract text';
+      if (id === runId) finish();
     }
   }
 
-  function stop() {
+  function finish() {
     busy = false;
-    if (activeWorker) {
-      try { activeWorker.terminate(); } catch (_) {}
-      activeWorker = null;
-    }
+    activeWorker = null;
+    runBtn.textContent = 'Extract text';
+  }
+
+  function stop() {
+    runId++;
+    if (activeWorker) { try { activeWorker.terminate(); } catch (_) {} }
+    out.textContent = '';
+    progressLabel.textContent = 'stopped';
+    finish();
   }
 
   runBtn.addEventListener('click', () => {
@@ -1856,6 +1822,7 @@ function renderLsbPlanes(img: Drawable, container: HTMLDivElement) {
   const srcCv = document.createElement('canvas');
   srcCv.width = w; srcCv.height = h;
   const srcCtx = srcCv.getContext('2d', { willReadFrequently: true })!;
+  srcCtx.imageSmoothingEnabled = false;   // sample real pixels: a blend has no low bits of its own
   srcCtx.drawImage(img, 0, 0, w, h);
   const srcData = srcCtx.getImageData(0, 0, w, h).data;
 
@@ -2673,7 +2640,9 @@ function parseJpegContainer(bytes: Uint8Array) {
   return rows.length ? { rows, text: [] } : null;
 }
 
-function parseGifContainer(bytes: Uint8Array) {
+// `whole` is false when only the head of the file was read: the frames counted in it
+// are then not the file's, so those rows are left to the Frames card.
+function parseGifContainer(bytes: Uint8Array, whole: boolean) {
   const rows = [];
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const w = dv.getUint16(6, true), h = dv.getUint16(8, true);
@@ -2710,14 +2679,14 @@ function parseGifContainer(bytes: Uint8Array) {
     } else { pos++; }
   }
   if (frameCount > 1) {
-    rows.push(['Animation', frameCount + ' frames']);
-    if (totalDelay) rows.push(['Total duration', (totalDelay / 100).toFixed(2) + ' s']);
+    if (whole) rows.push(['Animation', frameCount + ' frames']);
+    if (whole && totalDelay) rows.push(['Total duration', (totalDelay / 100).toFixed(2) + ' s']);
     if (loop != null) rows.push(['Loop count', loop === 0 ? 'infinite' : String(loop)]);
   }
   return { rows, text: [] };
 }
 
-function parseWebpContainer(bytes: Uint8Array) {
+function parseWebpContainer(bytes: Uint8Array, whole: boolean) {
   const rows = [];
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const fourcc = ascii(bytes, 12, 4);
@@ -2750,7 +2719,7 @@ function parseWebpContainer(bytes: Uint8Array) {
         else if (cc === 'ANMF') frames++;
         pos += 8 + sz + (sz & 1);
       }
-      if (frames) rows.push(['Animation', frames + ' frames']);
+      if (whole && frames) rows.push(['Animation', frames + ' frames']);
       if (loop != null) rows.push(['Loop count', loop === 0 ? 'infinite' : String(loop)]);
     }
   } else {
@@ -2793,9 +2762,9 @@ async function peekImageContainer(file: File) {
   } else if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) {
     parsed = parseJpegContainer(bytes);
   } else if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
-    parsed = parseGifContainer(bytes);
+    parsed = parseGifContainer(bytes, file.size <= SLICE);
   } else if (ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 4) === 'WEBP') {
-    parsed = parseWebpContainer(bytes);
+    parsed = parseWebpContainer(bytes, file.size <= SLICE);
   } else if (bytes[0] === 0x42 && bytes[1] === 0x4D) {
     parsed = parseBmpContainer(bytes);
   }
@@ -3172,6 +3141,7 @@ function buildReverseAnimationCard(file: File, source: any, resultsEl: HTMLEleme
   btn.addEventListener('click', () => {
     btn.disabled = true;
     btn.textContent = 'Reversing…';
+    out.innerHTML = '';   // a failed attempt leaves its frame viewer behind
     // Defer so the button repaints before the reverse view + GIF encode.
     setTimeout(async () => {
       try {
@@ -3275,6 +3245,9 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
   // preview, so it skips the "report the RAW's recorded size" and "offer full
   // decode" steps that only make sense for a preview.
   let fullDecode = opts.rawMode === 'demosaic';
+  let fromPreview = false;   // convertedFile is a JPEG the RAW had embedded, not a decode
+  const sensor = { w: 0, h: 0 };   // the size libraw decoded, before any sampling down
+  const onSize = (w: number, h: number) => { sensor.w = w; sensor.h = h; };
   try {
     imgInfo = await loadImageFromFile(file);
   } catch (e) {
@@ -3312,7 +3285,7 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
         // photo rather than the embedded preview. Triggered by the button under
         // the preview.
         try {
-          convertedFile = await demosaicRaw(file, resultsEl);
+          convertedFile = await demosaicRaw(file, resultsEl, onSize);
           imgInfo = await loadImageFromFile(convertedFile);
         } catch (eD) {
           if (renderSignal.aborted) return;
@@ -3331,6 +3304,7 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
           try {
             convertedFile = await extractX3fPreview(file);
             imgInfo = await loadImageFromFile(convertedFile);
+            fromPreview = true;
           } catch (_) { /* fall through to the generic RAW chain */ }
           if (renderSignal.aborted) return;
         }
@@ -3344,6 +3318,7 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
           try {
             convertedFile = await extractRawPreview(file);
             imgInfo = await loadImageFromFile(convertedFile);
+            fromPreview = true;
           } catch (e3) {
             if (renderSignal.aborted) return;
             // No embedded preview either. Reconstruct from the sensor data with
@@ -3353,7 +3328,7 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
             resultsEl.innerHTML = '';
             resultsEl.appendChild(el('div', { class: 'anr-info' }, 'No preview found - decoding sensor data…'));
             try {
-              convertedFile = await demosaicRaw(file, resultsEl);
+              convertedFile = await demosaicRaw(file, resultsEl, onSize);
               imgInfo = await loadImageFromFile(convertedFile);
               fullDecode = true;
             } catch (eD) {
@@ -3395,7 +3370,7 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
       const canSalvage = salvageDiag && !salvageDiag.healthy &&
         (salvageDiag.format === 'jpeg' || salvageDiag.format === 'png' ||
           salvageDiag.format === 'avif' || salvageDiag.format === 'heif' ||
-          (!salvageDiag.format && salvageDiag.carved && salvageDiag.carved.length));
+          (!salvageDiag.format && salvageDiag.hasCarves));
       // The browser may refuse a JPEG that structurally looks healthy (so diagnoseImage
       // sees no defect) yet desyncs into garbage partway. The tolerant decoder catches
       // that from the bytes; if it flags corruption, salvage it rather than dropping to
@@ -3452,7 +3427,7 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
         // metadata still readable from the bytes - not a bare error.
         await renderUndisplayableImage(file, ext, resultsEl);
       }
-      return;
+      if (!imgInfo) return;   // only the JPEG XL branch above gets a picture
     }
   }
   const { img, url } = imgInfo;
@@ -3510,7 +3485,7 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
   // (translated by exifr to ExifImageWidth/Height), falling back to the TIFF
   // ImageWidth/Length - not from the preview's pixel count. Per-pixel analysis
   // (sharpness, histogram, focus, colours) still runs on the preview pixels.
-  let dimW = img.naturalWidth, dimH = img.naturalHeight, dimsFromMeta = false;
+  let dimW = img.naturalWidth, dimH = img.naturalHeight;
   if (RAW_EXTS.has(fileExt(file.name)) && exif && !fullDecode) {
     const ew = exif.ExifImageWidth || exif.ImageWidth || 0;
     const eh = exif.ExifImageHeight || exif.ImageHeight || 0;
@@ -3522,10 +3497,10 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
       if ((dimW > dimH) !== (img.naturalWidth > img.naturalHeight) && img.naturalWidth !== img.naturalHeight) {
         const t = dimW; dimW = dimH; dimH = t;
       }
-      dimsFromMeta = true;
     }
   }
-  if (tiffPrev) { dimW = tiffPrev.width; dimH = tiffPrev.height; dimsFromMeta = true; }
+  if (tiffPrev) { dimW = tiffPrev.width; dimH = tiffPrev.height; }
+  if (sensor.w) { dimW = sensor.w; dimH = sensor.h; }
 
   const pixData = getPixelData(img);
   const hist = computeHistogram(pixData);
@@ -3583,9 +3558,9 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
   if (previewSlot) {
     previewSlot.innerHTML = '';
     const thumb = el('div', { class: 'section-meta-preview' });
-    const thumbImg = el('img', { src: url, alt: file.name, title: 'Click to enlarge', tabindex: '0', role: 'button' });
+    const thumbImg = el('img', { src: url, alt: file.name, title: 'Click to enlarge' });
     const lightboxCaption = `${dimW} × ${dimH}  ·  ${fmtBytes(file.size)}  ·  ${file.name}`;
-    thumbImg.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); thumbImg.click(); } });
+    keyOpen(thumbImg);
     thumbImg.addEventListener('click', () => {
       const fpPctX = (focus.focusX / pixData.width * 100).toFixed(2);
       const fpPctY = (focus.focusY / pixData.height * 100).toFixed(2);
@@ -3782,9 +3757,8 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
   }
   if (convertedFile) {
     const ext = fileExt(file.name).toUpperCase();
-    const isPreview = convertedFile!.name.includes('_preview');
-    const convLabel = isPreview ? 'embedded preview'
-      : tiffPrev && tiffPrev.scale > 1 ? 'reduced to ' + img.naturalWidth + ' × ' + img.naturalHeight
+    const convLabel = fromPreview ? 'embedded preview'
+      : (tiffPrev || sensor.w) && dimW > img.naturalWidth ? 'reduced to ' + img.naturalWidth + ' × ' + img.naturalHeight
       : 'full resolution';
     tbl.appendChild(rowHelp('Converted', ext + ' → JPEG (' + convLabel + ')',
       'The original format cannot be shown directly, so your browser converted a copy to JPEG on your device for previewing and analysis here. The original file is left untouched.'));
@@ -3896,14 +3870,7 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
     try { const sc = readShutterCount(await file.arrayBuffer(), sMake); if (sc) exif.ShutterCount = sc; } catch (_) {}
   }
   if (renderSignal.aborted) return;
-  // Mean luminance of the decoded pixels, feeding the optics EV-vs-brightness note.
-  let meanLuma = null;
-  try {
-    const pd = pixData.data; let sum = 0, cnt = 0;
-    for (let i = 0; i < pd.length; i += 16) { sum += 0.299 * pd[i] + 0.587 * pd[i + 1] + 0.114 * pd[i + 2]; cnt++; }
-    if (cnt) meanLuma = sum / cnt;
-  } catch (_) {}
-  const optRows = opticsRows(exif, meanLuma);
+  const optRows = opticsRows(exif, colorStats.meanLuma);
   const sections = buildExifSections(exif);
   if (sections.length || optRows.length) {
     const exifCard = el('div', { class: 'anr-card' });
@@ -3938,7 +3905,7 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
   if (full) {
     const c2paManifests = await readC2pa(file).catch(() => null);
     try {
-      const c2paCard = await buildC2paCard(file, c2paManifests as any[]|undefined);
+      const c2paCard = buildC2paCard(c2paManifests);
       if (c2paCard && !renderSignal.aborted) resultsEl.appendChild(c2paCard);
     } catch (_) { /* no C2PA / unparsable - show nothing */ }
 
@@ -4024,8 +3991,8 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
   }
 
   // ---- Forensics panel (JPEG only) ----
-  // The JPEG/pixel tamper tools, built as a collapsible panel and stashed in
-  // `advForensics` so it can be dropped into the shared "Advanced" card lower down
+  // The JPEG/pixel tamper tools, built here and stashed in `advForensics` so they
+  // can be dropped into the shared "Advanced" card lower down
   // (next to LSB analysis). Runs only for a genuinely-dropped JPEG (not a preview
   // transcoded from HEIC/RAW - re-encoding an already-transcoded frame would say
   // nothing about the original). Stacked sub-sections, like the Metadata card.
@@ -4115,10 +4082,9 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
         });
       ghosts.forEach((g, gi) => {
         const url = urls[gi];
-        const im = el('img', { src: url, alt: 'ghost ' + g.quality, loading: 'lazy', tabindex: '0', role: 'button',
-          style: 'width:100%; height:auto; display:block; border:var(--bd-hairline); cursor:zoom-in;' });
+        const im = keyOpen(el('img', { src: url, alt: 'ghost ' + g.quality, loading: 'lazy',
+          style: 'width:100%; height:auto; display:block; border:var(--bd-hairline); cursor:zoom-in;' }));
         im.addEventListener('click', () => openGhost(gi));
-        im.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openGhost(gi); } });
         ghostGrid.appendChild(el('div', {}, [im,
           el('p', { class: 'anr-hint', style: 'margin:4px 0 0; text-align:center;' }, g.quality + '%')]));
       });
@@ -4232,7 +4198,7 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
   if (full) {
     const isRaw = RAW_EXTS.has(fileExt(file.name));
     try {
-      const jpegs = await extractRawJpegs(file);
+      const jpegs = file.size <= WALL_PARSE ? await extractRawJpegs(file) : [];   // it reads the file whole
       if (jpegs.length && !renderSignal.aborted) {
         const baseName = (file.name || 'image').replace(/\.[^/.]+$/, '');
         const items = jpegs.map((j, i) => ({
@@ -4307,11 +4273,11 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
 
   // ---- Advanced (forensic + technical panels, collapsed) ----
   // One card holding the heavier/technical views, sitting where LSB analysis used
-  // to: the JPEG Forensics panel (built earlier - ELA, quantization fingerprint,
-  // JPEG ghosts; JPEG only) and LSB / bit-plane analysis. Each panel is a <details>
-  // collapsed by default, so the card stays compact until a tool is opened.
+  // to: the JPEG Forensics part (built earlier - ELA, quantization fingerprint,
+  // JPEG ghosts; JPEG only) and LSB / bit-plane analysis.
   const advCard = el('div', { class: 'anr-card anr-adv anr-collapsible is-collapsed' });
-  advCard.appendChild(el('h3', {}, 'Advanced'));
+  const advH3 = el('h3', {}, 'Advanced');
+  advCard.appendChild(advH3);
   advCard.appendChild(el('p', { class: 'anr-hint', style: 'margin:0 0 4px;' },
     'More detailed forensic and technical views.'));
 
@@ -4330,10 +4296,10 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
       const xh = parseXmpHistory(advBytes);
       const digest = checkIptcDigest(advBytes);
       const hasHistory = xh && (xh.history.length || xh.creatorTool || xh.documentId || xh.instanceId);
-      if (hasHistory || (digest && digest.hasDigest)) {
+      if (hasHistory || digest) {
         const { det, body } = advPanel('Edit history',
           'Traces that editing software left behind in this file. The XMP history is a log written by Lightroom, Photoshop and similar tools; the IPTC digest check tests whether the caption and keyword details were changed after Photoshop last saved the file.');
-        if (digest && digest.hasDigest) {
+        if (digest) {
           const dt = el('table', { class: 'anr-readout' });
           dt.appendChild(rowHelp('IPTC digest',
             digest.match ? 'Matches - metadata intact since Photoshop wrote it'
@@ -4366,27 +4332,13 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
     } catch (_) { /* edit-history parsing failed - skip this panel */ }
   }
 
-  // -- Forensics (JPEG only) - closed by default --
+  // -- Forensics (JPEG only) --
   if (advForensics) advCard.appendChild(advForensics);
 
-  // -- LSB / bit-plane analysis panel (closed by default) --
-  const lsbDet = el('div', { class: 'anr-adv-part' });
-  const lsbHelp = el('div', { class: 'anr-info-panel is-hidden', html: 'Every pixel’s colour is stored as bits (ones and zeros). Bit-plane analysis pulls out a single bit from each colour channel (red, green, blue) and shows it as a black-and-white image. In an ordinary photo the lowest bits look like random speckle; clear patterns, text or shapes there can point to a hidden message (steganography) or heavy editing. A chi-square test also estimates how likely it is that data has been tucked into the least-significant bits, and you can flick through all eight bit planes (0 = the least-significant bit, up to 7 = the most-significant). Click a preview to open it at full resolution.' });
-  const lsbTitle = el('div', { class: 'anr-adv-parthead' });
-  lsbTitle.appendChild(document.createTextNode('LSB Analysis '));
-  const lsbInfoBtn = el('button', { type: 'button', class: 'anr-info-btn', title: 'Info' }, '[?]');
-  wireInfoToggle(lsbInfoBtn, lsbHelp);
-  lsbTitle.appendChild(lsbInfoBtn);
-  lsbDet.appendChild(lsbTitle);
-  const lsbContent = el('div');
-  lsbContent.appendChild(lsbHelp);
-  // Build the planes lazily the first time the panel is expanded, exactly like the
-  // ELA panel above. This used to run on every photo load even though the panel is
-  // closed by default - a chi-square pass over a 1024px raster plus three
-  // per-pixel plane loops, right at the end of the render, which is what made the
-  // page lock up just as the analysis appeared to finish.
-  const lsbStage = el('div');
-  lsbContent.appendChild(lsbStage);
+  // -- LSB / bit-plane analysis --
+  const { det: lsbDet, body: lsbStage } = advPanel('LSB Analysis', 'Every pixel’s colour is stored as bits (ones and zeros). Bit-plane analysis pulls out a single bit from each colour channel (red, green, blue) and shows it as a black-and-white image. In an ordinary photo the lowest bits look like random speckle; clear patterns, text or shapes there can point to a hidden message (steganography) or heavy editing. A chi-square test also estimates how likely it is that data has been tucked into the least-significant bits, and you can flick through all eight bit planes (0 = the least-significant bit, up to 7 = the most-significant). Click a preview to open it at full resolution.');
+  // A chi-square pass over a 1024px raster plus three per-pixel plane loops: run on
+  // load, they locked the page up just as the analysis appeared to finish.
   advLazy.push(() => {
     const busy = inlineLoader('Analysing bit planes…');
     lsbStage.appendChild(busy);
@@ -4398,7 +4350,6 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
       try { renderLsbPlanes(img, lsbStage); } finally { busy.remove(); }
     });
   });
-  lsbDet.appendChild(lsbContent);
   advCard.appendChild(lsbDet);
 
   const raw = buildRawDump(exif);
@@ -4417,36 +4368,14 @@ export async function renderPhoto(file: File, resultsEl: HTMLElement, opts: any 
   // delegated toggle in app.js flips .is-collapsed on the document listener, which
   // runs AFTER this target-phase one - so read the resulting state on the next tick
   // rather than guessing it here.
-  if (advLazy.length) {
-    const advH3 = advCard.querySelector(':scope > h3');
-    if (advH3) advH3.addEventListener('click', () => {
-      setTimeout(() => {
-        if (advCard.classList.contains('is-collapsed') || advCard._advLazyRan) return;
-        advCard._advLazyRan = true;
-        for (const fn of advLazy) { try { fn(); } catch (_) {} }
-      }, 0);
-    });
-  }
+  advH3.addEventListener('click', () => {
+    setTimeout(() => {
+      if (advCard.classList.contains('is-collapsed') || advCard._advLazyRan) return;
+      advCard._advLazyRan = true;
+      for (const fn of advLazy) { try { fn(); } catch (_) {} }
+    }, 0);
+  });
 
   // Advanced sits last, below every other card.
   resultsEl.appendChild(advCard);
-}
-
-// ---------- setup ----------
-export function initPhoto({ dropEl, inputEl, resultsEl, onFile }: { dropEl: HTMLElement; inputEl: HTMLInputElement; resultsEl: HTMLElement; onFile?: (f: File) => void }) {
-  const handle = onFile || ((file: File) => renderPhoto(file, resultsEl));
-  inputEl.addEventListener('change', (e) => {
-    const t = e.target as HTMLInputElement;
-    const file = t.files && t.files[0];
-    if (file) handle(file);
-    inputEl.value = '';
-  });
-  // Visual highlight only; the actual drop is handled at the window level
-  // so it can dispatch the file to the right module based on its type.
-  ['dragenter', 'dragover'].forEach((ev) =>
-    dropEl.addEventListener(ev, () => dropEl.classList.add('is-dragover'))
-  );
-  ['dragleave', 'drop'].forEach((ev) =>
-    dropEl.addEventListener(ev, () => dropEl.classList.remove('is-dragover'))
-  );
 }

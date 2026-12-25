@@ -19,7 +19,9 @@ sections. **Privacy** reports the identifying metadata the file carries
 Description (IPTC/XMP) block and used to live in the Advanced card.
 Stripping it is the **Remove metadata** control on the same card
 (`scrub.js`), which losslessly rebuilds the file with its metadata segments
-removed - pixels and colour profile untouched.
+removed - pixels and colour profile untouched. The one EXIF value kept is the
+rotation (Orientation), and only when the picture needs it to display the right
+way up.
 
 **How to reach it.** Drop any recognised photo extension (JPEG, PNG, HEIC,
 RAW, etc.) - the metadata table appears automatically in the analysis.

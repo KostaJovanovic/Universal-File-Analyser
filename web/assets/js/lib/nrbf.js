@@ -8,9 +8,10 @@
    decoded to native values (Int64/UInt64 to Number when exact else string,
    DateTime/TimeSpan to readable strings).
 
-   Returns { ok, root, rootClass, classes, objectCount } or { ok:false, error }.
+   Returns { ok, root, rootClass } or { ok:false, error }.
    Everything is bounds-checked and capped so a malformed or hostile stream fails
    to null rather than hanging or exhausting memory. Pure - no DOM, no globals. */
+import { utf8 } from '../core/binutil.js';
 import { NRBF_ELEMENT_MAX } from '../core/limits.js';
 // RecordTypeEnum
 const REC = {
@@ -68,19 +69,6 @@ function bigToNum(v) {
         return Number(v);
     return v.toString();
 }
-let _dec = null;
-function utf8(bytes) {
-    try {
-        (_dec = _dec || new TextDecoder('utf-8'));
-        return _dec.decode(bytes);
-    }
-    catch (_) {
-        let s = '';
-        for (let i = 0; i < bytes.length; i++)
-            s += String.fromCharCode(bytes[i]);
-        return s;
-    }
-}
 // .NET DateTime: 62-bit tick count (100 ns since 0001-01-01) + 2-bit kind.
 function decodeDateTime(dv, p) {
     const raw = dv.getBigUint64(p, true);
@@ -91,20 +79,18 @@ function decodeDateTime(dv, p) {
     const d = new Date(ms);
     return isNaN(d.getTime()) ? ticks.toString() + ' ticks' : d.toISOString();
 }
-export function parseNrbf(bytes) {
+export function parseNrbf(input) {
     try {
-        const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
         const r = new Reader(input);
         if (r.u8() !== REC.Header)
             return { ok: false, error: 'not a .NET BinaryFormatter stream' };
         const rootId = r.i32();
-        r.i32(); // headerId (-1)
-        const major = r.i32(), minor = r.i32();
+        r.i32();
+        r.i32();
+        r.i32(); // headerId (-1), major and minor version
         const objects = new Map(); // objectId -> value (object/array/string)
         const classMeta = new Map(); // objectId -> { name, members:[{name,bt,ai}] }
-        const libraries = new Map(); // libraryId -> name
         const pendingRefs = []; // {set(val)} closures to resolve after the pass
-        const classNames = [];
         let count = 0;
         // Every value materialised - objects, array slots, and each null of a
         // compact null run - is spent from one budget for the whole stream, so a
@@ -216,8 +202,6 @@ export function parseNrbf(bytes) {
             const members = memberNames.map((mn, i) => ({ name: mn, bt: typed[i].bt, ai: typed[i].ai }));
             const meta = { name, members };
             classMeta.set(id, meta);
-            if (classNames.indexOf(name) < 0)
-                classNames.push(name);
             return readClassValues(meta, id);
         }
         // Fill an already-registered array in place (so reference placeholders are
@@ -298,8 +282,8 @@ export function parseNrbf(bytes) {
                     return null;
                 }
                 case REC.BinaryLibrary: {
-                    const libId = r.i32();
-                    libraries.set(libId, r.str());
+                    r.i32();
+                    r.str(); // library id and name
                     return readRecord(); // a library record always precedes a real one
                 }
                 case REC.ArraySinglePrimitive: {
@@ -347,10 +331,16 @@ export function parseNrbf(bytes) {
                         total *= l;
                     if (total < 0 || total > MAX_ARRAY)
                         throw new Error('absurd array size');
-                    // bt === 0 is BinaryType.Primitive, and readAdditional() returns the
-                    // primitive type code for exactly that case - the object/class shapes
-                    // only come back for the other binary types.
-                    return fillArray(register(id, []), total, () => (bt === 0 ? readPrimitive(ai) : readRecord()));
+                    // Primitives (bt 0, ai = the type code) are bare values with no record
+                    // byte in front, so fillArray's test for null records must not see them.
+                    if (bt === 0) {
+                        spend(total);
+                        const arr = register(id, []);
+                        for (let i = 0; i < total; i++)
+                            arr.push(readPrimitive(ai));
+                        return arr;
+                    }
+                    return fillArray(register(id, []), total, () => readRecord());
                 }
                 case REC.MessageEnd: return undefined;
                 default: throw new Error('unsupported NRBF record type ' + t);
@@ -366,23 +356,18 @@ export function parseNrbf(bytes) {
             if (r.p === before)
                 break;
         }
-        // Resolve object references now that every id is known (guard against cycles).
+        // Resolve object references now that every id is known. The graph may contain cycles.
         for (const ref of pendingRefs) {
             const target = objects.get(ref.id);
             if (target !== undefined)
                 ref.set(target);
         }
-        // Replace any remaining inline {__ref} placeholders on the root tree.
         const root = objects.get(rootId) !== undefined ? objects.get(rootId) : topRoot;
         const rootMeta = classMeta.get(rootId);
         return {
             ok: true,
-            version: major + '.' + minor,
             root,
             rootClass: rootMeta ? rootMeta.name : null,
-            classes: classNames,
-            libraries: [...libraries.values()],
-            objectCount: objects.size,
         };
     }
     catch (e) {

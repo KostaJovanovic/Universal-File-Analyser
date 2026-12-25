@@ -4,7 +4,7 @@
    through hundreds of call sites. The orchestrator calls initState() at launch to
    (re)populate the per-run fields, then assigns the DOM refs / theme tokens /
    geometry it owns (g.ctx, g.overlay, g.ACCENT, g.cx, ...). Cross-cutting callbacks
-   that live in the orchestrator (restart, teardown, layout) are also hung on `g`
+   that live in the orchestrator (tryFullscreen, teardown, revealSandbox) are also hung on `g`
    so leaf modules can call them without importing the orchestrator.
 
    Convention: entity arrays (asteroids, bullets, ...) are NEVER reassigned - they
@@ -22,11 +22,29 @@ export function saveSettings() {
     }
     catch (_) { }
 }
-export function saveHi() {
+function saveHi() {
     try {
         localStorage.setItem(HI_KEY, String(g.highScore));
     }
     catch (_) { }
+}
+// Score never counts in the sandbox.
+export function addScore(n) {
+    if (g.sandbox)
+        return;
+    g.score += n;
+    if (g.score > g.highScore) {
+        g.highScore = g.score;
+        g.newHigh = true;
+        saveHi();
+    }
+}
+// Let go of every key and the stick, so nothing stays held.
+export function releaseInput() {
+    g.input.up = g.input.down = g.input.left = g.input.right = false;
+    g.input.rotL = g.input.rotR = g.input.thrust = g.input.fire = false;
+    g.joy.active = false;
+    g.joy.mag = 0;
 }
 export function saveBestWave() {
     try {

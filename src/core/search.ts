@@ -19,11 +19,9 @@ type SearchState = typeof initSearch & {
 };
 
     if ((initSearch as SearchState)._resize) { window.removeEventListener('resize', (initSearch as SearchState)._resize); (initSearch as SearchState)._resize = null; }
-    // What sizes the square buttons: the primary nav bar on pages that have one,
-    // and on the home page - where the search is one chip at the end of the
-    // header's chip row - the search box itself, so the squares match the chips
-    // around it rather than the whole header.
-    const nav = searchWrap.closest('.site-nav') || searchWrap;
+    // What sizes the square buttons: the search box itself, so the squares match
+    // the chips around it rather than the whole header.
+    const nav = searchWrap;
     let debounceTimer: number|undefined;
     let matches: any[] = [];
     let matchIdx = -1;
@@ -99,7 +97,6 @@ type SearchState = typeof initSearch & {
       // video
       fps: ['frame rate', 'framerate'],
       framerate: ['frame rate', 'fps'],
-      'frame rate': ['fps', 'framerate'],
       res: ['resolution', 'dimensions'],
       resolution: ['dimensions', 'res'],
       br: ['bitrate'],
@@ -134,7 +131,6 @@ type SearchState = typeof initSearch & {
       flash: ['flash'],
       wb: ['white balance'],
       whitebalance: ['white balance'],
-      'white balance': ['wb'],
       // photo - camera
       cam: ['camera', 'make', 'model'],
       camera: ['make', 'model', 'body'],
@@ -256,7 +252,6 @@ type SearchState = typeof initSearch & {
       warm: ['spectral centroid'],
       bright: ['spectral centroid'],
       bitdepth: ['bit depth'],
-      'bit depth': ['bitdepth', 'bits'],
       samples: ['total samples'],
       phase: ['phase correlation'],
       mid: ['mid level', 'mid/side'],
@@ -277,7 +272,7 @@ type SearchState = typeof initSearch & {
       rows: ['data rows', 'lines'],
       // SVG
       svg: ['viewbox', 'elements'],
-      viewbox: ['svg', 'viewBox'],
+      viewbox: ['svg'],
       // general
       name: ['filename'],
       filename: ['name'],
@@ -410,8 +405,8 @@ type SearchState = typeof initSearch & {
 
     function expandQuery(q: string) {
       const terms = [q];
-      const syn = SYNONYMS[q.replace(/\s+/g, '')];
-      if (syn) terms.push(...syn);
+      const key = q.replace(/\s+/g, '');
+      if (Object.hasOwn(SYNONYMS, key)) terms.push(...SYNONYMS[key]);
       return terms;
     }
 

@@ -19,11 +19,33 @@
       same camera in the same mode - which we prepend.
 
    The result is a raw Annex B elementary stream the existing raw-H.264 segmented
-   player can play and analyse. Pure helpers only (no DOM); reader(start,end) ->
-   Promise<Uint8Array> abstracts the byte source so this runs identically under the
-   browser File API and a Node test harness. */
+   player can play and analyse. Pure helpers only (no DOM). */
 function fourcc(u8, p) {
     return String.fromCharCode(u8[p], u8[p + 1], u8[p + 2], u8[p + 3]);
+}
+// The top-level boxes, header by header. `end` is what the header declares, so it lies
+// past EOF in a truncated file. A handful of giant boxes max; the mdat's (over-large)
+// declared size ends the walk before we'd ever loop unreasonably.
+async function* topLevelBoxes(reader, size) {
+    let pos = 0;
+    for (let guard = 0; guard < 1024 && pos + 8 <= size; guard++) {
+        const hb = await reader(pos, Math.min(size, pos + 16));
+        if (hb.length < 8)
+            return;
+        const dv = new DataView(hb.buffer, hb.byteOffset, hb.length);
+        let boxSize = dv.getUint32(0), headerSize = 8;
+        if (boxSize === 1 && hb.length >= 16) {
+            boxSize = dv.getUint32(8) * 0x100000000 + dv.getUint32(12);
+            headerSize = 16;
+        }
+        else if (boxSize === 0) {
+            boxSize = size - pos; // box runs to EOF
+        }
+        if (boxSize < 8)
+            return;
+        yield { type: fourcc(hb, 4), dataStart: pos + headerSize, end: pos + boxSize };
+        pos += boxSize;
+    }
 }
 // Walk the top-level ISOBMFF boxes looking for the moov-less signature: an ftyp
 // followed by an mdat with no moov anywhere. Returns null for a normal file (moov
@@ -35,35 +57,14 @@ export async function detectMoovlessMp4(reader, size) {
     const head = await reader(0, 16);
     if (head.length < 8 || fourcc(head, 4) !== 'ftyp')
         return null;
-    let pos = 0, mdat = null, hasMoov = false;
-    // A handful of giant boxes max; the mdat's (over-large) declared size ends the
-    // walk for a truncated file before we'd ever loop unreasonably.
-    for (let guard = 0; guard < 1024 && pos + 8 <= size; guard++) {
-        const hb = await reader(pos, Math.min(size, pos + 16));
-        if (hb.length < 8)
-            break;
-        const dv = new DataView(hb.buffer, hb.byteOffset, hb.length);
-        let boxSize = dv.getUint32(0);
-        const type = fourcc(hb, 4);
-        let hsize = 8;
-        if (boxSize === 1 && hb.length >= 16) {
-            boxSize = dv.getUint32(8) * 0x100000000 + dv.getUint32(12);
-            hsize = 16;
-        }
-        else if (boxSize === 0) {
-            boxSize = size - pos; // box runs to EOF
-        }
-        if (boxSize < 8)
-            break;
-        if (type === 'moov') {
-            hasMoov = true;
-            break;
-        }
-        if (type === 'mdat')
-            mdat = { start: pos + hsize, declaredEnd: pos + boxSize };
-        pos += boxSize;
+    let mdat = null;
+    for await (const b of topLevelBoxes(reader, size)) {
+        if (b.type === 'moov')
+            return null;
+        if (b.type === 'mdat')
+            mdat = { start: b.dataStart, declaredEnd: b.end };
     }
-    if (hasMoov || !mdat)
+    if (!mdat)
         return null;
     const mdatEnd = Math.min(mdat.declaredEnd, size);
     return {
@@ -112,35 +113,18 @@ function toAnnexB(nals) {
 // healthy reference MP4/MOV's avcC / hvcC box. Used to supply the params a
 // moov-less clip is missing. Returns null if the file has no usable config box.
 export async function extractMp4ParamSets(reader, size) {
-    const det = await (async () => {
-        // Walk top-level boxes to the moov (may sit before or after mdat). Reference
-        // clips are healthy and small, so reading the whole moov is cheap.
-        let pos = 0;
-        for (let guard = 0; guard < 1024 && pos + 8 <= size; guard++) {
-            const hb = await reader(pos, Math.min(size, pos + 16));
-            if (hb.length < 8)
-                break;
-            const dv = new DataView(hb.buffer, hb.byteOffset, hb.length);
-            let boxSize = dv.getUint32(0);
-            const type = fourcc(hb, 4);
-            let hsize = 8;
-            if (boxSize === 1 && hb.length >= 16) {
-                boxSize = dv.getUint32(8) * 0x100000000 + dv.getUint32(12);
-                hsize = 16;
-            }
-            else if (boxSize === 0)
-                boxSize = size - pos;
-            if (boxSize < 8)
-                break;
-            if (type === 'moov')
-                return { start: pos + hsize, end: Math.min(pos + boxSize, size) };
-            pos += boxSize;
+    // The moov may sit before or after mdat. Reference clips are healthy and small,
+    // so reading the whole moov is cheap.
+    let det = null;
+    for await (const b of topLevelBoxes(reader, size)) {
+        if (b.type === 'moov') {
+            det = b;
+            break;
         }
-        return null;
-    })();
+    }
     if (!det)
         return null;
-    const moov = await reader(det.start, det.end);
+    const moov = await reader(det.dataStart, Math.min(det.end, size));
     const dv = new DataView(moov.buffer, moov.byteOffset, moov.length);
     const N = moov.length;
     // H.264 avcC.
@@ -169,7 +153,7 @@ export async function extractMp4ParamSets(reader, size) {
         }
         if (!nals.length)
             return null;
-        const dims = avcDims(moov, dv, N);
+        const dims = sampleEntryDims(moov, dv, N, 'avc1') || sampleEntryDims(moov, dv, N, 'avc3');
         return { codec: 'h264', profile, level, lenSize, paramSets: toAnnexB(nals), ...dims };
     }
     // H.265 hvcC: configVer(1) ... then at +22 a NAL-array count, each array is
@@ -195,7 +179,7 @@ export async function extractMp4ParamSets(reader, size) {
         }
         if (!nals.length)
             return null;
-        const dims = hvcDims(moov, dv, N);
+        const dims = sampleEntryDims(moov, dv, N, 'hvc1') || sampleEntryDims(moov, dv, N, 'hev1');
         return { codec: 'h265', lenSize, paramSets: toAnnexB(nals), ...dims };
     }
     return null;
@@ -207,15 +191,13 @@ export async function extractMp4ParamSets(reader, size) {
 function sampleEntryDims(u8, dv, N, fcc) {
     const box = locateTag(u8, 0, N, fcc);
     if (!box)
-        return {};
+        return null;
     const dim = box.dataStart + 24;
     if (dim + 4 > N)
-        return {};
+        return null;
     const w = dv.getUint16(dim), h = dv.getUint16(dim + 2);
-    return (w > 0 && h > 0) ? { width: w, height: h } : {};
+    return (w > 0 && h > 0) ? { width: w, height: h } : null;
 }
-function avcDims(u8, dv, N) { return sampleEntryDims(u8, dv, N, 'avc1'); }
-function hvcDims(u8, dv, N) { return sampleEntryDims(u8, dv, N, 'hvc1'); }
 // Valid video NAL types we accept while carving. Slices/IDR/SEI/AUD/SPS/PPS for
 // H.264; for HEVC the set spans VCL 0..31 plus VPS/SPS/PPS/AUD/SEI (32..39).
 const H264_VID = new Set([1, 5, 6, 7, 8, 9]);
@@ -228,32 +210,19 @@ function isVidType(t, h265) {
 // Annex B. Reads the mdat in large overlapping windows (so multi-GB files stream
 // from disk, never loaded whole) and walks length-prefixed NALs, validating each
 // position against a short following chain so interleaved audio/metadata can't be
-// mistaken for video. Returns { parts, nals, bytes, types }: `parts` is an array
-// of Uint8Array windows ready to wrap in a Blob with the parameter sets prepended.
-// onProgress(fraction, info) is called periodically. opts.onChunk(uint8), if
-// given, receives each window's Annex B output as it's produced and the chunk is
-// NOT retained - essential in the browser, where a multi-GB carve must stream into
-// a disk-backed Blob rather than pile ~9 GB of Uint8Arrays onto the JS heap. With
-// no onChunk the chunks accumulate in the returned `parts` array (Node tests).
-export async function carveAvccToAnnexB(reader, mdatStart, mdatEnd, opts = {}) {
+// mistaken for video. opts.onChunk(uint8) receives each window's Annex B output as
+// it's produced and nothing is retained here: a multi-GB carve must stream into a
+// disk-backed Blob rather than pile ~9 GB of Uint8Arrays onto the JS heap.
+// opts.onProgress(fraction, { nals, bytes }) is called once per window.
+export async function carveAvccToAnnexB(reader, mdatStart, mdatEnd, opts) {
     const lenSize = opts.lenSize || 4;
     const h265 = opts.codec === 'h265';
     const signal = opts.signal;
     const onProgress = opts.onProgress;
-    const WIN = opts.windowSize || 64 * 1024 * 1024;
+    const WIN = 64 * 1024 * 1024;
     const MARGIN = 24 * 1024 * 1024; // largest single NAL we expect (a 4K IDR slice) + lookahead
     const MAX_NAL = 24 * 1024 * 1024;
-    const parts = [];
     let nals = 0, bytes = 0;
-    const types = {};
-    // Capture the stream's OWN parameter sets as we pass them. Cameras vary on
-    // whether (and how often) they embed SPS/PPS in-band, but when present these
-    // carry the exact ids the slices reference - far more reliable than borrowing a
-    // reference clip's (whose PPS ids may differ). Deduped by content; prepended by
-    // the caller so frames before the first in-band copy still decode.
-    const isParam = (t) => h265 ? (t === 32 || t === 33 || t === 34) : (t === 7 || t === 8);
-    const paramSeen = new Set();
-    const paramNals = [];
     // Read a uint of lenSize big-endian at buf offset i.
     const readLen = (buf, i) => {
         let v = 0;
@@ -311,8 +280,6 @@ export async function carveAvccToAnnexB(reader, mdatStart, mdatEnd, opts = {}) {
             // Require a 3-NAL chain except right at EOF where the last NAL(s) may be cut.
             if (span && (chainOk(buf, n, i, 3) || (atEof && chainOk(buf, n, i, 1)))) {
                 const L = span - lenSize;
-                const hb = buf[i + lenSize];
-                const t = h265 ? ((hb >> 1) & 0x3f) : (hb & 0x1f);
                 // Annex B start code + NAL payload.
                 out[op + 3] = 1;
                 op += 4;
@@ -320,48 +287,24 @@ export async function carveAvccToAnnexB(reader, mdatStart, mdatEnd, opts = {}) {
                 op += L;
                 nals++;
                 bytes += 4 + L;
-                types[t] = (types[t] || 0) + 1;
-                if (isParam(t) && L < 4096) {
-                    const nal = buf.slice(i + lenSize, i + lenSize + L);
-                    // Key on type + length + a few bytes - enough to distinguish distinct
-                    // SPS/PPS ids without hashing the whole NAL.
-                    const key = t + ':' + L + ':' + nal[1] + ',' + nal[2] + ',' + nal[3] + ',' + nal[Math.min(L - 1, 8)];
-                    if (!paramSeen.has(key)) {
-                        paramSeen.add(key);
-                        paramNals.push({ t, nal });
-                    }
-                }
                 i += span;
             }
             else {
                 i += 1; // resync across audio / KLV metadata
             }
         }
-        if (op > 0) {
-            const chunk = out.slice(0, op);
-            if (opts.onChunk)
-                opts.onChunk(chunk);
-            else
-                parts.push(chunk);
-        }
+        if (op > 0)
+            opts.onChunk(out.slice(0, op));
         if (atEof)
             break;
         // Resume exactly where we stopped (a NAL/resync boundary). A window no larger
-        // than MARGIN (a short read, or a WIN <= MARGIN) parses nothing, so i stays 0 -
-        // always move forward, or the same window is re-read for ever.
+        // than MARGIN (a short read) parses nothing, so i stays 0 - always move forward, or the same window is re-read for ever.
         pos += i > 0 ? i : Math.max(1, n);
         if (onProgress)
             onProgress((pos - mdatStart) / (mdatEnd - mdatStart), { nals, bytes });
     }
     if (onProgress)
         onProgress(1, { nals, bytes });
-    // Build Annex B parameter sets from what we captured in-band (VPS/SPS before PPS).
-    const order = h265 ? [32, 33, 34, 7, 8] : [7, 8];
-    paramNals.sort((a, b) => order.indexOf(a.t) - order.indexOf(b.t));
-    const essential = h265 ? [33, 34] : [7, 8];
-    const haveEssential = essential.every((t) => paramNals.some((p) => p.t === t));
-    const inbandParams = haveEssential ? toAnnexB(paramNals.map((p) => p.nal)) : null;
-    return { parts, nals, bytes, types, inbandParams };
 }
 // Scan the head of a moov-less mdat for in-band parameter sets (length-prefixed
 // SPS/PPS, or HEVC VPS/SPS/PPS). Cameras that embed them per-IDR (GoPro, DJI, many
@@ -394,9 +337,11 @@ export async function findInbandParamSets(reader, mdatStart, mdatEnd, opts = {})
         if (span) {
             const hb = buf[i + lenSize];
             const t = h265 ? ((hb >> 1) & 0x3f) : (hb & 0x1f);
-            // Param-set NALs are small; guard against a giant false positive.
+            // Param-set NALs are small; guard against a giant false positive. An HEVC
+            // VPS/SPS always has layer 0 and temporal id 0, so its second byte is 1.
             const L = span - lenSize;
-            if (want.includes(t) && !found.has(t) && L < 4096)
+            const real = L < 4096 && (!h265 || t === 34 || buf[i + lenSize + 1] === 1);
+            if (want.includes(t) && !found.has(t) && real)
                 found.set(t, buf.slice(i + lenSize, i + lenSize + L));
             i += span;
             if (want.every((t2) => found.has(t2)))
@@ -408,8 +353,7 @@ export async function findInbandParamSets(reader, mdatStart, mdatEnd, opts = {})
     const essential = h265 ? [33, 34] : [7, 8]; // VPS optional
     if (!essential.every((t) => found.has(t)))
         return null;
-    const order = h265 ? [32, 33, 34] : [7, 8];
-    const nals = order.filter((t) => found.has(t)).map((t) => found.get(t));
+    const nals = want.filter((t) => found.has(t)).map((t) => found.get(t));
     return toAnnexB(nals);
 }
 //# sourceMappingURL=video-recover.js.map

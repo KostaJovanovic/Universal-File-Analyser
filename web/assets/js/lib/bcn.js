@@ -19,7 +19,7 @@ import { BCN_MAX_PIXELS } from '../core/limits.js';
 // palette and write the 16 texels into `dst` (RGBA) at the block origin.
 // `writeAlpha` controls whether BC1's 1-bit punch-through alpha is honoured
 // (true for standalone BC1; false when BC2/BC3 supply their own alpha).
-function decodeColorBlock(b, off, dst, dstW, dstH, bx, by, writeAlpha, alphaOut) {
+function decodeColorBlock(b, off, dst, dstW, dstH, bx, by, writeAlpha) {
     const c0 = b[off] | (b[off + 1] << 8);
     const c1 = b[off + 2] | (b[off + 3] << 8);
     const bits = b[off + 4] | (b[off + 5] << 8) | (b[off + 6] << 16) | (b[off + 7] << 24);
@@ -72,8 +72,6 @@ function decodeColorBlock(b, off, dst, dstW, dstH, bx, by, writeAlpha, alphaOut)
             dst[d + 2] = pal[idx * 4 + 2];
             if (writeAlpha)
                 dst[d + 3] = pal[idx * 4 + 3];
-            else if (alphaOut == null)
-                dst[d + 3] = 255;
         }
     }
 }
@@ -127,16 +125,14 @@ export function decodeBcn(b, off, width, height, kind) {
     const dst = new Uint8ClampedArray(px * 4);
     const blocksX = (width + 3) >> 2;
     const blocksY = (height + 3) >> 2;
-    const blockBytes = (kind === 'bc1' || kind === 'bc4') ? 8 : 16;
-    const need = blocksX * blocksY * blockBytes;
-    if (off + need > b.length)
+    if (off + bcnSurfaceBytes(width, height, kind) > b.length)
         return null;
     let p = off;
     for (let byb = 0; byb < blocksY; byb++) {
         for (let bxb = 0; bxb < blocksX; bxb++) {
             const bx = bxb * 4, by = byb * 4;
             if (kind === 'bc1') {
-                decodeColorBlock(b, p, dst, width, height, bx, by, true, null);
+                decodeColorBlock(b, p, dst, width, height, bx, by, true);
                 p += 8;
             }
             else if (kind === 'bc2') {
@@ -151,13 +147,13 @@ export function decodeBcn(b, off, width, height, kind) {
                         }
                     }
                 }
-                decodeColorBlock(b, p + 8, dst, width, height, bx, by, false, true);
+                decodeColorBlock(b, p + 8, dst, width, height, bx, by, false);
                 p += 16;
             }
             else if (kind === 'bc3') {
                 // BC4-style interpolated alpha, then a BC1 colour block.
                 decodeAlphaBlock(b, p, bx, by, width, height, (x, y, v) => { dst[(y * width + x) * 4 + 3] = v; });
-                decodeColorBlock(b, p + 8, dst, width, height, bx, by, false, true);
+                decodeColorBlock(b, p + 8, dst, width, height, bx, by, false);
                 p += 16;
             }
             else if (kind === 'bc4') {

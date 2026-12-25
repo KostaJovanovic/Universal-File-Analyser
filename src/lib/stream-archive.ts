@@ -27,7 +27,7 @@ export interface StreamEntry {
   /** Present when the entry is stored as-is: a zero-copy slice of the file. */
   getBlob?: () => Blob;
 }
-export interface StreamHandle { names: string[]; entries: StreamEntry[]; close(): void; kind: string }
+export interface StreamHandle { names: string[]; entries: StreamEntry[]; close(): void }
 
 const utf8 = new TextDecoder();
 const latin1 = new TextDecoder('latin1');
@@ -193,7 +193,7 @@ export async function openTar(file: Blob): Promise<StreamHandle | null> {
       getBlob: () => file.slice(e.at, e.at + e.size),
       getBytes: async () => new Uint8Array(await file.slice(e.at, e.at + e.size).arrayBuffer()),
     }));
-  return { kind: 'tar', names: entries.map((e) => e.name), entries, close() {} };
+  return { names: entries.map((e) => e.name), entries, close() {} };
 }
 
 export async function openTarGz(file: Blob): Promise<StreamHandle | null> {
@@ -216,7 +216,7 @@ export async function openTarGz(file: Blob): Promise<StreamHandle | null> {
       try { await s.skip(e.at); return await s.read(e.size); } finally { s.cancel(); }
     },
   }));
-  return { kind: 'tar.gz', names: entries.map((e) => e.name), entries, close() {} };
+  return { names: entries.map((e) => e.name), entries, close() {} };
 }
 
 // ---------- ISO 9660 ----------
@@ -268,7 +268,7 @@ export async function openIso(file: Blob): Promise<StreamHandle | null> {
     if (start + size > file.size || size > 64 * 1024 * 1024 || (dirBytes += size) > ISO_DIR_BYTES_MAX) return;
     const b = new Uint8Array(await file.slice(start, start + size).arrayBuffer());
     const v = dv(b);
-    let p = 0;
+    let p = 0, parts: [number, number][] = [];
     while (p < b.length && out.length < LIST_ENTRIES_MAX) {
       const len = b[p];
       // Records never cross a sector; a zero length pads to the next one.
@@ -282,14 +282,20 @@ export async function openIso(file: Blob): Promise<StreamHandle | null> {
         if (!isJoliet) name = name.replace(/\.$/, '');
         if (flags & 2) await walk(ext, dsize, prefix + name + '/', depth + 1);
         else {
-          const off = ext * SECTOR;
-          if (off + dsize <= file.size) {
-            out.push({
-              name: prefix + name,
-              size: dsize,
-              getBlob: () => file.slice(off, off + dsize),
-              getBytes: async () => new Uint8Array(await file.slice(off, off + dsize).arrayBuffer()),
-            });
+          // A file past 4 GB is a run of records, all but the last flagged 0x80.
+          parts.push([ext * SECTOR, ext * SECTOR + dsize]);
+          if (!(flags & 0x80)) {
+            const run = parts;
+            parts = [];
+            if (run.every(([, end]) => end <= file.size)) {
+              const getBlob = () => run.length === 1 ? file.slice(run[0][0], run[0][1]) : new Blob(run.map(([a, z]) => file.slice(a, z)));
+              out.push({
+                name: prefix + name,
+                size: run.reduce((n, [a, z]) => n + z - a, 0),
+                getBlob,
+                getBytes: async () => new Uint8Array(await getBlob().arrayBuffer()),
+              });
+            }
           }
         }
       }
@@ -298,7 +304,7 @@ export async function openIso(file: Blob): Promise<StreamHandle | null> {
   };
   await walk(rootRec.getUint32(2, true), rootRec.getUint32(10, true), '', 0);
   if (!out.length) return null;
-  return { kind: 'iso', names: out.map((e) => e.name), entries: out, close() {} };
+  return { names: out.map((e) => e.name), entries: out, close() {} };
 }
 
 /** ISO, TAR or .tar.gz, read without WASM - or null for anything else. */

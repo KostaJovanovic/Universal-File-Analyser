@@ -52,8 +52,8 @@ Built in `kicad.js`.
 **layer chips** toggle PCB layer visibility; **Flip over** turns the 3D board
 half a turn to show the other side, keeping the angle you were looking from;
 **Auto-rotate** turns the board slowly on the spot (off by default, and any
-drag, snap or reset stops it); **Quality**/**Supersampling** are render-quality
-toggles; **3D board**/**Top**/**Bottom** switch board view mode; the
+drag, snap or reset stops it); **Supersampling** is a render-quality
+toggle; **3D board**/**Top**/**Bottom** switch board view mode; the
 **view cube** in the lower left of the 3D board is the same orientation
 gizmo the G-code and 3D-model viewers carry - drag it to orbit, or click a
 face, edge or corner to snap the board head-on, edge-on or corner-on; the
@@ -66,7 +66,7 @@ btn: Fit
 btn: Reset view
 btn: Flip over
 btn: Auto-rotate
-btn: Quality
+btn active: Supersampling
 ```
 
 The board-view mode is a segmented toggle:

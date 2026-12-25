@@ -15,9 +15,9 @@
 
    The actual geometry is proprietary ShapeManager either way and is never
    reconstructed here - export to STEP/STL/3MF for the built-in 3D viewer. */
-import { el, row, rowHelp, h3help, fmtBytes, integrityCard } from '../core/util.js';
+import { el, row, rowHelp, h3help, fmtBytes, integrityCard, errorCard, blobImg } from '../core/util.js';
 import { openCfbf } from '../lib/cfbf.js';
-import { dibToBmp } from '../core/binutil.js';
+import { dibToBmp, filetimeToDate, matchMagic, latin1, utf16, shannonEntropy } from '../core/binutil.js';
 const KIND_LABEL = {
     sldprt: 'SolidWorks part',
     sldasm: 'SolidWorks assembly',
@@ -25,27 +25,11 @@ const KIND_LABEL = {
 };
 function swLabel(ext) { return KIND_LABEL[(ext || '').toLowerCase()] || 'SolidWorks document'; }
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-function isPng(b) { return b && b.length > 8 && PNG_MAGIC.every((v, i) => b[i] === v); }
-function decodeLpwstr(bytes) { try {
-    return new TextDecoder('utf-16le').decode(bytes).replace(/\0+$/, '').trim();
-}
-catch (_) {
-    return '';
-} }
-function decodeLpstr(bytes) { try {
-    return new TextDecoder('latin1').decode(bytes).replace(/\0+$/, '').trim();
-}
-catch (_) {
-    return '';
-} }
-// FILETIME (100ns ticks since 1601-01-01 UTC) -> a readable date, or '' if absurd.
-function filetimeToDate(lo, hi) {
-    const ticks = hi * 0x100000000 + lo;
-    if (!ticks)
-        return '';
-    const ms = ticks / 10000 - 11644473600000;
-    const d = new Date(ms);
-    if (isNaN(d.getTime()) || d.getUTCFullYear() < 1985 || d.getUTCFullYear() > 2100)
+const OLE2_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+// A FILETIME as a readable date, or '' if absurd.
+function fmtFiletime(lo, hi) {
+    const d = filetimeToDate(lo, hi);
+    if (!d || isNaN(d.getTime()) || d.getUTCFullYear() < 1985 || d.getUTCFullYear() > 2100)
         return '';
     return d.toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
@@ -83,7 +67,7 @@ function parseSummary(bytes) {
                 const dataLen = Math.min(size - 4, bytes.length - (off + 12));
                 if (dataLen > 8 && off + 12 + dataLen <= bytes.length) {
                     const data = bytes.subarray(off + 12, off + 12 + dataLen);
-                    if (isPng(data))
+                    if (matchMagic(data, PNG_MAGIC))
                         out.thumb = { bytes: data, mime: 'image/png' };
                     else if (fmt === 8 || fmt === 17 || dv.getUint32(off + 12, true) >= 40) {
                         const bmp = dibToBmp(data);
@@ -97,16 +81,16 @@ function parseSummary(bytes) {
                 const len = dv.getUint32(off + 4, true);
                 if (len <= 0 || len > 4096)
                     continue;
-                const val = type === 31
-                    ? decodeLpwstr(bytes.subarray(off + 8, off + 8 + len * 2))
-                    : decodeLpstr(bytes.subarray(off + 8, off + 8 + len));
+                const val = (type === 31
+                    ? utf16(bytes.subarray(off + 8, off + 8 + len * 2))
+                    : latin1(bytes.subarray(off + 8, off + 8 + len))).replace(/\0+$/, '').trim();
                 if (val && !out.fields[PID[pid]])
                     out.fields[PID[pid]] = val;
             }
             else if (PID[pid] && type === 64) { // VT_FILETIME
                 const lo = dv.getUint32(off + 4, true);
                 const hi = dv.getUint32(off + 8, true);
-                const d = filetimeToDate(lo, hi);
+                const d = fmtFiletime(lo, hi);
                 if (d)
                     out.fields[PID[pid]] = d;
             }
@@ -120,7 +104,7 @@ function parseSummary(bytes) {
 function appendTail(file, resultsEl, encrypted) {
     const note = el('div', { class: 'anr-card' });
     const [nh, nhelp] = h3help('About the geometry', encrypted
-        ? 'This is a modern (2015 or newer) SolidWorks file: its contents are encrypted with Dassault Systemes’ proprietary scheme, so neither the model, the metadata nor the preview thumbnail can be read outside SolidWorks.'
+        ? 'This is most likely a modern (2015 or newer) SolidWorks file: their contents are encrypted with Dassault Systemes’ proprietary scheme, so neither the model, the metadata nor the preview thumbnail can be read outside SolidWorks.'
         : 'SolidWorks stores its solid model as proprietary Parasolid / ShapeManager geometry, which cannot be rebuilt in the browser.');
     note.appendChild(nh);
     note.appendChild(nhelp);
@@ -133,26 +117,33 @@ export async function renderSolidworks(file, resultsEl) {
     const ext = (file.name.split('.').pop() || '').toLowerCase();
     const label = swLabel(ext);
     // OLE2 / CFBF? Older SolidWorks files are; the encrypted modern format is not,
-    // so openCfbf returns null (no D0CF11E0 magic) and we take the honest path.
-    let cf = null;
+    // so openCfbf returns null (no D0CF11E0 magic) and we take the honest path. It
+    // returns null for a file it could not read or follow too, so the start of the file
+    // is read here first, to tell those apart.
+    let start;
     try {
-        cf = await openCfbf(file);
+        start = new Uint8Array(await file.slice(0, 65536).arrayBuffer());
     }
-    catch (_) {
-        cf = null;
+    catch (e) {
+        resultsEl.appendChild(errorCard('Could not read this file: ' + (e && e.message)));
+        return;
     }
+    const cf = await openCfbf(file);
     const card = el('div', { class: 'anr-card' });
     card.appendChild(el('h3', {}, label));
     const t = el('table', { class: 'anr-readout' });
     t.appendChild(row('Software', 'SolidWorks (Dassault Systemes)'));
     t.appendChild(row('Document', label.replace('SolidWorks ', '').replace(/^\w/, (c) => c.toUpperCase())));
     if (!cf) {
-        // Modern, encrypted format.
-        t.appendChild(rowHelp('Container', 'Encrypted (SolidWorks 2015+)', 'The underlying file structure that stores the SolidWorks document. Versions from 2015 onward encrypt it, so the file can be identified but not opened here.'));
+        // Encrypted bytes look random (close to 8 bits of information in each).
+        const encrypted = !matchMagic(start, OLE2_MAGIC) && shannonEntropy(start) > 7.5;
+        t.appendChild(rowHelp('Container', matchMagic(start, OLE2_MAGIC) ? 'Damaged OLE2 document'
+            : encrypted ? 'Not an OLE2 document - most likely the encrypted 2015+ format'
+                : 'Not a SolidWorks container this page knows', 'The underlying file structure that stores the SolidWorks document. Older versions use OLE2, which can be read here. Versions from 2015 onward encrypt the file, so it can be recognised but not opened.'));
         t.appendChild(row('File size', fmtBytes(file.size)));
         card.appendChild(t);
         resultsEl.appendChild(card);
-        appendTail(file, resultsEl, true);
+        appendTail(file, resultsEl, encrypted);
         return;
     }
     // Older OLE2 file: read metadata + preview.
@@ -168,8 +159,8 @@ export async function renderSolidworks(file, resultsEl) {
     // Preview: a dedicated PreviewPNG stream wins; otherwise the SummaryInformation
     // thumbnail (PNG or a reconstructed BMP).
     let preview = null;
-    const pngStream = cf.readStream((e) => /^PreviewPNG$/i.test(e.name) || /Preview.*PNG$/i.test(e.name));
-    if (pngStream && isPng(pngStream))
+    const pngStream = cf.readStream((e) => /Preview.*PNG$/i.test(e.name));
+    if (pngStream && matchMagic(pngStream, PNG_MAGIC))
         preview = { bytes: pngStream, mime: 'image/png' };
     else if (sum.thumb)
         preview = sum.thumb;
@@ -180,14 +171,12 @@ export async function renderSolidworks(file, resultsEl) {
         pv.appendChild(phelp);
         // Cast only: these bytes always come from a File read, never shared memory,
         // so the ArrayBufferLike backing store is an ArrayBuffer in practice.
-        const url = URL.createObjectURL(new Blob([preview.bytes], { type: preview.mime }));
-        const img = el('img', {
-            src: url, alt: label + ' preview', loading: 'lazy',
+        const img = blobImg(new Blob([preview.bytes], { type: preview.mime }), {
+            alt: label + ' preview', loading: 'lazy',
             style: 'max-width:100%; height:auto; border:1px solid var(--rule); background:var(--surface);',
         });
-        img.addEventListener('load', () => URL.revokeObjectURL(url), { once: true });
         // A reconstructed BMP that didn't decode shouldn't leave a broken-image icon.
-        img.addEventListener('error', () => { URL.revokeObjectURL(url); pv.remove(); }, { once: true });
+        img.addEventListener('error', () => pv.remove(), { once: true });
         pv.appendChild(img);
         resultsEl.insertBefore(pv, resultsEl.firstChild);
     }

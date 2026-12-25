@@ -6,15 +6,16 @@
    optionally carrying `_sections: [{title, node, open?}]` for collapsible blocks.
    Return null to fall back to the generic identification card. */
 
-import { el, row, fmtBytes, preBlock, readSlice, readText } from '../core/util.js';
-import { Reader, ascii } from '../core/binutil.js';
-import { SCAN_SMALL, SCAN_MED, SCAN_LARGE, SOURCE_SCAN_MAX } from '../core/limits.js';
+import { el, fmtBytes, preBlock, readSlice, readText } from '../core/util.js';
+import { Reader, ascii, latin1 } from '../core/binutil.js';
+import { SCAN_SMALL, SCAN_MED, SOURCE_SCAN_MAX } from '../core/limits.js';
 import { parsePlist, unarchiveKeyed } from '../lib/plist.js';
 import { openZip } from '../renderers/zip.js';
 import type { Row, RowSection, ParseFn } from '../core/types.js';
 
-/** Running totals the protobuf wire-format walk accumulates as it descends. */
-interface PbStats { fields: number; wires: Record<string, number>; }
+/** Running totals the protobuf wire-format walk accumulates as it descends.
+    `fileSize` tells it a field cut off by our read from one that is malformed. */
+interface PbStats { fields: number; top: number; fileSize: number; wires: Record<string, number>; }
 
 // ---------- small helpers ----------
 function b64urlToBytes(s: string) {
@@ -27,7 +28,9 @@ function b64urlToBytes(s: string) {
 }
 const b64urlToStr = (s: string) => new TextDecoder('utf-8').decode(b64urlToBytes(s));
 
-// A simple two-column readout table from an array of [label, value] pairs.
+// How many lines of a text schema open with this keyword and a name.
+const cnt = (text: string, kw: string) => (text.match(new RegExp('^\\s*' + kw + '\\s+\\w+', 'gm')) || []).length;
+
 // Unsigned LEB128 from a byte array at cursor {i}.
 function uleb(b: Uint8Array, cur: { i: number }) { let r = 0, sh = 0, x; do { x = b[cur.i++]; r += (x & 0x7f) * Math.pow(2, sh); sh += 7; } while (x & 0x80); return r; }
 
@@ -64,61 +67,6 @@ async function parseJwt(file: File) {
   return out;
 }
 
-// ---------- HTTP Archive (.har) ----------
-async function parseHar(file: File) {
-  // JSON must be parsed whole, so past SCAN_LARGE the read is cut and the parse
-  // fails (falls through) rather than pulling a multi-GB capture into memory.
-  let j; try { j = JSON.parse(await readText(file, SCAN_LARGE)); } catch (_) { return null; }
-  const log = j.log; if (!log) return null;
-  const entries = log.entries || [];
-  const out: Row = { 'Format': 'HTTP Archive (HAR ' + (log.version || '?') + ')' };
-  if (log.creator) out['Creator'] = (log.creator.name || '') + ' ' + (log.creator.version || '');
-  out['Requests'] = entries.length;
-  let bytes = 0, slow = 0, secrets = 0;
-  const status: Record<string, number> = {}, types: any = {};
-  for (const e of entries) {
-    const r = e.response || {};
-    bytes += (r.content && r.content.size) || 0;
-    if ((e.time || 0) > 1000) slow++;
-    const code = r.status || 0; status[code] = (status[code] || 0) + 1;
-    const ct = ((r.content && r.content.mimeType) || '').split(';')[0]; if (ct) types[ct] = (types[ct] || 0) + 1;
-    const hdrs = ((e.request && e.request.headers) || []).concat((r.headers) || []);
-    if (hdrs.some((h: any) => /^(authorization|cookie|set-cookie)$/i.test(h.name || ''))) secrets++;
-  }
-  out['Total content size'] = fmtBytes(bytes);
-  out['Slow requests (>1s)'] = slow;
-  if (secrets) out['⚠ Auth/cookie headers'] = secrets + ' request(s) carry credentials';
-  const topStatus = Object.entries(status).sort((a, b) => b[1] - a[1]).map(([k, v]) => k + ': ' + v).join('  ');
-  const topTypes = Object.entries<number>(types).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => k + ' (' + v + ')').join('\n');
-  out['Status codes'] = topStatus;
-  out._sections = [{ title: 'Content types', node: preBlock(topTypes) }];
-  return out;
-}
-
-// ---------- Jupyter Notebook ----------
-async function parseIpynb(file: File) {
-  let j; try { j = JSON.parse(await readText(file, SCAN_LARGE)); } catch (_) { return null; } // capped like parseHar
-  if (!Array.isArray(j.cells)) return null;
-  const out: Row = { 'Format': 'Jupyter Notebook' };
-  out['nbformat'] = (j.nbformat || '?') + '.' + (j.nbformat_minor || 0);
-  const ks = (j.metadata && j.metadata.kernelspec) || {};
-  const li = (j.metadata && j.metadata.language_info) || {};
-  if (ks.display_name || ks.name) out['Kernel'] = ks.display_name || ks.name;
-  if (li.name) out['Language'] = li.name + (li.version ? ' ' + li.version : '');
-  const counts: any = {}; let codeLines = 0, outputs = 0;
-  for (const c of j.cells) {
-    counts[c.cell_type] = (counts[c.cell_type] || 0) + 1;
-    if (c.cell_type === 'code') {
-      codeLines += (Array.isArray(c.source) ? c.source.length : String(c.source || '').split('\n').length);
-      outputs += (c.outputs || []).length;
-    }
-  }
-  out['Cells'] = j.cells.length + ' (' + Object.entries(counts).map(([k, v]) => v + ' ' + k).join(', ') + ')';
-  out['Code lines'] = codeLines;
-  out['Outputs'] = outputs;
-  return out;
-}
-
 // ---------- JSON Lines / NDJSON ----------
 async function parseJsonl(file: File) {
   // Line-oriented, so a capped head still counts correctly up to the cap; the
@@ -147,7 +95,7 @@ async function parseDiff(file: File) {
   const files = new Set(); let add = 0, del = 0;
   for (const l of lines) {
     if (l.startsWith('diff --git')) { const m = l.match(/ b\/(.+)$/); if (m) files.add(m[1]); }
-    else if (l.startsWith('+++ ')) { const m = l.match(/\+\+\+ b?\/?(.+)$/); if (m && m[1] !== '/dev/null') files.add(m[1].trim()); }
+    else if (l.startsWith('+++ ')) { const m = l.match(/^\+\+\+ (?:b\/)?(.+)$/); if (m && !m[1].startsWith('/dev/null')) files.add(m[1].trim()); }
     else if (l.startsWith('+') && !l.startsWith('+++')) add++;
     else if (l.startsWith('-') && !l.startsWith('---')) del++;
   }
@@ -197,7 +145,8 @@ async function parseWasm(file: File) {
 }
 
 // ---------- Java .class ----------
-const JDK: Record<number, string> = { 45: '1.1', 46: '1.2', 47: '1.3', 48: '1.4', 49: '5', 50: '6', 51: '7', 52: '8', 53: '9', 54: '10', 55: '11', 56: '12', 57: '13', 58: '14', 59: '15', 60: '16', 61: '17', 62: '18', 63: '19', 64: '20', 65: '21', 66: '22', 67: '23' };
+// Major version 45 is Java 1.1; from 49 (Java 5) on the name is the number less 44.
+const jdkName = (major: number) => major >= 49 ? String(major - 44) : major >= 45 ? '1.' + (major - 44) : '';
 function parseClass(head: Uint8Array) {
   if (!(head[0] === 0xCA && head[1] === 0xFE && head[2] === 0xBA && head[3] === 0xBE)) return null;
   const r = new Reader(head); r.skip(4);
@@ -205,69 +154,36 @@ function parseClass(head: Uint8Array) {
   const cpCount = r.u16();
   return {
     'Format': 'Java class file',
-    'Bytecode version': major + '.' + minor + (JDK[major] ? ' (Java ' + JDK[major] + ')' : ''),
+    'Bytecode version': major + '.' + minor + (jdkName(major) ? ' (Java ' + jdkName(major) + ')' : ''),
     'Constant pool entries': cpCount - 1,
   };
 }
 
 // ---------- NumPy .npy ----------
-async function parseNpy(file: File) {
-  const b = new Uint8Array(await file.slice(0, 256).arrayBuffer());
-  if (!(b[0] === 0x93 && b[1] === 0x4e && b[2] === 0x55 && b[3] === 0x4d && b[4] === 0x50 && b[5] === 0x59)) return null;
+// The header of a .npy file or .npz member; null when the magic is not there.
+function npyHeader(b: Uint8Array) {
+  if (b[0] !== 0x93 || ascii(b, 1, 5) !== 'NUMPY') return null;
   const major = b[6];
   const r = new Reader(b, true); r.seek(8);
   const hlen = major >= 2 ? r.u32() : r.u16();
-  const header = new TextDecoder('latin1').decode(b.subarray(r.tell(), r.tell() + hlen));
-  const dtype = (header.match(/'descr':\s*'([^']+)'/) || [])[1];
-  const fortran = /'fortran_order':\s*True/.test(header);
-  const shape = (header.match(/'shape':\s*\(([^)]*)\)/) || [])[1];
-  const dims = shape ? shape.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  const text = latin1(b.subarray(r.tell(), r.tell() + hlen));
   return {
-    'Format': 'NumPy array (.npy v' + major + ')',
-    'Data type': dtype || '?',
+    major,
+    dtype: (text.match(/'descr':\s*'([^']+)'/) || [])[1] || '?',
+    shape: (text.match(/'shape':\s*\(([^)]*)\)/) || [])[1] || '',
+    fortran: /'fortran_order':\s*True/.test(text),
+  };
+}
+async function parseNpy(file: File) {
+  const h = npyHeader(await readSlice(file, 0, 256));
+  if (!h) return null;
+  const dims = h.shape.split(',').map((s) => s.trim()).filter(Boolean);
+  return {
+    'Format': 'NumPy array (.npy v' + h.major + ')',
+    'Data type': h.dtype,
     'Shape': '(' + dims.join(', ') + ')',
     'Elements': dims.reduce((a, d) => a * (parseInt(d, 10) || 1), 1).toLocaleString(),
-    'Order': fortran ? 'Fortran (column-major)' : 'C (row-major)',
-  };
-}
-
-// ---------- Safetensors ----------
-async function parseSafetensors(file: File) {
-  const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
-  const r = new Reader(head, true);
-  const n = Number(r.u64());
-  if (n <= 0 || n > 100_000_000 || n + 8 > file.size) return null;
-  let meta; try { meta = JSON.parse(new TextDecoder('utf-8').decode(new Uint8Array(await file.slice(8, 8 + n).arrayBuffer()))); } catch (_) { return null; }
-  const names = Object.keys(meta).filter((k) => k !== '__metadata__');
-  const dtypes: any = {}; let params = 0;
-  for (const k of names) {
-    const t = meta[k]; if (!t || !t.shape) continue;
-    dtypes[t.dtype] = (dtypes[t.dtype] || 0) + 1;
-    params += (t.shape.length ? t.shape.reduce((a: number, b: number) => a * b, 1) : 0);
-  }
-  const out: Row = {
-    'Format': 'Safetensors',
-    'Tensors': names.length,
-    'Parameters': params.toLocaleString(),
-    'Dtypes': Object.entries(dtypes).map(([k, v]) => k + ' (' + v + ')').join(', '),
-  };
-  if (meta.__metadata__) out._sections = [{ title: 'Metadata', node: preBlock(JSON.stringify(meta.__metadata__, null, 2)) }];
-  return out;
-}
-
-// ---------- GGUF (llama.cpp) ----------
-async function parseGguf(file: File) {
-  const b = new Uint8Array(await file.slice(0, 64).arrayBuffer());
-  if (ascii(b, 0, 4) !== 'GGUF') return null;
-  const r = new Reader(b, true); r.seek(4);
-  const version = r.u32();
-  const tensorCount = Number(r.u64());
-  const kvCount = Number(r.u64());
-  return {
-    'Format': 'GGUF (GGML model, v' + version + ')',
-    'Tensors': tensorCount.toLocaleString(),
-    'Metadata entries': kvCount,
-    'Note': 'llama.cpp / GGML quantised model container',
+    'Order': h.fortran ? 'Fortran (column-major)' : 'C (row-major)',
   };
 }
 
@@ -364,19 +280,6 @@ async function parseSql(file: File) {
   return out;
 }
 
-// ---------- Visual Studio solution ----------
-async function parseSln(file: File) {
-  const text = await readText(file, SCAN_SMALL); // solutions are KBs; cap the read
-  const ver = (text.match(/Format Version ([\d.]+)/) || [])[1];
-  const projects = Array.from(text.matchAll(/^Project\("\{[^}]+\}"\)\s*=\s*"([^"]+)"/gm)).map((m) => m[1]);
-  return {
-    'Format': 'Visual Studio Solution',
-    'Format version': ver || '?',
-    'Projects': projects.length,
-    _sections: projects.length ? [{ title: 'Projects', node: preBlock(projects.join('\n')) }] : null,
-  };
-}
-
 // ---------- .NET project ----------
 async function parseDotnetProj(file: File) {
   const text = await readText(file, SCAN_SMALL); // project files are KBs; cap the read
@@ -416,8 +319,6 @@ async function parseTerraform(file: File, ext: string) {
   const text = await file.text();
   if (ext === 'tfstate') {
     let j; try { j = JSON.parse(text); } catch (_) { return null; }
-    const byType: any = {};
-    for (const r of (j.resources || [])) byType[r.type] = (byType[r.type] || 0) + (r.instances ? r.instances.length : 1);
     return {
       'Format': 'Terraform state',
       'State version': j.version,
@@ -470,15 +371,14 @@ async function parseProto(file: File) {
 // ---------- GraphQL SDL ----------
 async function parseGraphql(file: File) {
   const text = await file.text();
-  const cnt = (kw: string) => (text.match(new RegExp('^\\s*' + kw + '\\s+\\w+', 'gm')) || []).length;
   return {
     'Format': 'GraphQL schema (SDL)',
-    'Types': cnt('type'),
-    'Inputs': cnt('input'),
-    'Enums': cnt('enum'),
-    'Interfaces': cnt('interface'),
-    'Scalars': cnt('scalar'),
-    'Unions': cnt('union'),
+    'Types': cnt(text, 'type'),
+    'Inputs': cnt(text, 'input'),
+    'Enums': cnt(text, 'enum'),
+    'Interfaces': cnt(text, 'interface'),
+    'Scalars': cnt(text, 'scalar'),
+    'Unions': cnt(text, 'union'),
   };
 }
 
@@ -499,15 +399,21 @@ async function parseSarif(file: File) {
 }
 
 // ---------- Python .pyc ----------
-const PYC_MAGIC: Record<number, string> = { 3394: '3.7', 3413: '3.7', 3420: '3.8', 3425: '3.8', 3430: '3.9', 3439: '3.9', 3450: '3.10', 3495: '3.11', 3531: '3.12', 3571: '3.13' };
+// The first magic number each Python 3 release series used, newest first (CPython's
+// pycore_magic_number.h). Every pre-release bumps it, so a series is a range.
+const PYC_FIRST: [number, string][] = [
+  [3650, '3.15'], [3600, '3.14'], [3550, '3.13'], [3500, '3.12'], [3450, '3.11'],
+  [3430, '3.10'], [3420, '3.9'], [3400, '3.8'], [3390, '3.7'], [3360, '3.6'],
+];
 function parsePyc(head: Uint8Array) {
   const r = new Reader(head, true);
   const magic = r.u16();
   if (head[2] !== 0x0d || head[3] !== 0x0a) return null;
+  const series = magic < 3700 ? PYC_FIRST.find(([first]) => magic >= first) : undefined;
   return {
     'Format': 'Python compiled bytecode',
     'Magic': magic,
-    'Python version': PYC_MAGIC[magic] || 'unknown (magic ' + magic + ')',
+    'Python version': series ? series[1] : 'unknown (magic ' + magic + ')',
   };
 }
 
@@ -531,51 +437,42 @@ async function parsePlistRows(file: File) {
 }
 
 // ---------- Dependency lockfiles ----------
-async function parseLock(file: File, ext: string, name: string) {
+async function parseLock(file: File) {
   const LIMIT = 8_000_000;
   const text = await readText(file, LIMIT);
   const truncated = file.size > LIMIT;
-  const fname = (name || '').toLowerCase();
+  const fname = file.name.toLowerCase();
   let ecosystem = 'Unknown', deps = null, lockVer = null;
 
-  if (fname === 'package-lock.json' || (ext === 'json' && /"lockfileVersion"/.test(text))) {
-    ecosystem = 'npm (package-lock.json)';
-    let j; try { j = JSON.parse(text); } catch (_) { j = null; }
-    if (j) {
-      lockVer = j.lockfileVersion;
-      if (j.packages) deps = Object.keys(j.packages).filter((k) => k).length;          // v2/v3: keys are paths, '' = root
-      else if (j.dependencies) deps = Object.keys(j.dependencies).length;               // v1
-    }
-  } else if (fname === 'yarn.lock' || /^# THIS IS AN AUTOGENERATED FILE/m.test(text) || /^__metadata:/m.test(text)) {
+  if (fname === 'yarn.lock' || /^# THIS IS AN AUTOGENERATED FILE/m.test(text) || /^__metadata:/m.test(text)) {
     ecosystem = 'Yarn (yarn.lock)';
     const berry = /^__metadata:/m.test(text);
     lockVer = berry ? '2+ (Berry)' : '1 (Classic)';
-    // Each top-level entry is a non-indented line ending in ':' that is not a comment.
-    deps = (text.match(/^[^\s#].*:\s*$/gm) || []).length;
-  } else if (fname === 'cargo.lock' || /^\[\[package\]\]/m.test(text)) {
-    ecosystem = 'Cargo (Cargo.lock)';
+    // Each top-level entry is a non-indented line ending in ':' that is not a
+    // comment; Berry's own __metadata block is not a package.
+    deps = (text.match(/^(?!__metadata:)[^\s#].*:\s*$/gm) || []).length;
+  } else if (/^\[\[package\]\]/m.test(text) || /^(poetry|uv|cargo)\.lock$/.test(fname)) {
+    // Three tools write [[package]] tables. Poetry hashes pyproject.toml into
+    // [metadata]; uv states the Python range at the top of the file.
+    deps = (text.match(/^\[\[package\]\]/gm) || []).length;
     lockVer = (text.match(/^version\s*=\s*(\d+)/m) || [])[1] || null;                    // top-of-file format version
-    deps = (text.match(/^\[\[package\]\]/gm) || []).length;
-  } else if (fname === 'poetry.lock' || /^\[\[package\]\]/m.test(text)) {
-    ecosystem = 'Poetry (poetry.lock)';
-    deps = (text.match(/^\[\[package\]\]/gm) || []).length;
+    if (fname === 'poetry.lock' || /^content-hash\s*=/m.test(text)) {
+      ecosystem = 'Poetry (poetry.lock)';
+      lockVer = (text.match(/^lock-version\s*=\s*"([^"]+)"/m) || [])[1] || null;
+    } else ecosystem = fname === 'uv.lock' || /^requires-python\s*=/m.test(text) ? 'uv (uv.lock)' : 'Cargo (Cargo.lock)';
   } else if (fname === 'gemfile.lock' || /^GEM\b/m.test(text) || /^DEPENDENCIES\b/m.test(text)) {
     ecosystem = 'Bundler (Gemfile.lock)';
     // Specs are indented 4 spaces under GEM/specs; direct deps live under DEPENDENCIES.
     const direct = (text.match(/^ {2}\w[^\s].*$/gm) || []);
     deps = (text.match(/^ {4}\S+ \(/gm) || []).length || direct.length;
-  } else if (fname === 'composer.lock' || (ext === 'json' && /"packages"/.test(text) && /"content-hash"/.test(text))) {
+  } else if (fname === 'composer.lock') {
     ecosystem = 'Composer (composer.lock)';
     let j; try { j = JSON.parse(text); } catch (_) { j = null; }
     if (j) deps = (j.packages || []).length + (j['packages-dev'] || []).length;
-  } else if (fname === 'pnpm-lock.yaml' || /^lockfileVersion:/m.test(text)) {
-    ecosystem = 'pnpm (pnpm-lock.yaml)';
-    lockVer = (text.match(/^lockfileVersion:\s*['"]?([\d.]+)/m) || [])[1] || null;
-    deps = (text.match(/^ {2}\/[^:]+:/gm) || []).length || (text.match(/^ {2}\S.*:\s*$/gm) || []).length;
   } else if (fname === 'gopkg.lock' || /\[\[projects\]\]/m.test(text)) {
     ecosystem = 'Go dep (Gopkg.lock)';
     deps = (text.match(/^\[\[projects\]\]/gm) || []).length;
-  } else if (fname === 'flake.lock' || (ext === 'json' && /"nodes"/.test(text) && /"narHash"/.test(text))) {
+  } else if (fname === 'flake.lock') {
     ecosystem = 'Nix flake (flake.lock)';
     let j; try { j = JSON.parse(text); } catch (_) { j = null; }
     if (j && j.nodes) deps = Object.keys(j.nodes).length - 1;                            // minus the synthetic root node
@@ -587,32 +484,6 @@ async function parseLock(file: File, ext: string, name: string) {
   if (deps != null) out['Locked packages'] = deps.toLocaleString();
   const hasIntegrity = /integrity|sha512-|sha256:|narHash|checksum\s*=/.test(text);
   if (hasIntegrity) out['Integrity hashes'] = 'present';
-  return out;
-}
-
-// ---------- JSON supersets (JSON5 / JSONC / Hjson) ----------
-async function parseJsonSuperset(file: File, ext: string) {
-  const text = await file.text();
-  const labels: Record<string, string> = { json5: 'JSON5', jsonc: 'JSON with Comments (JSONC)', hjson: 'Hjson' };
-  // Strip comments crudely so we can count keys without a full lenient parser.
-  const stripped = text
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/(^|[^:])\/\/[^\n]*/g, '$1');
-  const lineComments = (text.match(/(^|[^:])\/\/[^\n]*/gm) || []).length;
-  const blockComments = (text.match(/\/\*[\s\S]*?\*\//g) || []).length;
-  const trailingCommas = (text.match(/,\s*[}\]]/g) || []).length;
-  // Approximate top-level key count: "key":  /  key:  (Hjson) before first nesting.
-  const keys = (stripped.match(/(^|[,{]\s*)("?[A-Za-z_$][\w$-]*"?)\s*:/gm) || []).length;
-  const out: Row = {
-    'Format': labels[ext] || 'JSON superset',
-    'Size': fmtBytes(file.size),
-    'Comments': (lineComments + blockComments) + (lineComments + blockComments ? ' (' + lineComments + ' line, ' + blockComments + ' block)' : ''),
-    'Trailing commas': trailingCommas,
-    'Keys (approx)': keys,
-  };
-  // Does it parse as strict JSON too? (JSONC/JSON5 often do.)
-  let strict = false; try { JSON.parse(text); strict = true; } catch (_) {}
-  out['Strict-JSON valid'] = strict ? 'yes' : 'no (uses superset features)';
   return out;
 }
 
@@ -746,9 +617,9 @@ async function parseBson(file: File) {
   const docLen = r.u32At(0);
   if (docLen < 5 || (docLen > file.size && docLen > b.length)) return null;
   r.seek(4);
-  const types: any = {}; const keys = []; let n = 0;
+  const types: any = {}; const keys = []; let n = 0, known = true;
   try {
-    while (!r.eof && n < 5000) {
+    while (!r.eof && n < 5000 && known) {
       const t = r.u8();
       if (t === 0x00) break;
       const name = r.cstr();
@@ -766,7 +637,7 @@ async function parseBson(file: File) {
         case 0x03: case 0x04: case 0x0f: { const sl = r.u32At(r.pos); r.skip(sl); break; }
         case 0x05: { const sl = r.u32(); r.skip(1 + sl); break; }
         case 0x0b: { r.cstr(); r.cstr(); break; }
-        default: n = 5000;                                    // unknown type, stop
+        default: known = false;                               // unknown type, its length too: stop
       }
     }
   } catch (_) {}
@@ -787,10 +658,12 @@ function pbWalk(b: Uint8Array, start: number, end: number, depth: number, lines:
   while (cur.i < end && stats.fields < 4000) {
     const tag = uleb(b, cur);
     if (tag === 0 && cur.i >= end) break;
+    if (cur.i > end) return depth === 0 && stats.fileSize > end;   // a tag cut in half
     const field = Math.floor(tag / 8);
     const wire = tag & 7;
     if (field === 0 || wire > 5) return false;                // not protobuf
     stats.fields++;
+    if (depth === 0) stats.top++;
     let detail = '';
     if (wire === 0) { const v = uleb(b, cur); detail = '= ' + v; }
     else if (wire === 1) { cur.i += 8; detail = '(64-bit)'; }
@@ -798,7 +671,8 @@ function pbWalk(b: Uint8Array, start: number, end: number, depth: number, lines:
     else if (wire === 2) {
       const len = uleb(b, cur);
       const s = cur.i, e = cur.i + len;
-      if (e > end) return false;
+      // Past the part we read but inside the file: a clean stop, not a bad field.
+      if (e > end) return depth === 0 && e <= stats.fileSize;
       // Heuristic: printable text vs nested message vs bytes.
       let printable = 0;
       for (let i = s; i < Math.min(e, s + 64); i++) { const c = b[i]; if (c === 9 || c === 10 || (c >= 32 && c < 127)) printable++; }
@@ -825,12 +699,12 @@ function pbWalk(b: Uint8Array, start: number, end: number, depth: number, lines:
 async function parsePb(file: File, ext: string) {
   const b = await readSlice(file, 0, 131072);
   if (!b.length) return null;
-  const lines: string[] = []; const stats: PbStats = { fields: 0, wires: {} };
+  const lines: string[] = []; const stats: PbStats = { fields: 0, top: 0, fileSize: file.size, wires: {} };
   const ok = pbWalk(b, 0, b.length, 0, lines, stats);
   if (!ok || stats.fields === 0) return null;
   const out: Row = {
     'Format': ext === 'desc' ? 'Protobuf FileDescriptorSet (.desc)' : 'Protobuf wire-format message',
-    'Top-level fields': stats.fields.toLocaleString() + (stats.fields >= 4000 ? '+ (budget reached)' : ''),
+    'Top-level fields': stats.top.toLocaleString() + (stats.fields >= 4000 ? '+ (budget reached)' : file.size > b.length ? '+ (first ' + fmtBytes(b.length) + ')' : ''),
     'Wire types': Object.entries(stats.wires).map(([k, v]) => k + ' (' + v + ')').join(', '),
     'Note': 'Decoded from the raw wire format - no .proto schema, so field names are unknown.',
   };
@@ -890,7 +764,7 @@ async function parsePickle(file: File) {
   const FIXED: Record<number, number> = {
     0x4a: 4, 0x4b: 1, 0x4d: 2, 0x47: 8, 0x82: 1, 0x83: 2, 0x84: 4, // BININT*, BINFLOAT, EXT1/2/4
   };
-  const NOARG = new Set([0x28, 0x30, 0x31, 0x32, 0x4e, 0x52, 0x5d, 0x61, 0x62, 0x64, 0x7d, 0x65, 0x6c, 0x29, 0x74,
+  const NOARG = new Set([0x28, 0x30, 0x31, 0x32, 0x4e, 0x51 /* BINPERSID */, 0x52, 0x5d, 0x61, 0x62, 0x64, 0x7d, 0x65, 0x6c, 0x29, 0x74,
     0x73, 0x75, 0x6f, 0x81, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8f, 0x90, 0x91, 0x92, 0x97, 0x98]);
   try {
     while (cur.i < b.length && scanned < 50000) {
@@ -953,15 +827,8 @@ async function parseNpz(file: File) {
     let desc = '';
     try {
       const bytes = await zip.bytes(e.name);
-      if (bytes && bytes[0] === 0x93 && ascii(bytes, 1, 5) === 'NUMPY') {
-        const major = bytes[6];
-        const r = new Reader(bytes, true); r.seek(8);
-        const hlen = major >= 2 ? r.u32() : r.u16();
-        const hdr = new TextDecoder('latin1').decode(bytes.subarray(r.tell(), r.tell() + hlen));
-        const dtype = (hdr.match(/'descr':\s*'([^']+)'/) || [])[1] || '?';
-        const shape = (hdr.match(/'shape':\s*\(([^)]*)\)/) || [])[1] || '';
-        desc = dtype + ' (' + shape.replace(/\s+/g, '') + ')';
-      }
+      const h = bytes && npyHeader(bytes);
+      if (h) desc = h.dtype + ' (' + h.shape.replace(/\s+/g, '') + ')';
     } catch (_) {}
     lines.push(e.name.replace(/\.npy$/i, '') + '  ' + desc);
   }
@@ -1006,44 +873,41 @@ async function parseJavaArchive(file: File, ext: string) {
 // ---------- Text IDL schemas: FlatBuffers / Thrift / Cap'n Proto / HCL ----------
 async function parseFbs(file: File) {
   const text = await file.text();
-  const cnt = (kw: string) => (text.match(new RegExp('^\\s*' + kw + '\\s+\\w+', 'gm')) || []).length;
   return {
     'Format': 'FlatBuffers schema (.fbs)',
     'Namespace': (text.match(/namespace\s+([\w.]+)/) || [])[1] || '-',
-    'Tables': cnt('table'),
-    'Structs': cnt('struct'),
-    'Enums': cnt('enum'),
-    'Unions': cnt('union'),
+    'Tables': cnt(text, 'table'),
+    'Structs': cnt(text, 'struct'),
+    'Enums': cnt(text, 'enum'),
+    'Unions': cnt(text, 'union'),
     'root_type': (text.match(/root_type\s+([\w.]+)/) || [])[1] || '-',
   };
 }
 async function parseThrift(file: File) {
   const text = await file.text();
-  const cnt = (kw: string) => (text.match(new RegExp('^\\s*' + kw + '\\s+\\w+', 'gm')) || []).length;
   const services = Array.from(text.matchAll(/^\s*service\s+(\w+)/gm)).map((m) => m[1]);
   return {
     'Format': 'Apache Thrift IDL (.thrift)',
     'Namespaces': (text.match(/^\s*namespace\s+/gm) || []).length,
-    'Structs': cnt('struct'),
-    'Enums': cnt('enum'),
-    'Exceptions': cnt('exception'),
-    'Unions': cnt('union'),
-    'Typedefs': cnt('typedef'),
+    'Structs': cnt(text, 'struct'),
+    'Enums': cnt(text, 'enum'),
+    'Exceptions': cnt(text, 'exception'),
+    'Unions': cnt(text, 'union'),
+    'Typedefs': cnt(text, 'typedef'),
     'Services': services.length + (services.length ? ': ' + services.join(', ') : ''),
     'Methods': (text.match(/^\s*\w[\w<>, .]*\s+\w+\s*\(/gm) || []).length,
   };
 }
 async function parseCapnp(file: File) {
   const text = await file.text();
-  const cnt = (kw: string) => (text.match(new RegExp('^\\s*' + kw + '\\s+\\w+', 'gm')) || []).length;
   return {
     'Format': "Cap'n Proto schema (.capnp)",
     'File ID': (text.match(/@0x([0-9a-fA-F]+)\s*;/) || [])[1] ? '0x' + (text.match(/@0x([0-9a-fA-F]+)\s*;/) || [])[1] : '-',
-    'Structs': cnt('struct'),
-    'Enums': cnt('enum'),
-    'Interfaces': cnt('interface'),
-    'Consts': cnt('const'),
-    'Annotations': cnt('annotation'),
+    'Structs': cnt(text, 'struct'),
+    'Enums': cnt(text, 'enum'),
+    'Interfaces': cnt(text, 'interface'),
+    'Consts': cnt(text, 'const'),
+    'Annotations': cnt(text, 'annotation'),
   };
 }
 async function parseHcl(file: File) {
@@ -1102,8 +966,8 @@ async function parseRdb(file: File) {
     'Format': 'Redis RDB dump',
     'RDB version': ver,
   };
-  // Scan early opcodes for aux fields (0xFA) and SELECTDB (0xFE).
-  const aux = []; let dbs = 0;
+  // Scan the aux fields (opcode 0xFA) that come before the first database.
+  const aux = [];
   const cur = { i: 9 };
   function rstr() {                                          // length-prefixed string (subset of RDB encodings)
     if (cur.i >= b.length) return null;
@@ -1112,16 +976,20 @@ async function parseRdb(file: File) {
     if (type === 0) len = first & 0x3f;
     else if (type === 1) { len = ((first & 0x3f) << 8) | b[cur.i++]; }
     else if (type === 2) { len = (b[cur.i] << 24) | (b[cur.i + 1] << 16) | (b[cur.i + 2] << 8) | b[cur.i + 3]; cur.i += 4; }
-    else { cur.i += 1; return '(int-encoded)'; }             // special encoding, skip 1 byte approx
+    else {                                                   // 0xC0-0xC2: a signed 1, 2 or 4-byte integer
+      const n = [1, 2, 4][first & 0x3f];
+      if (!n) throw new Error('compressed string');
+      let v = 0;
+      for (let k = 0; k < n; k++) v |= b[cur.i++] << (8 * k);
+      return String(v << (32 - 8 * n) >> (32 - 8 * n));
+    }
     const s = ascii(b, cur.i, Math.min(len, 64)); cur.i += len; return s;
   }
   try {
     let guard = 0;
     while (cur.i < b.length && guard++ < 50) {
-      const op = b[cur.i];
-      if (op === 0xfa) { cur.i++; const k = rstr(); const v = rstr(); if (k != null && aux.length < 20) aux.push(k + ' = ' + v); }
-      else if (op === 0xfe) { cur.i++; dbs++; const num = b[cur.i] < 0xc0 ? (b[cur.i] & 0x3f) : 0; cur.i++; }
-      else break;
+      if (b[cur.i++] !== 0xfa) break;
+      const k = rstr(); const v = rstr(); if (k != null && aux.length < 20) aux.push(k + ' = ' + v);
     }
   } catch (_) {}
   if (aux.length) out['Aux fields'] = aux.length;
@@ -1193,7 +1061,7 @@ async function parseOrc(file: File) {
   };
 }
 
-// ---------- dispatch ----------
+// ---------- PowerShell ----------
 // PowerShell scripts (.ps1), modules (.psm1) and data files (.psd1). Pulls the
 // comment-based help synopsis, #Requires directives, function/parameter counts,
 // CmdletBinding and the Authenticode signature marker; .psd1 manifests surface a
@@ -1204,7 +1072,6 @@ async function parsePowerShell(file: File, ext: string) {
   out['Format'] = ext === 'psm1' ? 'PowerShell module' : ext === 'psd1' ? 'PowerShell data file (manifest)' : 'PowerShell script';
 
   // #Requires directives.
-  const requires = (text.match(/^\s*#Requires\b.*$/gim) || []).map((s) => s.replace(/^\s*#Requires\s+/i, '').trim());
   const psVer = (text.match(/#Requires\s+-Version\s+([\d.]+)/i) || [])[1];
   if (psVer) out['Min PowerShell'] = psVer;
   if (/#Requires\s+-RunAsAdministrator/i.test(text)) out['Elevation'] = 'Requires administrator';
@@ -1534,45 +1401,6 @@ async function parseTypeScript(file: File, ext: string) {
   return out;
 }
 
-// ---------- ONNX model (.onnx) ----------
-// ONNX models are protobuf-encoded ModelProto messages. Without the schema we
-// scan the top-level fields we care about: ir_version (1, varint), producer_name
-// (2, string), producer_version (3, string), domain (4), model_version (5),
-// opset_import (8). Enough to identify the framework that exported the model.
-const ONNX_IR: Record<number, string> = { 3: '1.1', 4: '1.5', 5: '1.6', 6: '1.7', 7: '1.9', 8: '1.11', 9: '1.13', 10: '1.15', 11: '1.17' };
-async function parseOnnx(file: File) {
-  const buf = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
-  let p = 0;
-  const varint = () => { let shift = 0, v = 0n; while (p < buf.length) { const b = buf[p++]; v |= BigInt(b & 0x7f) << BigInt(shift); if (!(b & 0x80)) break; shift += 7; } return v; };
-  const out: Row = { 'Format': 'ONNX model (.onnx)', 'Type': 'Open Neural Network Exchange' };
-  let opsets = 0;
-  try {
-    while (p < buf.length) {
-      const key = Number(varint());
-      const field = key >> 3, wire = key & 7;
-      if (field === 0 || field > 20) break;
-      if (wire === 0) {                       // varint
-        const v = varint();
-        if (field === 1) out['IR version'] = ONNX_IR[Number(v)] ? ONNX_IR[Number(v)] + ' (ir ' + v + ')' : 'ir ' + v;
-        if (field === 5) out['Model version'] = String(v);
-      } else if (wire === 2) {                // length-delimited
-        const len = Number(varint());
-        if (len < 0 || p + len > buf.length) { p += Math.max(0, len); if (field !== 2 && field !== 3 && field !== 4) continue; else break; }
-        const slice = buf.subarray(p, p + len); p += len;
-        if (field === 2) out['Exported by'] = ascii(slice, 0, slice.length);
-        else if (field === 3) out['Producer version'] = ascii(slice, 0, slice.length);
-        else if (field === 4 && slice.length) out['Domain'] = ascii(slice, 0, slice.length);
-        else if (field === 8) opsets++;       // opset_import (count them)
-      } else if (wire === 5) { p += 4; }
-      else if (wire === 1) { p += 8; }
-      else break;
-    }
-  } catch (_) {}
-  if (opsets) out['Opset imports'] = opsets + (opsets >= 1 ? '+ (in header)' : '');
-  out['Note'] = 'A trained neural-network graph in the framework-neutral ONNX format (PyTorch, TensorFlow, scikit-learn and others export to it). Protobuf-encoded; header scanned in-browser.';
-  return out;
-}
-
 // ---------- Native module (.node) / dynamic library (.dylib) ----------
 const MACHO_CPU: Record<number, string> = { 7: 'x86', 0x01000007: 'x86-64', 12: 'ARM', 0x0100000c: 'ARM64', 0x01000012: 'PowerPC64' };
 async function parseNativeBinary(file: File, ext: string) {
@@ -1755,7 +1583,6 @@ export const PARSERS: Record<string, ParseFn> = {
   pc: (c) => parsePkgConfig(c.file),
   dsd: (c) => parseDsdShader(c.file),
   template: (c) => parseTemplate(c.file),
-  onnx: (c) => parseOnnx(c.file),
   node: (c) => parseNativeBinary(c.file, c.ext),
   dylib: (c) => parseNativeBinary(c.file, c.ext),
   ldb: (c) => parseLevelDb(c.file),
@@ -1768,8 +1595,6 @@ export const PARSERS: Record<string, ParseFn> = {
   ts: (c) => parseTypeScript(c.file, c.ext),
   mts: (c) => parseTypeScript(c.file, c.ext),
   jwt: (c) => parseJwt(c.file),
-  har: (c) => parseHar(c.file),
-  ipynb: (c) => parseIpynb(c.file),
   jsonl: (c) => parseJsonl(c.file),
   ndjson: (c) => parseJsonl(c.file),
   diff: (c) => parseDiff(c.file),
@@ -1777,15 +1602,10 @@ export const PARSERS: Record<string, ParseFn> = {
   wasm: (c) => parseWasm(c.file),
   class: (c) => parseClass(c.head),
   npy: (c) => parseNpy(c.file),
-  safetensors: (c) => parseSafetensors(c.file),
-  gguf: (c) => parseGguf(c.file),
   map: (c) => parseSourceMap(c.file),
   sql: (c) => parseSql(c.file),
   dump: (c) => parseSql(c.file),
-  lock: (c) => parseLock(c.file, c.ext, c.file && c.file.name),
-  json5: (c) => parseJsonSuperset(c.file, c.ext),
-  jsonc: (c) => parseJsonSuperset(c.file, c.ext),
-  hjson: (c) => parseJsonSuperset(c.file, c.ext),
+  lock: (c) => parseLock(c.file),
   msgpack: (c) => parseMsgpack(c.file),
   mpk: (c) => parseMsgpack(c.file),
   cbor: (c) => parseCbor(c.file),
@@ -1808,7 +1628,6 @@ export const PARSERS: Record<string, ParseFn> = {
   feather: (c) => parseArrow(c.file),
   parquet: (c) => parseParquet(c.file),
   orc: (c) => parseOrc(c.file),
-  sln: (c) => parseSln(c.file),
   csproj: (c) => parseDotnetProj(c.file),
   vbproj: (c) => parseDotnetProj(c.file),
   fsproj: (c) => parseDotnetProj(c.file),

@@ -27,15 +27,26 @@ class Wire {
         let shift = 0, v = 0;
         while (this.p < this.end) {
             const b = this.buf[this.p++];
-            // Above 2^53 a JS number stops being exact. Nothing here (field numbers,
-            // lengths, dimensions, versions) goes near that, and the alternative is a
-            // BigInt per varint, so the shift is done in floating point deliberately.
+            // Exact up to 2^53, which field numbers, lengths and versions never reach.
+            // A signed int64 value needs int64() below.
             v += (b & 0x7f) * Math.pow(2, shift);
             shift += 7;
             if (!(b & 0x80))
                 break;
         }
         return v;
+    }
+    // A signed int64: a negative one (axis=-1) is stored as its 64-bit two's complement.
+    int64() {
+        let shift = 0n, v = 0n;
+        while (this.p < this.end && shift < 70n) {
+            const b = this.buf[this.p++];
+            v |= BigInt(b & 0x7f) << shift;
+            shift += 7n;
+            if (!(b & 0x80))
+                break;
+        }
+        return BigInt.asIntN(64, v);
     }
     skip(wire) {
         if (wire === 0)
@@ -85,7 +96,7 @@ const DTYPE = {
     7: 'int64', 8: 'string', 9: 'bool', 10: 'float16', 11: 'float64',
     12: 'uint32', 13: 'uint64', 14: 'complex64', 15: 'complex128', 16: 'bfloat16',
 };
-const dimProduct = (dims) => dims.every((d) => typeof d === 'number') ? dims.reduce((a, b) => a * b, 1) : 0;
+const dimProduct = (dims) => dims.every((d) => typeof d === 'number' && d >= 0) ? dims.reduce((a, b) => a * b, 1) : 0;
 // ValueInfoProto: 1 name, 2 type. TypeProto: 1 tensor_type.
 // TypeProto.Tensor: 1 elem_type, 2 shape. TensorShapeProto: 1 dim.
 // Dimension: 1 dim_value (int64), 2 dim_param (string, e.g. "batch_size").
@@ -111,7 +122,7 @@ function readValueInfo(w) {
                                 return;
                             each(sub(sc), (df, dw, dc) => {
                                 if (df === 1 && dw === 0) {
-                                    t.dims.push(dc.varint());
+                                    t.dims.push(Number(dc.int64()));
                                     return true;
                                 }
                                 if (df === 2 && dw === 2) {
@@ -135,13 +146,13 @@ function readTensor(w) {
     const t = { name: '', dtype: '', dims: [], params: 0 };
     each(w, (f, wire, c) => {
         if (f === 1 && wire === 0) {
-            t.dims.push(c.varint());
+            t.dims.push(Number(c.int64()));
             return true;
         }
         if (f === 1 && wire === 2) { // packed dims
             const inner = sub(c);
             while (!inner.atEnd())
-                t.dims.push(inner.varint());
+                t.dims.push(Number(inner.int64()));
             return true;
         }
         if (f === 2 && wire === 0) {
@@ -170,7 +181,7 @@ function readAttr(w) {
             return true;
         }
         if (f === 3 && wire === 0) {
-            value = String(c.varint());
+            value = String(c.int64());
             return true;
         }
         if (f === 4 && wire === 2) {
@@ -182,7 +193,7 @@ function readAttr(w) {
             const inner = sub(c);
             const nums = [];
             while (!inner.atEnd() && nums.length < 8)
-                nums.push(inner.varint());
+                nums.push(inner.int64());
             value = '[' + nums.join(', ') + ']';
             return true;
         }

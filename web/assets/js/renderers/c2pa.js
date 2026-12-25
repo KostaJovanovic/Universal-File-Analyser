@@ -13,12 +13,14 @@
    fragmented across APP11 (FFEB) segments; in PNG it is a `caBX` chunk. The box
    payloads (claim, assertions, signature) are CBOR; the signature is a COSE_Sign1
    whose x5chain header carries the signer's DER certificate(s). */
-import { el, row, rowHelp, wireInfoToggle } from '../core/util.js';
+import { el, row, rowHelp, h3help } from '../core/util.js';
 import { ascii, utf8, findBytes } from '../core/binutil.js';
 import { C2PA_SCAN_EDGE, C2PA_MANIFEST_MAX } from '../core/limits.js';
 // The IPTC "Digital Source Type" newscodes that mean "a model made this". Shared
-// with ai-signals.js so the two cards can never disagree about what counts.
-export const DIGITAL_SOURCE_AI = /(trainedAlgorithmicMedia|compositeWithTrainedAlgorithmicMedia|algorithmicMedia|compositeSyntheticMedia|syntheticMedia)/i;
+// with ai-signals.js so the two cards can never disagree about what counts. Plain
+// 'algorithmicMedia' is left out: IPTC defines it as made by an algorithm NOT based
+// on sampled training data (a fractal, a plotted formula).
+export const DIGITAL_SOURCE_AI = /(trainedAlgorithmicMedia|compositeWithTrainedAlgorithmicMedia|compositeSyntheticMedia|syntheticMedia)/i;
 // Prose that names a generative tool. C2PA writers often put the only AI tell in
 // an action's description or softwareAgent ("Opened by Google Generative AI.")
 // and leave digitalSourceType off that action entirely.
@@ -28,9 +30,10 @@ export const DIGITAL_SOURCE_AI = /(trainedAlgorithmicMedia|compositeWithTrainedA
 // over EXIF/XMP description fields by ai-signals.js, where a caption is prose:
 // "runway" is an aviation noun, "veo" is Spanish for "I see", "pika" is a real
 // animal, "minimax" is a search algorithm, and "Kling" is a surname that turns up
-// in an Artist or credit line. Requiring the version number or the vendor word
-// keeps the product and drops the coincidence.
-export const AI_WORDING = /(generative\s?ai|\bgen\s?ai\b|gemini|nano\s?bana+n+a|firefly|dall[\s.·-]?e\b|midjourney|stable\s?diffusion|imagen\b|ideogram|\bsora\b|\bgrok\b|flux\.1|seedream|copilot\s?designer|\bveo\s?\d\b|google\s?veo|kling\s?(ai|\d)|pika\s?(labs|art|\d)|hailuo|minimax\s?(ai|video)|seedance|dream\s?machine|luma\s?(ai|labs)|runwayml|runway\s?gen-?\d|synthid)/i;
+// in an Artist or credit line, "imagen" is Spanish for "image" and "Gemini" is a
+// constellation and a space programme. Requiring the version number or the vendor
+// word keeps the product and drops the coincidence.
+export const AI_WORDING = /(generative\s?ai|\bgen\s?ai\b|^gemini$|google\s?gemini|gemini[\s-]?(\d\.\d|(\d\s)?(ai|app|flash|pro|ultra|nano|advanced)\b)|nano\s?bana+n+a|firefly|dall[\s.·-]?e\b|midjourney|stable\s?diffusion|google\s?imagen|\bimagen-\d|ideogram|\bsora\b|\bgrok\b|flux\.1|seedream|copilot\s?designer|\bveo\s?\d\b|google\s?veo|kling\s?(ai|\d)|pika\s?(labs|art|\d)|hailuo|minimax\s?(ai|video)|seedance|dream\s?machine|luma\s?(ai|labs)|runwayml|runway\s?gen-?\d|synthid)/i;
 // ---------- extraction: pull the JUMBF manifest-store bytes out of a file ----------
 // JPEG: reassemble the C2PA JUMBF from its APP11 (FFEB) fragments. Each APP11
 // payload is CI(2 "JP") + box-instance(2) + packet-seq(4) + a slice of the box.
@@ -195,8 +198,11 @@ function parseBoxes(b, start, end) {
         let len = (b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3]) >>> 0;
         const type = ascii(b, p + 4, 4);
         let content = p + 8;
-        if (len === 1) { // 64-bit XLBox (we only trust the low 32 bits here)
-            len = (b[p + 8] << 24 | b[p + 9] << 16 | b[p + 10] << 8 | b[p + 11]) >>> 0 || (end - p);
+        if (len === 1) { // 64-bit XLBox: a non-zero high word outruns anything held here
+            if (p + 16 > end)
+                break;
+            const hi = b[p + 8] | b[p + 9] | b[p + 10] | b[p + 11];
+            len = hi ? end - p : (b[p + 12] << 24 | b[p + 13] << 16 | b[p + 14] << 8 | b[p + 15]) >>> 0;
             content = p + 16;
         }
         else if (len === 0) {
@@ -249,8 +255,8 @@ function dataOf(node) {
 // spin a billion-iteration loop or blow the stack. Any violation throws, which
 // the outer try turns into a clean null.
 const CBOR_MAX_DEPTH = 64;
-function decodeCbor(b, offRef) {
-    const st = offRef || { p: 0 };
+function decodeCbor(b) {
+    const st = { p: 0 };
     const need = (n) => { if (!(n >= 0) || st.p + n > b.length)
         throw new Error('CBOR truncated'); };
     const read = (depth) => {
@@ -460,7 +466,7 @@ function certsFromCose(cose) {
     if (cose[1] && typeof cose[1] === 'object')
         headers.push(cose[1]);
     for (const h of headers) {
-        const x5 = h[33] != null ? h[33] : h['33']; // x5chain header label = 33
+        const x5 = h[33]; // x5chain header label = 33
         if (x5 instanceof Uint8Array)
             return [x5];
         if (Array.isArray(x5))
@@ -469,7 +475,7 @@ function certsFromCose(cose) {
     return [];
 }
 function parseManifest(node) {
-    const out = { label: node.label, actions: [], ingredients: [], assertions: [], ai: [] };
+    const out = { actions: [], ingredients: [], assertions: [], ai: [] };
     const assertionStore = findByTag(node.children, 'c2as', 'c2pa.assertions');
     if (assertionStore) {
         for (const a of assertionStore.children || []) {
@@ -493,12 +499,6 @@ function parseManifest(node) {
             else if (/^c2pa\.ingredient/.test(base) && val) {
                 out.ingredients.push({ title: val.title, format: val.format, relationship: val.relationship });
             }
-            else if (/schema-org\.CreativeWork/i.test(base) && val) {
-                out.creativeWork = val;
-            }
-            else if (/training-mining/i.test(base) && val) {
-                out.trainingMining = val;
-            }
         }
     }
     const claimBox = findByTag(node.children, 'c2cl', 'c2pa.claim');
@@ -509,7 +509,6 @@ function parseManifest(node) {
             out.generator = claim.claim_generator || generatorInfo(claim.claim_generator_info);
             out.title = claim['dc:title'] || claim.title;
             out.format = claim['dc:format'] || claim.format;
-            out.instanceId = claim.instanceID || claim['instanceID'];
             out.alg = claim.alg;
         }
     }
@@ -518,10 +517,8 @@ function parseManifest(node) {
         const db = (sigBox.children || []).find((k) => k.type === 'cbor' || k.type === 'uuid');
         const cose = db ? decodeCbor(db.data) : null;
         const certs = certsFromCose(cose);
-        if (certs.length) {
+        if (certs.length)
             out.signer = x509Summary(certs[0]);
-            out.certCount = certs.length;
-        }
     }
     return out;
 }
@@ -579,28 +576,14 @@ export async function readC2pa(file) {
 }
 // ---------- card UI ----------
 const C2PA_HELP = 'Content Credentials (C2PA) is a built-in history that some cameras and editing or AI tools attach to an image: who or what made it and how it was edited, sealed with a digital signature (a tamper-evident stamp). This panel reads that history but does not check the signature itself, so treat it as what the file says about itself - useful background, not proof. It is all read on your device.';
-// `manifests` is optional: pass an already-parsed readC2pa() result to avoid
-// re-reading and re-parsing the file (photo.js shares one read across this card
-// and the AI-signals card). Omit it and the card reads the file itself.
-export async function buildC2paCard(file, manifests) {
-    if (manifests === undefined) {
-        try {
-            manifests = await readC2pa(file);
-        }
-        catch (_) {
-            return null;
-        }
-    }
+// `manifests` is a readC2pa() result: the caller shares one read across this card
+// and the AI-signals card.
+export function buildC2paCard(manifests) {
     if (!manifests || !manifests.length)
         return null;
     const card = el('div', { class: 'anr-card' });
-    const head = el('div', { style: 'display:flex; align-items:center; gap:6px;' });
-    head.appendChild(el('h3', { style: 'margin:0;' }, 'Content Credentials (C2PA)'));
-    const infoBtn = el('button', { type: 'button', class: 'anr-info-btn', title: 'Info' }, '[?]');
-    const help = el('div', { class: 'anr-info-panel is-hidden', html: C2PA_HELP });
-    wireInfoToggle(infoBtn, help);
-    head.appendChild(infoBtn);
-    card.appendChild(head);
+    const [h, help] = h3help('Content Credentials (C2PA)', C2PA_HELP);
+    card.appendChild(h);
     card.appendChild(help);
     manifests.forEach((m, idx) => {
         if (manifests.length > 1)

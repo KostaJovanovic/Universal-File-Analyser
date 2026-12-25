@@ -7,9 +7,9 @@
    - Procreate       -> QuickLook/Thumbnail.png (a capped preview), with the
      real per-layer artwork stored as private chunked data we can't recompose.
    So we show the embedded preview - a faithful look at the image - alongside
-   whatever canvas metadata the package carries. GIMP .xcf is NOT a ZIP and has
-   no embedded preview, so it stays identification-only. */
-import { el, row, rowHelp, fmtBytes, integrityCard, errorCard, blobImg } from '../core/util.js';
+   whatever canvas metadata the package carries. */
+import { el, row, rowHelp, fmtBytes, integrityCard, errorCard } from '../core/util.js';
+import { previewCard } from './embedded-images.js';
 import { openZip } from './zip.js';
 import { parsePlist } from '../lib/plist.js';
 // Largest entry whose name matches the predicate (by uncompressed size), or null.
@@ -30,25 +30,9 @@ function parseKraMain(text) {
         height: xmlAttr(img, 'height'),
         colorspace: xmlAttr(img, 'colorspacename'),
         xres: xmlAttr(img, 'x-res'),
-        name: xmlAttr(img, 'name'),
         kritaVersion: xmlAttr(text.match(/<DOC\b[^>]*>/i) ? text.match(/<DOC\b[^>]*>/i)[0] : '', 'kritaVersion'),
         layers,
     };
-}
-// Append the embedded preview image as a card with an "analyse this image" hop.
-function appendPreview(resultsEl, bytes, ext, heading) {
-    const mime = 'image/' + (ext === 'jpg' ? 'jpeg' : ext);
-    const blob = new Blob([bytes], { type: mime });
-    const pcard = el('div', { class: 'anr-card' });
-    pcard.appendChild(el('h3', {}, heading || 'Preview'));
-    pcard.appendChild(blobImg(blob, { alt: 'Artwork preview', class: 'anr-iwork-preview' }));
-    const analyse = el('button', { type: 'button', class: 'anr-btn' }, 'Analyse this image');
-    analyse.addEventListener('click', () => {
-        if (window._anrHandleFile)
-            window._anrHandleFile(new File([bytes], 'preview.' + ext, { type: mime }), { nested: true });
-    });
-    pcard.appendChild(analyse);
-    resultsEl.insertBefore(pcard, resultsEl.firstChild);
 }
 async function renderKra(file, zip, resultsEl) {
     let main = null;
@@ -85,7 +69,7 @@ async function renderKra(file, zip, resultsEl) {
     if (png) {
         const bytes = await zip.bytes(png.name).catch(() => null);
         if (bytes) {
-            appendPreview(resultsEl, bytes, 'png', /merged/i.test(png.name) ? 'Merged image' : 'Preview');
+            resultsEl.prepend(previewCard(bytes, 'image/png', /merged/i.test(png.name) ? 'Merged image' : 'Preview', 'preview.png'));
             return;
         }
     }
@@ -139,7 +123,7 @@ async function renderProcreate(file, zip, resultsEl) {
     if (thumb) {
         const bytes = await zip.bytes(thumb.name).catch(() => null);
         if (bytes) {
-            appendPreview(resultsEl, bytes, 'png', 'Preview');
+            resultsEl.prepend(previewCard(bytes, 'image/png', 'Preview', 'preview.png'));
             return;
         }
     }
@@ -192,7 +176,7 @@ async function renderPdn(file, resultsEl) {
     const m = xml.match(/<thumb\s+png="([^"]*)"/i);
     if (m) {
         try {
-            appendPreview(resultsEl, b64ToBytes(m[1]), 'png', 'Preview');
+            resultsEl.prepend(previewCard(b64ToBytes(m[1]), 'image/png', 'Preview', 'preview.png'));
             return;
         }
         catch (_) { }

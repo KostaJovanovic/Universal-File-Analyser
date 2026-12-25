@@ -4,24 +4,17 @@
    XML of .xlsx, so the in-house OOXML reader (xlsx.js) cannot open it. This uses
    the vendored SheetJS community build (pure JS, runs in the browser) purely to
    decode .xlsb into sheets, which we render with the same table UI as .xlsx. */
-import { el, row, fmtBytes, integrityCard, errorCard, tooLargeCard } from '../core/util.js';
-import { loadScript } from '../core/util.js';
+import { el, row, fmtBytes, errorCard, loadScript, tooLargeCard } from '../core/util.js';
+import { colName } from './xlsx.js';
 import { EXCEL_ROWS_MAX, EXCEL_COLS_MAX, SHEET_CELLS_MAX, SHEET_COLS_MAX, WALL_PARSE } from '../core/limits.js';
 const SHEETJS_URL = 'assets/vendor/sheetjs/xlsx.full.min.js';
 async function loadSheetJs() {
-    if (!window.XLSX)
-        await loadScript(SHEETJS_URL);
-    return window.XLSX || null;
-}
-function colName(n) {
-    let s = '';
-    n += 1;
-    while (n > 0) {
-        const m = (n - 1) % 26;
-        s = String.fromCharCode(65 + m) + s;
-        n = Math.floor((n - 1) / 26);
+    try {
+        if (!window.XLSX)
+            await loadScript(SHEETJS_URL);
     }
-    return s;
+    catch (_) { /* reported by the caller */ }
+    return window.XLSX || null;
 }
 export async function renderXlsb(file, resultsEl) {
     resultsEl.hidden = false;
@@ -88,13 +81,13 @@ export async function renderXlsb(file, resultsEl) {
                 const cols = Math.max(1, range.e.c - range.s.c + 1);
                 range.e.r = Math.min(range.e.r, EXCEL_ROWS_MAX - 1, range.s.r + Math.max(1, Math.floor(SHEET_CELLS_MAX / cols)));
                 const clipped = range.e.r < fullEnd.r || range.e.c < fullEnd.c;
-                const maxCol = range.e.c;
+                // Row arrays start at the range's first column, not at column A.
                 const sheetRows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '', blankrows: true, range });
-                const wbHeaders = Array.from({ length: maxCol + 1 }, (_, c) => {
+                const wbHeaders = Array.from({ length: cols }, (_, c) => {
                     const v = (sheetRows[0] || [])[c];
-                    return v == null || v === '' ? colName(c) : String(v);
+                    return v == null || v === '' ? colName(range.s.c + c) : String(v);
                 });
-                const wbRows = sheetRows.slice(1).map((r) => Array.from({ length: maxCol + 1 }, (_, c) => (r[c] == null ? '' : String(r[c]))));
+                const wbRows = sheetRows.slice(1).map((r) => Array.from({ length: cols }, (_, c) => (r[c] == null ? '' : String(r[c]))));
                 if (clipped) {
                     tableWrap.appendChild(el('p', { class: 'anr-hint' }, 'This sheet reaches ' + colName(Math.min(fullEnd.c, EXCEL_COLS_MAX - 1)) + (Math.min(fullEnd.r, EXCEL_ROWS_MAX - 1) + 1) +
                         '. The table below shows the first ' + Math.max(0, wbRows.length).toLocaleString() + ' rows and ' + cols.toLocaleString() + ' columns.'));
@@ -104,7 +97,7 @@ export async function renderXlsb(file, resultsEl) {
                 import('./tablekit.js').then(({ mountTableKit }) => {
                     if (seq !== sheetSeq)
                         return;
-                    tkHandle = mountTableKit(tkHost, { headers: wbHeaders, rows: wbRows, totalRows: wbRows.length }, { sheetName: names[idx] });
+                    tkHandle = mountTableKit(tkHost, { headers: wbHeaders, rows: wbRows }, { sheetName: names[idx] });
                 }).catch(() => { });
             }
             catch (e) {
@@ -144,7 +137,5 @@ export async function renderXlsb(file, resultsEl) {
         metaTbl.appendChild(row('Macros', '⚠ Contains macros (VBA project)'));
     metaCard.appendChild(metaTbl);
     resultsEl.appendChild(metaCard);
-    if (!names.length)
-        resultsEl.appendChild(integrityCard(file));
 }
 //# sourceMappingURL=xlsb.js.map

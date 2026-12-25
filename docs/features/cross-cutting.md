@@ -231,6 +231,19 @@ build), or any element marked `[data-integrity]`, in which case it returns
 the enclosing `.anr-card`. The second shape exists for `photo.js`, which
 keeps the fingerprints as a part inside its Advanced card.
 
+### Timestamp timeline
+
+**What it does.** Lines up every date a file carries - the last-modified date
+from your device plus the ones stored inside it - and flags orders that cannot
+be true, such as a file modified before it was created.
+
+**How to reach it.** Automatic, just above the Integrity card, when a file has
+two or more dates or a provably impossible one. Reads Office and OpenDocument
+files, MP4 / QuickTime and PNG. Built in `timeline-forensic.js`.
+
+**Notes / limits.** Not shown for files opened from inside an archive or for the
+sample files, whose last-modified date is only the moment they were opened.
+
 ### /compare - two-file side-by-side view
 
 **What it does.** Runs two files through their normal full analysis (into

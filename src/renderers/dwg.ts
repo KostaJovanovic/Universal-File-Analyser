@@ -18,11 +18,14 @@ const WASM_DIR = new URL('../../vendor/libredwg/wasm', import.meta.url).href;
    type information of its own, so `any` here is the honest description. */
 let _lib: Promise<{ inst: any; FT: any }> | null = null;
 async function getLib() {
-  if (!_lib) _lib = (async () => {
-    const mod = await import(DIST_URL);
-    const inst = await mod.LibreDwg.create(WASM_DIR);
-    return { inst, FT: mod.Dwg_File_Type };
-  })();
+  if (!_lib) {
+    _lib = (async () => {
+      const mod = await import(DIST_URL);
+      const inst = await mod.LibreDwg.create(WASM_DIR);
+      return { inst, FT: mod.Dwg_File_Type };
+    })();
+    _lib.catch(() => { _lib = null; });   // a failed load is tried again for the next file
+  }
   return _lib;
 }
 

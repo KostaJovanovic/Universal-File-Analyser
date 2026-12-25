@@ -4,7 +4,7 @@
    page geometry of their own (Word/ODF text, spreadsheets, presentations).
 
    Two halves:
-     1. paginateFlow(contentEl, opts) - takes a container of flowing block
+     1. paginateFlow(contentEl) - takes a container of flowing block
         children (paragraphs, headings, tables, images, as docx/odf produce)
         and lays them out onto A4-proportioned page sheets, breaking to a new
         sheet whenever the current one fills up. Returns an array of .anr-page
@@ -18,12 +18,12 @@
    Callers that already have natural pages (one slide / one sheet each) build
    the .anr-page nodes themselves and skip straight to pagedPreviewCard.
    ============================================================================ */
-import { el, row, openOverlayBack, lightboxOpened } from '../core/util.js';
+import { el, row, copyText, openOverlayBack, lightboxOpened } from '../core/util.js';
 import { PAGED_PAGES_MAX, PAGED_TEXT_LINES_MAX } from '../core/limits.js';
 // A4 at ~96dpi is 794x1123; we trim to a slightly narrower sheet that reads
 // well inside a card and still keeps the 1:1.414 proportion.
-export const PAGE_W = 760;
-export const PAGE_H = 1075;
+const PAGE_W = 760;
+const PAGE_H = 1075;
 // Build an empty A4 page sheet. `variant` tweaks the look ('slide' = landscape
 // presentation page, 'sheet' = spreadsheet page that may grow tall).
 export function makePage(variant) {
@@ -33,9 +33,7 @@ export function makePage(variant) {
 // Lay flowing block content onto page sheets. Mutates contentEl (moves its
 // children into the returned pages), so callers must read any whole-document
 // text BEFORE calling this.
-export function paginateFlow(contentEl, opts = {}) {
-    const pageH = opts.pageHeight || PAGE_H;
-    const maxPages = opts.maxPages || PAGED_PAGES_MAX;
+export function paginateFlow(contentEl) {
     // Offscreen host so each page can be measured with real layout while hidden.
     const host = el('div', {
         style: 'position:absolute;left:-99999px;top:0;visibility:hidden;width:' + PAGE_W + 'px;'
@@ -83,9 +81,9 @@ export function paginateFlow(contentEl, opts = {}) {
             if (!capacity) {
                 const cs = getComputedStyle(measure);
                 const padV = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
-                // scrollHeight used to be compared against pageH including padding, so the
+                // scrollHeight used to be compared against PAGE_H including padding, so the
                 // usable content height is the sheet minus its own padding.
-                capacity = Math.max(50, pageH - padV);
+                capacity = Math.max(50, PAGE_H - padV);
             }
             const tops = [], heights = [];
             for (const b of chunk) {
@@ -99,7 +97,7 @@ export function paginateFlow(contentEl, opts = {}) {
                 // unless it is the only thing on this one.
                 if (page.childElementCount > 0 && (tops[i] + heights[i] - pageTop) > capacity + 2) {
                     pages.push(page);
-                    if (pages.length >= maxPages) {
+                    if (pages.length >= PAGED_PAGES_MAX) {
                         page = null;
                         truncated = true;
                         break;
@@ -110,17 +108,11 @@ export function paginateFlow(contentEl, opts = {}) {
                 page.appendChild(chunk[i]);
                 used = tops[i] + heights[i] - pageTop;
             }
-            // Whatever a cap break left in the measuring sheet goes with it.
-            if (!page)
-                while (measure.firstChild)
-                    measure.removeChild(measure.firstChild);
         }
-        if (next < blocks.length)
-            truncated = true;
     }
     catch (_) {
         // Fall through with whatever we paginated, keeping any unplaced blocks.
-        // (A maxPages break leaves blocks unplaced deliberately - that path doesn't throw.)
+        // (A page-cap break leaves blocks unplaced deliberately - that path doesn't throw.)
         if (page) {
             while (measure.firstChild)
                 page.appendChild(measure.firstChild);
@@ -177,7 +169,7 @@ export function paginateText(text, opts = {}) {
             container.appendChild(p);
         }
     }
-    return paginateFlow(container, opts);
+    return paginateFlow(container);
 }
 // The document reader. Every page sits in one scrolling column, the way Google
 // Drive's and PDF.js's viewers work: scroll or swipe to read on, and the counter
@@ -425,7 +417,7 @@ function buildDocViewer() {
 // scale, height cap, box width) derives from this, so the tile stays
 // self-consistent at any width - and the ghost sheets below use it too, so the
 // swap from placeholder to real pages doesn't shift the layout.
-export function thumbWidth() {
+function thumbWidth() {
     const vw = (typeof window !== 'undefined' && window.innerWidth) || 1024;
     return vw <= 560 ? Math.max(132, Math.floor((vw - 48 - 16) / 2)) : 200;
 }
@@ -444,13 +436,13 @@ function ghostSheet(w, h) {
 // and without a placeholder the results look finished, then shove everything down
 // when a tall card lands on top of them. Callers keep the returned node and
 // `.replaceWith()` the real card (or the "nothing to preview" one) onto it.
-// opts: { title, note, count }
+// opts: { note, count }
 export function pagePreviewSkeleton(opts = {}) {
     const count = Math.max(1, Math.min(opts.count || 4, 12));
     const w = thumbWidth();
     const h = Math.round(w * (PAGE_H / PAGE_W));
     const card = el('div', { class: 'anr-card' });
-    card.appendChild(el('h3', {}, opts.title || 'Page previews'));
+    card.appendChild(el('h3', {}, 'Page previews'));
     card.appendChild(el('p', { class: 'anr-hint' }, opts.note || 'Preparing pages…'));
     const grid = el('div', { class: 'anr-page-grid' });
     for (let i = 0; i < count; i++) {
@@ -467,15 +459,13 @@ export function pagePreviewSkeleton(opts = {}) {
 }
 // Build the "Page previews" card from an array of .anr-page nodes. Pages are
 // revealed in batches so a long document doesn't lay out every sheet up front.
-// opts: { title, label, initial, batch }
+// opts: { label }
 export function pagedPreviewCard(pages, opts = {}) {
-    const title = opts.title || 'Page previews';
     const label = opts.label || 'Page';
-    const batch = opts.batch || 12;
-    const initial = opts.initial || Math.min(pages.length, 12);
+    const batch = 12;
     const THUMB_W = thumbWidth();
     const card = el('div', { class: 'anr-card' });
-    card.appendChild(el('h3', {}, title));
+    card.appendChild(el('h3', {}, 'Page previews'));
     if (!pages.length) {
         card.appendChild(el('p', { class: 'anr-hint' }, 'No content to preview.'));
         return card;
@@ -527,19 +517,19 @@ export function pagedPreviewCard(pages, opts = {}) {
     }
     moreBtn.addEventListener('click', () => reveal(shown + batch));
     allBtn.addEventListener('click', () => reveal(pages.length));
-    reveal(initial);
+    reveal(batch);
     return card;
 }
 // Build a "Text content" card of per-page, selectable + copyable text blocks
 // (the same shape the PDF viewer uses), revealed in batches. `pageTexts` is one
-// string per page. opts: { title, label, initial, batch }
+// string per page. opts: { label }
 export function pagedTextCard(pageTexts, opts = {}) {
     const label = opts.label || 'Page';
-    const batch = opts.batch || 5;
+    const batch = 5;
     const total = pageTexts.length;
     const lower = label.toLowerCase();
     const card = el('div', { class: 'anr-card' });
-    card.appendChild(el('h3', {}, opts.title || 'Text content'));
+    card.appendChild(el('h3', {}, 'Text content'));
     const all = pageTexts.join('\n\n');
     const words = all.trim() ? all.trim().split(/\s+/).filter(Boolean).length : 0;
     const tbl = el('table', { class: 'anr-readout' });
@@ -548,13 +538,7 @@ export function pagedTextCard(pageTexts, opts = {}) {
     card.appendChild(tbl);
     const copyAll = el('button', { type: 'button', class: 'anr-btn', style: 'margin:8px 0;' }, 'Copy all text');
     copyAll.addEventListener('click', async () => {
-        try {
-            await navigator.clipboard.writeText(all);
-            copyAll.textContent = 'Copied ✓';
-        }
-        catch (_) {
-            copyAll.textContent = 'Copy failed';
-        }
+        copyAll.textContent = await copyText(all) ? 'Copied ✓' : 'Copy failed';
         setTimeout(() => { copyAll.textContent = 'Copy all text'; }, 2000);
     });
     card.appendChild(copyAll);
@@ -580,13 +564,7 @@ export function pagedTextCard(pageTexts, opts = {}) {
         if (t) {
             const cp = el('button', { type: 'button', class: 'anr-btn anr-btn-sm' }, 'Copy');
             cp.addEventListener('click', async () => {
-                try {
-                    await navigator.clipboard.writeText(t);
-                    cp.textContent = 'Copied';
-                }
-                catch (_) {
-                    cp.textContent = 'Failed';
-                }
+                cp.textContent = await copyText(t) ? 'Copied' : 'Failed';
                 setTimeout(() => { cp.textContent = 'Copy'; }, 1500);
             });
             head.appendChild(cp);
@@ -610,7 +588,7 @@ export function pagedTextCard(pageTexts, opts = {}) {
     }
     moreBtn.addEventListener('click', () => reveal(shown + batch));
     allBtn.addEventListener('click', () => reveal(total));
-    reveal(Math.min(total, opts.initial || 5));
+    reveal(batch);
     return card;
 }
 //# sourceMappingURL=paged.js.map

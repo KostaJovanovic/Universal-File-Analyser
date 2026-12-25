@@ -14,10 +14,10 @@
    the browser handles those normally and they don't occur in the carve set here.
 
    Pure and DOM-free: takes a Uint8Array, returns { width, height, data (RGBA),
-   rows } or null, so it runs under a Node test harness against real images. */
+   rows } or null. */
 import { SALVAGE_MAX_EDGE, SALVAGE_MAX_PIXELS } from '../core/limits.js';
 // Natural-order position of each coefficient in zig-zag sequence.
-const ZIG = [
+export const ZIG = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
     12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
     35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
@@ -59,16 +59,20 @@ function buildHuff(counts, values) {
 }
 // The standard JPEG Huffman tables (Annex K), used when a scan cites a table the
 // file never defined - the Motion-JPEG case (a frame, or a mid-stream thumbnail),
-// where the tables live once in the container. Indexed [luma, chroma].
-const STD = (() => {
+// where the tables live once in the container. `tcth` is the DHT class/id byte.
+export const STD_HUFFMAN = (() => {
     const DCV = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
     const ACL = [1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250];
     const ACC = [0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193, 9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249, 250];
-    return {
-        dc: [buildHuff([0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], DCV), buildHuff([0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0], DCV)],
-        ac: [buildHuff([0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d], ACL), buildHuff([0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77], ACC)],
-    };
+    return [
+        { tcth: 0x00, counts: [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], values: DCV }, // DC luma
+        { tcth: 0x01, counts: [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0], values: DCV }, // DC chroma
+        { tcth: 0x10, counts: [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d], values: ACL }, // AC luma
+        { tcth: 0x11, counts: [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77], values: ACC }, // AC chroma
+    ];
 })();
+const [dcL, dcC, acL, acC] = STD_HUFFMAN.map((t) => buildHuff(t.counts, t.values));
+const STD = { dc: [dcL, dcC], ac: [acL, acC] };
 // Reads bits MSB-first out of the entropy stream, transparently un-stuffing FF00 and
 // stopping cleanly at any real marker (restart, EOI, or corruption). `hitMarker`
 // tells the decode loop the stream ended so it can finish the partial picture.
@@ -426,7 +430,8 @@ export function detectCorruptCut(data, w, h, rows = h) {
 // Decode as much of the baseline scan as survives. Returns RGBA + how many pixel
 // rows are real (the rest is mid-grey fill); `thumb` is set when the returned image
 // is the file's embedded thumbnail (its full-size image could not be decoded), and
-// `corrupt` when the scan desynced into garbage that was detected and greyed out.
+// `corrupt` when the scan desynced into garbage (kept, with `realRows` marking where
+// the real picture ends).
 export function decodeJpegPartial(bytes, allowThumb = true) {
     // Last resort when the main image yields nothing (its body was overwritten but the
     // header cluster, with its EXIF thumbnail, survived): decode that thumbnail. It's
@@ -532,11 +537,6 @@ export function decodeJpegPartial(bytes, allowThumb = true) {
     // caption it honestly: below the break it's decoder noise, not the actual photo.
     const cut = detectCorruptCut(out, width, height, rows);
     if (cut >= 0 && cut < rows) {
-        if (cut === 0) {
-            const b = bail();
-            if (b)
-                return b;
-        } // garbage from the very top - prefer the thumbnail
         return { width, height, data: out, rows, corrupt: true, realRows: cut };
     }
     return { width, height, data: out, rows };

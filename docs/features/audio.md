@@ -130,7 +130,8 @@ audio (the card is omitted only if no panel has anything to show). The
 lossless spectral panels derive from one long-average (Welch) spectrum of the
 whole file. Built in `audio-forensics.js` (`loudnessR128`, `truePeakDb`,
 `analyzeTranscode`, `analyzeMainsHum`, `analyzeUltrasonic`, `detectDtmf`);
-rendered by `audio.js` (the `aAdvPanel` helper mirrors video's `vAdvPanel`).
+rendered by `audio.js` (each part is an `advPanel()` from `media-ui.js`, shared
+with photo and video).
 
 **Notes / limits.** The lossy-source cutoff and its bitrate mapping are
 approximate (encoders and settings vary); a "likely lossy source" verdict on

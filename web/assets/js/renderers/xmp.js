@@ -198,7 +198,7 @@ export async function renderXmp(file, resultsEl) {
     // else the sidecar's own basename with the .xmp suffix peeled off.
     const rawName = get('crs:RawFileName') || (file.name.replace(/\.xmp$/i, '') || null);
     const ratingN = num(get('xmp:Rating'));
-    const rating = ratingN != null ? (ratingN > 0 ? '★'.repeat(Math.min(5, Math.round(ratingN))) + '☆'.repeat(Math.max(0, 5 - Math.round(ratingN))) + `  (${ratingN})` : 'unrated (0)') : null;
+    const rating = ratingN != null ? (ratingN > 0 ? '★'.repeat(Math.min(5, Math.round(ratingN))) + '☆'.repeat(Math.max(0, 5 - Math.round(ratingN))) + `  (${ratingN})` : ratingN < 0 ? 'rejected (-1)' : 'unrated (0)') : null;
     const idCard = el('div', { class: 'anr-card' });
     idCard.appendChild(el('h3', {}, 'XMP develop sidecar'));
     idCard.appendChild(buildReadout([

@@ -25,6 +25,7 @@ const GM = [
 function fmtDur(sec) {
     if (!isFinite(sec) || sec <= 0)
         return '-';
+    sec = Math.round(sec * 10) / 10; // round before splitting, or 119.97 reads 1:60.0
     const m = Math.floor(sec / 60), s = sec % 60;
     return m + ':' + s.toFixed(1).padStart(4, '0');
 }

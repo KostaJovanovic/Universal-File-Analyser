@@ -22,16 +22,9 @@
      Pad   (2): pascal-name block + main block (layer@0 x@13 y@17 sizeX@21 sizeY@25 hole@45 shape@49 rot@52(f64))
 */
 
-import { el, row, rowHelp, h3help, fmtBytes, errorCard, type ElChild } from '../core/util.js';
+import { el, row, rowHelp, helpTh, h3help, fmtBytes, errorCard, svgEl as svg, type ElChild } from '../core/util.js';
 import { openCfbf } from '../lib/cfbf.js';
-import { buildViewer, fitBox, grow, safeBox } from './eda-viewer.js';
-
-const SVGNS = 'http://www.w3.org/2000/svg';
-const svg = (tag: string, attrs: Record<string, any>|null) => {
-  const n = document.createElementNS(SVGNS, tag);
-  if (attrs) for (const k in attrs) n.setAttribute(k, attrs[k]);
-  return n;
-};
+import { base, buildViewer, extOfName, fitBox, grow, metaCard, miniMeta, safeBox, sourceCard } from './eda-viewer.js';
 
 // Altium colours are packed BGR integers (R = low byte). Returns a CSS string.
 function bgr(v: string) {
@@ -52,14 +45,16 @@ const LAYER_INFO: Record<number, { name: string; color: string }> = {
   36: { name: 'Bottom Paste',    color: '#37373c' },
   37: { name: 'Top Solder',      color: '#8a1ab0' },
   38: { name: 'Bottom Solder',   color: '#5a1a80' },
+  56: { name: 'Keep-Out',        color: '#9a0a4a' },
+  73: { name: 'Drill Drawing',   color: '#955f10' },
   74: { name: 'Multi-Layer',     color: '#1f6a1f' },
 };
-// Mechanical layers (assembly / courtyard / dimension) cluster in the 57-88
-// range depending on Altium version; give them distinct hues by id.
+// Mechanical 1-16 (assembly / courtyard / dimension) are ids 57-72; give them
+// distinct hues by id.
 const MECH_COLORS = ['#0a8a8a', '#9a0a9a', '#3a8a0a', '#955f10', '#0a6498', '#9a0a4a'];
 function layerInfo(n: number) {
   if (LAYER_INFO[n]) return LAYER_INFO[n];
-  if (n >= 56 && n <= 88) return { name: 'Mechanical ' + (n - 56), color: MECH_COLORS[(n - 56) % MECH_COLORS.length] };
+  if (n >= 57 && n <= 72) return { name: 'Mechanical ' + (n - 56), color: MECH_COLORS[(n - 56) % MECH_COLORS.length] };
   return { name: 'Layer ' + n, color: '#2a5a44' };
 }
 
@@ -77,6 +72,16 @@ function parseFields(bytes: AllowSharedBufferSource|undefined) {
   return f;
 }
 const num = (f: any, k: string, d = 0) => { const v = parseFloat(f[k]); return Number.isFinite(v) ? v : d; };
+// The LOCATION.X1/Y1.. points of a line or wire. The count comes from the file, so
+// it is capped by the number of fields the record really has.
+function locPoints(f: any, count: number) {
+  const pts: number[][] = [];
+  for (let i = 1, n = Math.min(count, Object.keys(f).length); i <= n; i++) {
+    const px = f['LOCATION.X' + i], py = f['LOCATION.Y' + i];
+    if (px != null) pts.push([parseFloat(px), parseFloat(py)]);
+  }
+  return pts;
+}
 // Altium escapes a few XML entities in description text.
 const unesc = (s: string) => (s || '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 
@@ -99,6 +104,9 @@ function schRecords(head: Uint8Array) {
   }
   return out;
 }
+
+// The `<name>/Data` stream of one library item. Paths start with the root storage.
+const LIB_ITEM = /^[^/]+\/([^/]+)\/Data$/;
 
 function parseSchematic(reader: any) {
   const head = reader.readStream('FileHeader');
@@ -140,23 +148,13 @@ function parseSchematic(reader: any) {
           stroke: bgr(f.COLOR), fill: f.ISSOLID === 'T' ? bgr(f.AREACOLOR) : null });
         break;
       case '13': case '6': { // line / polyline
-        const pts = [];
-        const n = num(f, 'LOCATIONCOUNT', 0) || 2;
-        for (let i = 1; i <= n; i++) {
-          const px = f['LOCATION.X' + i], py = f['LOCATION.Y' + i];
-          if (px != null) pts.push([parseFloat(px), parseFloat(py)]);
-        }
+        const pts = locPoints(f, num(f, 'LOCATIONCOUNT', 0) || 2);
         if (!pts.length) pts.push([x, y], [num(f, 'CORNER.X'), num(f, 'CORNER.Y')]);
         objs.push({ kind: 'poly', pts, stroke: bgr(f.COLOR) || '#1a6a5a' });
         break;
       }
       case '27': { // wire
-        const pts = [];
-        const n = num(f, 'LOCATIONCOUNT', 0);
-        for (let i = 1; i <= n; i++) {
-          const px = f['LOCATION.X' + i], py = f['LOCATION.Y' + i];
-          if (px != null) pts.push([parseFloat(px), parseFloat(py)]);
-        }
+        const pts = locPoints(f, num(f, 'LOCATIONCOUNT', 0));
         if (pts.length >= 2) objs.push({ kind: 'wire', pts, stroke: bgr(f.COLOR) || '#10559a' });
         break;
       }
@@ -184,7 +182,10 @@ function parseSchematic(reader: any) {
         break;
     }
   }
-  return { header, objs, parts, params };
+  // A .SchLib keeps each symbol in its own top-level `<name>/Data` stream and only
+  // the index in FileHeader. Those streams are counted, not drawn; a .SchDoc has none.
+  const symbols = reader.entries.filter((e: any) => e.type === 2 && LIB_ITEM.test(e.path)).length;
+  return { header, objs, parts, params, symbols };
 }
 
 // ---- PCB / footprint binary primitives ------------------------------------
@@ -284,8 +285,7 @@ function parseBoard(bytes: AllowSharedBufferSource|undefined) {
     if (vx == null || vy == null) break;
     outline.push([parseFloat(vx) / 1e4, parseFloat(vy) / 1e4]);
   }
-  const mil = (k: string) => { const v = parseFloat(f[k]); return Number.isFinite(v) ? v / 1e4 : null; };
-  return { outline, originX: mil('ORIGINX'), originY: mil('ORIGINY'), fields: f };
+  return { outline, fields: f };
 }
 
 // ---- SVG viewer + geometry helpers -----------------------------------------
@@ -357,6 +357,7 @@ function pcbView(prims: any[], layers: Set<number>, outline: any) {
         n = svg('line', { x1: p.x1, y1: Y(p.y1), x2: p.x2, y2: Y(p.y2), stroke: col, 'stroke-width': Math.max(p.w, 0.5), 'stroke-linecap': 'round' });
         grow(b, p.x1, Y(p.y1)); grow(b, p.x2, Y(p.y2));
       } else if (p.kind === 'arc') {
+        if (!Number.isFinite(p.a1) || !Number.isFinite(p.a2)) continue;
         n = arcPath(p, Y, col); grow(b, p.cx - p.r, Y(p.cy) - p.r); grow(b, p.cx + p.r, Y(p.cy) + p.r);
       } else if (p.kind === 'pad') {
         const x = p.x - p.sx / 2, y = p.y - p.sy / 2;
@@ -366,7 +367,8 @@ function pcbView(prims: any[], layers: Set<number>, outline: any) {
         grow(b, x, Y(y)); grow(b, x + p.sx, Y(y + p.sy));
         if (p.hole > 0) {
           const hole = svg('circle', { cx: p.x, cy: Y(p.y), r: p.hole / 2, fill: '#0b0b0f', 'data-layer': p.layer });
-          g.appendChild(group1(n, p.layer)); g.appendChild(hole);
+          n.setAttribute('data-layer', p.layer);
+          g.appendChild(n); g.appendChild(hole);
           if (p.name) g.appendChild(padLabel(p, Y));
           continue;
         }
@@ -379,7 +381,6 @@ function pcbView(prims: any[], layers: Set<number>, outline: any) {
     return safeBox(b);
   }, { layers: [...layers].sort((a, b) => a - b).map((id) => { const inf = layerInfo(id); return { id, name: inf.name, color: inf.color }; }) });
 }
-function group1(n: SVGElement, layer: string) { n.setAttribute('data-layer', layer); return n; }
 function padLabel(p: any, Y: (v: number) => number) {
   const t = svg('text', { x: p.x, y: Y(p.y) + Math.min(p.sx, p.sy) * 0.18, 'font-size': Math.min(p.sx, p.sy) * 0.5, fill: '#fff', 'text-anchor': 'middle', 'data-layer': p.layer, 'font-weight': 700 });
   t.textContent = p.name; return t;
@@ -388,41 +389,13 @@ function arcPath(p: any, Y: (v: number) => number, col: string) {
   const a1 = p.a1 * Math.PI / 180, a2 = p.a2 * Math.PI / 180;
   const x1 = p.cx + p.r * Math.cos(a1), y1 = p.cy + p.r * Math.sin(a1);
   const x2 = p.cx + p.r * Math.cos(a2), y2 = p.cy + p.r * Math.sin(a2);
-  let sweep = (p.a2 - p.a1); while (sweep < 0) sweep += 360; const large = sweep > 180 ? 1 : 0;
+  // Modulo, not a loop: the angles come from the file and can be as large as 1e30.
+  const large = (((p.a2 - p.a1) % 360) + 360) % 360 > 180 ? 1 : 0;
   // Y is flipped, so the sweep flag flips too (1 -> 0).
   const d = `M ${x1} ${Y(y1)} A ${p.r} ${p.r} 0 ${large} 0 ${x2} ${Y(y2)}`;
   return svg('path', { d, fill: 'none', stroke: col, 'stroke-width': Math.max(p.w, 0.5) });
 }
 
-// ---- metadata cards -------------------------------------------------------
-
-// Rows are [label, value] or [label, value, helpText]; a help string routes the
-// row through rowHelp for a local [?] tooltip (kept out of the shared LABEL_HELP
-// map, which would mis-attach to same-named rows elsewhere).
-function metaCard(title: string, helpText: string, rows: any[][], file: File, extra?: Node) {
-  const card = el('div', { class: 'anr-card' });
-  const [h, help] = h3help(title, helpText);
-  card.appendChild(h); card.appendChild(help);
-  const tbl = el('table', { class: 'anr-readout' });
-  for (const [k, v, htxt] of rows) if (v != null && v !== '') tbl.appendChild(htxt ? rowHelp(k, String(v), htxt) : row(k, String(v)));
-  card.appendChild(tbl);
-  if (extra) card.appendChild(extra);
-  return card;
-}
-// Local column-header [?] tooltip - helpTh is not exported from util.js, so this
-// mirrors it for the table headers that need a plain-language note.
-let _thTipInit = false;
-function helpTh(label: string|null, help: ElChild | ElChild[]) {
-  const th = el('th', {});
-  if (!help) { th.textContent = label; return th; }
-  if (!_thTipInit) { _thTipInit = true; document.addEventListener('click', () => document.querySelectorAll('.anr-tip.is-active').forEach((t) => t.classList.remove('is-active'))); }
-  th.appendChild(document.createTextNode(label + ' '));
-  const btn = el('button', { type: 'button', class: 'anr-tip-btn', title: 'Info' }, '[?]');
-  const tip = el('div', { class: 'anr-tip' }, help);
-  btn.addEventListener('click', (e) => { e.stopPropagation(); const on = tip.classList.contains('is-active'); document.querySelectorAll('.anr-tip.is-active').forEach((t) => t.classList.remove('is-active')); if (!on) tip.classList.add('is-active'); });
-  th.appendChild(btn); th.appendChild(tip);
-  return th;
-}
 
 // ---- entry point ----------------------------------------------------------
 
@@ -452,13 +425,8 @@ export async function renderAltium(file: File, resultsEl: HTMLElement) {
       renderSch(file, reader, resultsEl, ext);
     } else if (ext === 'pcbdoc') {
       renderPcbDoc(file, reader, resultsEl);
-    } else if (ext === 'pcblib') {
-      renderPcbLib(file, reader, resultsEl);
     } else {
-      // sniff by streams present
-      if (reader.readStream('FileHeader') && reader.readStream((e) => /Board6\/Data$/i.test(e.path))) renderPcbDoc(file, reader, resultsEl);
-      else if (reader.readStream((e) => /Board6\/Data$/i.test(e.path)) || reader.readStream((e) => /\/Data$/.test(e.path))) renderPcbLib(file, reader, resultsEl);
-      else renderSch(file, reader, resultsEl, ext);
+      renderPcbLib(file, reader, resultsEl);
     }
   } catch (e) {
     resultsEl.appendChild(errorCard('Could not fully parse this Altium document: ' + (e && e.message)));
@@ -468,42 +436,36 @@ export async function renderAltium(file: File, resultsEl: HTMLElement) {
 // SamacSys ECAD Model wrapper (.epw) - a small text stub the SamacSys / Mouser
 // "ECAD Part Wizard" expands into a real symbol + footprint. The last line is a
 // descriptor: <componentId>/<partId>/<version>/<pinCount>/<parts>/<category>.
+const EPW_SOURCES: Record<string, string> = { ms: 'Mouser', fa: 'Farnell / element14', di: 'Digi-Key', rs: 'RS Components', ar: 'Arrow' };
+function parseEpw(text: string) {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const srcLine = lines.find((l) => /^Source=/i.test(l));
+  const src = srcLine ? srcLine.split('=')[1] : '';
+  const desc = lines.find((l) => /^\d+\/\d+\//.test(l));
+  const [compId, partId, ver, pinCount, units, category] = desc ? desc.split('/') : [];
+  return { compId: compId || lines[0], partId, ver, pinCount, units, category, source: EPW_SOURCES[src.toLowerCase()] || src };
+}
+
 async function renderEpw(file: File, resultsEl: HTMLElement) {
   resultsEl.innerHTML = '';
   let text = '';
   try { text = await file.text(); } catch (_) {}
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const srcLine = lines.find((l) => /^Source=/i.test(l));
-  const source = srcLine ? srcLine.split('=')[1] : '';
-  const SRC: Record<string, string> = { ms: 'Mouser', fa: 'Farnell / element14', di: 'Digi-Key', rs: 'RS Components', ar: 'Arrow' };
-  const desc = lines.find((l) => /^\d+\/\d+\//.test(l));
-  const parts = desc ? desc.split('/') : [];
-  const [compId, partId, ver, pinCount, units, category] = parts;
+  const { compId, partId, ver, pinCount, units, category, source } = parseEpw(text);
 
   resultsEl.appendChild(metaCard('SamacSys ECAD model', 'A small SamacSys ECAD model file (.epw) - a short text pointer that the SamacSys / Mouser "ECAD Part Wizard" turns into a ready-made schematic symbol and PCB footprint for a component. It holds no geometry itself; the matching symbol and footprint, once imported, open here as .SchLib / .PcbLib files.', [
     ['Format', 'SamacSys ECAD model (.epw)'],
     ['File', file.name],
     ['Size', fmtBytes(file.size)],
-    ['Component ID', compId || lines[0] || null],
-    ['Part ID', partId || null],
-    ['Model version', ver || null],
-    ['Pins', pinCount || null],
-    ['Symbol parts', units || null, 'How many sub-units the schematic symbol is split into - for example the separate logic gates that share one physical chip.'],
-    ['Category', category || null],
-    ['Source', source ? (SRC[source.toLowerCase()] || source) : null],
-  ], file));
+    ['Component ID', compId],
+    ['Part ID', partId],
+    ['Model version', ver],
+    ['Pins', pinCount],
+    ['Symbol parts', units, 'How many sub-units the schematic symbol is split into - for example the separate logic gates that share one physical chip.'],
+    ['Category', category],
+    ['Source', source],
+  ]));
 
   resultsEl.appendChild(sourceCard(text));
-}
-
-// Shared "Source" card showing the raw text of a small text-based Altium file.
-function sourceCard(text: string) {
-  const src = el('div', { class: 'anr-card' });
-  src.appendChild(el('h3', {}, 'Source'));
-  const pre = el('pre', { class: 'anr-pagetext anr-code-src' });
-  pre.textContent = text.slice(0, 8000);
-  src.appendChild(pre);
-  return src;
 }
 
 // Parse a .PrjPcb INI into { projName, docs[], version, cfg, outCount }. The
@@ -538,7 +500,7 @@ async function renderPrjPcb(file: File, resultsEl: HTMLElement) {
     ['Documents', docs.length || null],
     ['Default configuration', cfg || null],
     ['Output jobs', outCount || null, 'The number of saved output setups (Altium OutJob files) that define how to generate the manufacturing files - Gerbers, drill files, PDFs and so on.'],
-  ], file));
+  ]));
 
   // When the project is opened on its own (not from a folder drop), point the
   // user at the combined view that a folder drop unlocks.
@@ -578,7 +540,7 @@ async function renderPreview(file: File, resultsEl: HTMLElement) {
     ['Large image', lw && lh ? `${lw} × ${lh}` : null],
     ['Medium image', g('MediumImageWidth') && g('MediumImageHeight') ? `${g('MediumImageWidth')} × ${g('MediumImageHeight')}` : null],
     ['Small image', g('SmallImageWidth') && g('SmallImageHeight') ? `${g('SmallImageWidth')} × ${g('SmallImageHeight')}` : null],
-  ], file));
+  ]));
   resultsEl.appendChild(el('div', { class: 'anr-info' }, 'Internal thumbnail cache - the matching .SchDoc / .PcbDoc opens as the full interactive view.'));
 }
 
@@ -596,9 +558,9 @@ function renderSch(file: File, reader: any, resultsEl: HTMLElement, ext: string)
       ['File', file.name],
       ['Size', fmtBytes(file.size)],
       ['Document version', ver.replace(/^.*Version /, 'v') || null],
-      ['Components', parsed ? parsed.parts.length : 0],
+      ['Components', parsed ? parsed.parts.length || parsed.symbols : 0],
       ['Primitives', parsed ? parsed.objs.length : 0, 'The count of individual drawing objects in the diagram - each line, wire, pin, label and shape.'],
-    ], file));
+    ]));
 
   // part / BOM card
   if (part) {
@@ -625,23 +587,26 @@ function renderSch(file: File, reader: any, resultsEl: HTMLElement, ext: string)
     dcard.appendChild(el('h3', {}, 'Schematic'));
     dcard.appendChild(schView(parsed).wrap);
     resultsEl.insertBefore(dcard, resultsEl.firstChild);
+  } else if (parsed && parsed.symbols) {
+    resultsEl.appendChild(el('div', { class: 'anr-info' }, SCHLIB_NOTE));
   }
 }
+const SCHLIB_NOTE = 'The symbols in a schematic library are counted, but not drawn.';
 
 // Decode a .PcbLib reader into { prims, layers, pads, fpName }. The footprint
 // geometry lives in a top-level `<name>/Data` stream (exactly one path segment
 // before Data) - not Library/Data (the library TOC) nor the deeper
 // `<name>/UniqueIDPrimitiveInformation/Data` sidecar. Pick the largest.
 function parsePcbLibData(reader: any) {
-  let fpName = '', best = -1;
+  let fpName = '', fpPath = '', best = -1;
   for (const e of reader.entries) {
     if (e.type !== 2) continue;
-    const m = /^([^/]+)\/Data$/.exec(e.path);
+    const m = LIB_ITEM.exec(e.path);
     if (!m || /^(Library|FileVersionInfo)$/i.test(m[1])) continue;
-    if (e.size > best) { best = e.size; fpName = m[1]; }
+    if (e.size > best) { best = e.size; fpName = m[1]; fpPath = e.path; }
   }
   let prims: any[] = [], layers = new Set<number>();
-  if (fpName) { const db = reader.readStream(fpName + '/Data'); if (db) ({ prims, layers } = parseFootprintData(db)); }
+  if (fpPath) { const db = reader.readStream(fpPath); if (db) ({ prims, layers } = parseFootprintData(db)); }
   return { prims, layers, pads: prims.filter((p) => p.kind === 'pad'), fpName };
 }
 
@@ -656,7 +621,7 @@ function renderPcbLib(file: File, reader: any, resultsEl: HTMLElement) {
     ['Pads', pads.length, 'The small metal contacts that a component’s pins solder to.'],
     ['Primitives', prims.length, 'The count of individual drawing objects that make up the footprint - each pad, line and arc.'],
     ['Layers used', [...layers].map((l) => layerInfo(l).name).join(', '), 'Which layers of the board this footprint places copper and markings on, such as the top copper and the top silkscreen printing.'],
-  ], file));
+  ]));
 
   if (pads.length) {
     const card = el('div', { class: 'anr-card' });
@@ -731,7 +696,7 @@ function renderPcbDoc(file: File, reader: any, resultsEl: HTMLElement) {
     ['Units', f.DISPLAYUNIT === '1' ? 'Imperial (mil)' : f.DISPLAYUNIT ? 'Metric (mm)' : null],
     ['Board size', boardW ? `${boardW.toFixed(1)} × ${boardH!.toFixed(1)} mm` : null],
     ['Routed primitives', prims.length, 'The count of individual copper objects laid out on the board - each track (wire) segment, arc and filled area.'],
-  ], file));
+  ]));
 
   const dcard = el('div', { class: 'anr-card' });
   dcard.appendChild(el('h3', {}, 'Board'));
@@ -751,11 +716,6 @@ function renderPcbDoc(file: File, reader: any, resultsEl: HTMLElement) {
 // into a single tabbed workbench and lets a BOM row cross-probe straight to the
 // part on its schematic sheet.
 
-const base = (p: string) => p.split(/[\\/]/).pop()!;
-const extOfName = (n: string) => (n.split('.').pop() || '').toLowerCase();
-
-// True for any file that belongs to an Altium project (used by folder.js to
-// decide whether to offer the combined view).
 // Pull a parameter value by trying each name pattern in priority order.
 function paramVal(params: any[], patterns: RegExp[]) {
   for (const re of patterns) {
@@ -773,19 +733,12 @@ function bomFields(comp: any) {
   };
 }
 
-// Small key/value table for a doc panel header (lighter than the full metaCard).
-function miniMeta(rows: any[][]) {
-  const tbl = el('table', { class: 'anr-readout' });
-  for (const [k, v, htxt] of rows) if (v != null && v !== '') tbl.appendChild(htxt ? rowHelp(k, String(v), htxt) : row(k, String(v)));
-  return tbl;
-}
-
 // Build a project card from the Altium files found in a dropped folder.
 // `altFiles` are folder entries: { path, file }. Returns a card element.
 export async function buildAltiumProjectCard(altFiles: any[], folderName: string) {
   // Categorise the files by role.
   let prjFile: any = null;
-  const schF: any[] = [], pcbF: any[] = [], libF: any[] = [], epwF: any[] = [], prevF: any[] = [];
+  const schF: any[] = [], pcbF: any[] = [], libF: any[] = [], epwF: any[] = [];
   for (const af of altFiles) {
     const ext = extOfName(base(af.path));
     if (ext === 'prjpcb' || ext === 'prjpcbstructure') { if (!prjFile) prjFile = af; }
@@ -793,7 +746,6 @@ export async function buildAltiumProjectCard(altFiles: any[], folderName: string
     else if (ext === 'pcbdoc') pcbF.push(af);
     else if (ext === 'pcblib') libF.push(af);
     else if (ext === 'epw') epwF.push(af);
-    else if (/preview$/.test(ext)) prevF.push(af);
   }
 
   let prj: any = null;
@@ -876,7 +828,7 @@ export async function buildAltiumProjectCard(altFiles: any[], folderName: string
       const isLib = /schlib$/i.test(d.name) || !p || !p.objs.length;
       panel.appendChild(miniMeta([
         ['Type', isLib ? 'Schematic library' : 'Schematic sheet'],
-        ['Components', p ? p.parts.length : 0],
+        ['Components', p ? p.parts.length || p.symbols : 0],
         ['Primitives', p ? p.objs.length : 0, 'The count of individual drawing objects in the diagram - each line, wire, pin, label and shape.'],
       ]));
       if (p && p.objs.length) {
@@ -884,7 +836,7 @@ export async function buildAltiumProjectCard(altFiles: any[], folderName: string
         panel.appendChild(v.wrap);
         return v;   // exposes focus() for cross-probe
       }
-      panel.appendChild(el('div', { class: 'anr-info' }, 'No drawable primitives could be decoded from this sheet.'));
+      panel.appendChild(el('div', { class: 'anr-info' }, p && p.symbols ? SCHLIB_NOTE : 'No drawable primitives could be decoded from this sheet.'));
       return null;
     }
     if (d.kind === 'pcbdoc') {
@@ -976,19 +928,14 @@ export async function buildAltiumProjectCard(altFiles: any[], folderName: string
       list.appendChild(el('tr', {}, [el('th', {}, 'SamacSys model'), el('th', {}, 'Component ID'), el('th', {}, 'Source')]));
       panel.appendChild(el('h3', {}, 'Sourced library parts'));
       panel.appendChild(list);
-      const SRC: Record<string, string> = { ms: 'Mouser', fa: 'Farnell / element14', di: 'Digi-Key', rs: 'RS Components', ar: 'Arrow' };
       epwF.forEach(async (af) => {
         let text = '';
         try { text = await af.file.text(); } catch (_) {}
-        const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        const srcLine = lines.find((l) => /^Source=/i.test(l));
-        const src = srcLine ? (srcLine.split('=')[1] || '') : '';
-        const descLine = lines.find((l) => /^\d+\/\d+\//.test(l));
-        const compId = descLine ? descLine.split('/')[0] : (lines[0] || '');
+        const { compId, source } = parseEpw(text);
         list.appendChild(el('tr', {}, [
           el('td', {}, base(af.path)),
           el('td', {}, compId || '—'),
-          el('td', {}, src ? (SRC[src.toLowerCase()] || src) : '—'),
+          el('td', {}, source || '—'),
         ]));
       });
     }

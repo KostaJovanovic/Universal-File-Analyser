@@ -3,8 +3,7 @@
    with metadata, formatted text, tables, and text extraction. */
 
 import { el, row, rowHelp, buildReadout, fmtBytes, integrityCard, errorCard } from '../core/util.js';
-import { HASH_FILE_MAX } from '../core/limits.js';
-import { openZip } from './zip.js';
+import { openZip, resolveRel } from './zip.js';
 import { paginateFlow, pagedPreviewCard, pagedTextCard, pagePreviewSkeleton } from './paged.js';
 
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
@@ -15,12 +14,21 @@ function wFirst(parent: Element, name: string) {
   return parent.getElementsByTagNameNS(W, name)[0] || null;
 }
 
-function wChildren(parent: Element, name: string) {
-  const out = [];
-  for (const c of parent.children)
-    if (c.localName === name && c.namespaceURI === W) out.push(c);
+// Elements that only wrap content: content controls, tracked insertions, moved
+// text, smart tags, simple fields. What they hold belongs to the parent.
+const WRAPPERS = new Set(['sdt', 'sdtContent', 'customXml', 'ins', 'moveTo', 'smartTag', 'fldSimple', 'dir', 'bdo']);
+function wChildren(parent: Element) {
+  const out: Element[] = [];
+  for (const c of parent.children) {
+    if (c.namespaceURI !== W) continue;
+    if (WRAPPERS.has(c.localName)) out.push(...wChildren(c));
+    else out.push(c);
+  }
   return out;
 }
+
+// A formatting switch: its element present means on, unless its value says off.
+const isOn = (node: Element|null) => !!node && !/^(0|false|off|none)$/i.test(wAttr(node, 'val'));
 
 function wAttr(elem: Element, name: string) {
   return elem.getAttributeNS(W, name) || elem.getAttribute('w:' + name) || '';
@@ -31,7 +39,6 @@ function wAttr(elem: Element, name: string) {
 // Pull an embedded image out of a run's <w:drawing>/<a:blip> (or legacy
 // <v:imagedata>) and return an <img> sized from the drawing extent, or null.
 function runImage(run: Element, imageMap: any) {
-  if (!imageMap) return null;
   let rid = null;
   const blip = run.getElementsByTagNameNS(A, 'blip')[0];
   if (blip) rid = blip.getAttributeNS(R, 'embed') || blip.getAttribute('r:embed') || blip.getAttributeNS(R, 'link');
@@ -41,7 +48,7 @@ function runImage(run: Element, imageMap: any) {
       if (n.localName === 'imagedata') { rid = n.getAttributeNS(R, 'id') || n.getAttribute('r:id'); break; }
     }
   }
-  const url = rid && imageMap[rid];
+  const url = rid && imageMap.urls[rid];
   if (!url) return null;
   const im = document.createElement('img');
   im.src = url;
@@ -53,7 +60,10 @@ function runImage(run: Element, imageMap: any) {
     try {
       const blob = await (await fetch(url)).blob();
       const ext = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-      if (window._anrHandleFile) window._anrHandleFile(new File([blob], 'docx-image.' + ext, { type: blob.type }), { nested: true });
+      if (!window._anrHandleFile) return;
+      const parent = imageMap.file;
+      if (window._anrPushNav) window._anrPushNav(parent.name, () => { window._anrHandleFile!(parent, { nested: true, restore: true }); });
+      window._anrHandleFile(new File([blob], 'docx-image.' + ext, { type: blob.type }), { nested: true });
     } catch (_) {}
   });
   // Size from the drawing extent (EMU → px at 96dpi) when present.
@@ -68,8 +78,7 @@ function runImage(run: Element, imageMap: any) {
 
 function parseRuns(paragraph: Element, imageMap: any) {
   const frag = document.createDocumentFragment();
-  for (const child of paragraph.children) {
-    if (child.namespaceURI !== W) continue;
+  for (const child of wChildren(paragraph)) {
     if (child.localName === 'r') {
       const img = runImage(child, imageMap);
       if (img) frag.appendChild(img);
@@ -80,17 +89,16 @@ function parseRuns(paragraph: Element, imageMap: any) {
       if (!text) continue;
       const rPr = wFirst(child, 'rPr');
       if (rPr) {
-        const b = wFirst(rPr, 'b');
-        const i = wFirst(rPr, 'i');
-        const u = wFirst(rPr, 'u');
-        const strike = wFirst(rPr, 'strike');
+        const b = isOn(wFirst(rPr, 'b'));
+        const i = isOn(wFirst(rPr, 'i'));
+        const u = isOn(wFirst(rPr, 'u'));
+        const strike = isOn(wFirst(rPr, 'strike'));
         const sz = wFirst(rPr, 'sz');
         if (b || i || u || strike || sz) {
           const span = document.createElement('span');
-          if (b && wAttr(b, 'val') !== '0') span.style.fontWeight = 'bold';
-          if (i && wAttr(i, 'val') !== '0') span.style.fontStyle = 'italic';
-          if (u) span.style.textDecoration = 'underline';
-          if (strike) span.style.textDecoration = 'line-through';
+          if (b) span.style.fontWeight = 'bold';
+          if (i) span.style.fontStyle = 'italic';
+          if (u || strike) span.style.textDecoration = [u && 'underline', strike && 'line-through'].filter(Boolean).join(' ');
           if (sz) {
             const pts = parseInt(wAttr(sz, 'val'), 10);
             if (pts) span.style.fontSize = (pts / 2) + 'pt';
@@ -169,16 +177,14 @@ function renderParagraph(p: Element, imageMap: any) {
 function renderTable(tbl: Element, imageMap: any) {
   const table = document.createElement('table');
   table.style.cssText = 'border-collapse:collapse;width:100%;margin:12px 0;';
-  for (const tr of wChildren(tbl, 'tr')) {
+  for (const tr of wChildren(tbl)) {
+    if (tr.localName !== 'tr') continue;
     const rowEl = document.createElement('tr');
-    for (const tc of wChildren(tr, 'tc')) {
+    for (const tc of wChildren(tr)) {
+      if (tc.localName !== 'tc') continue;
       const td = document.createElement('td');
       td.style.cssText = 'border:1px solid var(--rule);padding:6px 8px;vertical-align:top;';
-      for (const child of tc.children) {
-        if (child.namespaceURI !== W) continue;
-        if (child.localName === 'p') td.appendChild(renderParagraph(child, imageMap));
-        else if (child.localName === 'tbl') td.appendChild(renderTable(child, imageMap));
-      }
+      renderBlocks(tc, td, imageMap);
       rowEl.appendChild(td);
     }
     table.appendChild(rowEl);
@@ -186,19 +192,21 @@ function renderTable(tbl: Element, imageMap: any) {
   return table;
 }
 
-function renderDocumentXml(xmlStr: string, imageMap: any) {
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(xmlStr, 'application/xml');
+// The paragraphs and tables of a body or a table cell.
+function renderBlocks(parent: Element, host: HTMLElement, imageMap: any) {
+  for (const child of wChildren(parent)) {
+    if (child.localName === 'p') host.appendChild(renderParagraph(child, imageMap));
+    else if (child.localName === 'tbl') host.appendChild(renderTable(child, imageMap));
+  }
+}
+
+function renderDocumentXml(doc: Document, imageMap: any) {
   if (doc.querySelector('parsererror'))
     return el('p', { class: 'anr-hint' }, 'Could not parse document XML.');
   const body = doc.getElementsByTagNameNS(W, 'body')[0];
   if (!body) return el('p', { class: 'anr-hint' }, 'Empty document.');
   const container = document.createElement('div');
-  for (const child of body.children) {
-    if (child.namespaceURI !== W) continue;
-    if (child.localName === 'p') container.appendChild(renderParagraph(child, imageMap));
-    else if (child.localName === 'tbl') container.appendChild(renderTable(child, imageMap));
-  }
+  renderBlocks(body, container, imageMap);
   return container;
 }
 
@@ -233,11 +241,7 @@ async function buildImageMap(zip: any, urls: Set<string>) {
     if (!id || !target) continue;
     if ((r.getAttribute('TargetMode') || '') === 'External' || /^https?:/i.test(target)) continue;
     if (!/\.(png|jpe?g|gif|bmp|webp)$/i.test(target)) continue; // browser-renderable only
-    // Resolve relative to word/
-    const parts = ('word/' + target.replace(/^\.\//, '')).split('/');
-    const out = [];
-    for (const p of parts) { if (p === '..') out.pop(); else if (p !== '.' && p !== '') out.push(p); }
-    const path = out.join('/');
+    const path = resolveRel('word/document.xml', target);
     try {
       const bytes = await zip.bytes(path);
       if (bytes) {
@@ -253,45 +257,29 @@ async function buildImageMap(zip: any, urls: Set<string>) {
 
 // ---------- Metadata ----------
 
-async function extractMeta(zip: any) {
-  const fields: any = {};
-  if (zip.has('docProps/core.xml')) {
-    const xml = await zip.text('docProps/core.xml');
-    if (xml) {
-      const grab = (tag: string) => {
-        const m = xml.match(new RegExp('<(?:dc:|cp:)?' + tag + '[^>]*>([^<]+)<'));
-        return m ? m[1].trim() : null;
-      };
-      const creator = grab('creator');
-      const title = grab('title');
-      const lastBy = grab('lastModifiedBy');
-      const created = grab('created');
-      const modified = grab('modified');
-      const revision = grab('revision');
-      if (creator) fields['Author'] = creator;
-      if (title) fields['Title'] = title;
-      if (lastBy) fields['Last modified by'] = lastBy;
-      if (created) fields['Created'] = created;
-      if (modified) fields['Modified'] = modified;
-      if (revision) fields['Revision'] = revision;
-    }
-  }
-  if (zip.has('docProps/app.xml')) {
-    const xml = await zip.text('docProps/app.xml');
-    if (xml) {
-      const grab = (tag: string) => {
-        const m = xml.match(new RegExp('<' + tag + '[^>]*>([^<]+)<'));
-        return m ? m[1].trim() : null;
-      };
-      const app = grab('Application');
-      const appVer = grab('AppVersion');
-      if (app) fields['Application'] = app + (appVer ? ' ' + appVer : '');
-      if (grab('Pages')) fields['Pages'] = grab('Pages');
-      if (grab('Words')) fields['Words'] = grab('Words');
-      if (grab('Characters')) fields['Characters'] = grab('Characters');
-      if (grab('Paragraphs')) fields['Paragraphs'] = grab('Paragraphs');
-    }
-  }
+const parseXml = (xml: string) => new DOMParser().parseFromString(xml, 'application/xml');
+
+/** Look up one property of docProps/core.xml or app.xml by its element name. */
+type Props = (name: string) => string|null;
+async function readProps(zip: any, path: string): Promise<Props> {
+  const xml = zip.has(path) ? await zip.text(path) : null;
+  if (!xml) return () => null;
+  const doc = parseXml(xml);
+  return (name) => doc.getElementsByTagNameNS('*', name)[0]?.textContent.trim() || null;
+}
+
+function extractMeta(core: Props, app: Props) {
+  const fields: Record<string, string> = {};
+  const set = (label: string, v: string|null) => { if (v) fields[label] = v; };
+  set('Author', core('creator'));
+  set('Title', core('title'));
+  set('Last modified by', core('lastModifiedBy'));
+  set('Created', core('created'));
+  set('Modified', core('modified'));
+  set('Revision', core('revision'));
+  const name = app('Application'), version = app('AppVersion');
+  set('Application', name && version ? name + ' ' + version : name);
+  for (const k of ['Pages', 'Words', 'Characters', 'Paragraphs']) set(k, app(k));
   return fields;
 }
 
@@ -299,9 +287,9 @@ async function extractMeta(zip: any) {
 
 // Build a card surfacing comments, tracked changes, hyperlinks, protection
 // flags and extended document properties. Returns an .anr-card element, or
-// null when nothing of interest was found. Fully guarded so a failure here
-// never affects the main document rendering.
-async function buildCollabCard(zip: any) {
+// null when nothing of interest was found. Guarded, so a failure here never
+// affects the main document rendering. `ddoc` is the parsed document.xml.
+async function buildCollabCard(zip: any, ddoc: Document, core: Props, app: Props) {
   try {
     const card = el('div', { class: 'anr-card' });
     card.appendChild(el('h3', {}, 'Collaboration & metadata'));
@@ -313,20 +301,11 @@ async function buildCollabCard(zip: any) {
     // A document created by one person but last saved by another is a normal
     // collaboration signal on its own, but worth surfacing - it's the simplest
     // "this isn't all one author's work" tell.
-    try {
-      if (zip.has('docProps/core.xml')) {
-        const xml = await zip.text('docProps/core.xml');
-        if (xml) {
-          const grab = (tag: string) => { const m = xml.match(new RegExp('<(?:dc:|cp:)?' + tag + '[^>]*>([^<]+)<')); return m ? m[1].trim() : null; };
-          const creator = grab('creator');
-          const lastBy = grab('lastModifiedBy');
-          if (creator && lastBy && creator !== lastBy) {
-            tbl.appendChild(row('Authorship', '⚠ Created by "' + creator + '" but last saved by "' + lastBy + '"'));
-            any = true;
-          }
-        }
-      }
-    } catch (_) { /* ignore */ }
+    const creator = core('creator'), lastBy = core('lastModifiedBy');
+    if (creator && lastBy && creator !== lastBy) {
+      tbl.appendChild(row('Authorship', '⚠ Created by "' + creator + '" but last saved by "' + lastBy + '"'));
+      any = true;
+    }
 
     // --- Comments (word/comments.xml) ---
     try {
@@ -366,42 +345,34 @@ async function buildCollabCard(zip: any) {
 
     // --- Tracked changes (w:ins / w:del in document.xml) ---
     try {
-      if (zip.has('word/document.xml')) {
-        const xml = await zip.text('word/document.xml');
-        if (xml) {
-          const ddoc = new DOMParser().parseFromString(xml, 'application/xml');
-          const ins = ddoc.getElementsByTagNameNS(W, 'ins');
-          const del = ddoc.getElementsByTagNameNS(W, 'del');
-          const n = ins.length + del.length;
-          if (n) {
-            // Tally insertions/deletions per author for an edit-density breakdown.
-            const byAuthor = new Map();   // author -> { ins, del }
-            const tally = (list: HTMLCollectionOf<Element>, key: string) => {
-              for (const e of list) {
-                const a = wAttr(e, 'author') || '(unknown)';
-                const rec = byAuthor.get(a) || { ins: 0, del: 0 };
-                rec[key]++; byAuthor.set(a, rec);
-              }
-            };
-            tally(ins, 'ins'); tally(del, 'del');
-            const named = [...byAuthor.keys()].filter((a) => a !== '(unknown)');
-            tbl.appendChild(row('Tracked changes', n + (named.length ? ' (by ' + named.join(', ') + ')' : '')));
-            any = true;
-            // Edit density: rank authors by how much of the revision they own.
-            const ranked = [...byAuthor.entries()].sort((a, b) => (b[1].ins + b[1].del) - (a[1].ins + a[1].del));
-            if (ranked.length) {
-              const det = el('details', { style: 'margin-top:8px;' });
-              det.appendChild(el('summary', {}, 'Edits by author (' + ranked.length + ')'));
-              const et = el('table', { class: 'anr-readout' });
-              for (const [a, rec] of ranked) {
-                const tot = rec.ins + rec.del;
-                et.appendChild(row(a, tot + ' edits  (' + rec.ins + ' ins, ' + rec.del + ' del) · ' + Math.round(tot / n * 100) + '%'));
-              }
-              det.appendChild(et);
-              detailsBlocks.push(det);
-            }
+      const ins = ddoc.getElementsByTagNameNS(W, 'ins');
+      const del = ddoc.getElementsByTagNameNS(W, 'del');
+      const n = ins.length + del.length;
+      if (n) {
+        // Tally insertions/deletions per author for an edit-density breakdown.
+        const byAuthor = new Map();   // author -> { ins, del }
+        const tally = (list: HTMLCollectionOf<Element>, key: string) => {
+          for (const e of list) {
+            const a = wAttr(e, 'author') || '(unknown)';
+            const rec = byAuthor.get(a) || { ins: 0, del: 0 };
+            rec[key]++; byAuthor.set(a, rec);
           }
+        };
+        tally(ins, 'ins'); tally(del, 'del');
+        const named = [...byAuthor.keys()].filter((a) => a !== '(unknown)');
+        tbl.appendChild(row('Tracked changes', n + (named.length ? ' (by ' + named.join(', ') + ')' : '')));
+        any = true;
+        // Edit density: rank authors by how much of the revision they own.
+        const ranked = [...byAuthor.entries()].sort((a, b) => (b[1].ins + b[1].del) - (a[1].ins + a[1].del));
+        const det = el('details', { style: 'margin-top:8px;' });
+        det.appendChild(el('summary', {}, 'Edits by author (' + ranked.length + ')'));
+        const et = el('table', { class: 'anr-readout' });
+        for (const [a, rec] of ranked) {
+          const tot = rec.ins + rec.del;
+          et.appendChild(row(a, tot + ' edits  (' + rec.ins + ' ins, ' + rec.del + ' del) · ' + Math.round(tot / n * 100) + '%'));
         }
+        det.appendChild(et);
+        detailsBlocks.push(det);
       }
     } catch (_) { /* ignore */ }
 
@@ -456,30 +427,14 @@ async function buildCollabCard(zip: any) {
     } catch (_) { /* ignore */ }
 
     // --- Extended properties (app.xml: Company / Manager / TotalTime) ---
-    try {
-      if (zip.has('docProps/app.xml')) {
-        const xml = await zip.text('docProps/app.xml');
-        if (xml) {
-          const grab = (tag: string) => { const m = xml.match(new RegExp('<' + tag + '[^>]*>([^<]+)<')); return m ? m[1].trim() : null; };
-          const company = grab('Company'); if (company) { tbl.appendChild(row('Company', company)); any = true; }
-          const manager = grab('Manager'); if (manager) { tbl.appendChild(row('Manager', manager)); any = true; }
-          const total = grab('TotalTime');
-          if (total && total !== '0') { tbl.appendChild(row('Editing time', total + ' min')); any = true; }
-        }
-      }
-    } catch (_) { /* ignore */ }
+    const company = app('Company'); if (company) { tbl.appendChild(row('Company', company)); any = true; }
+    const manager = app('Manager'); if (manager) { tbl.appendChild(row('Manager', manager)); any = true; }
+    const total = app('TotalTime');
+    if (total && total !== '0') { tbl.appendChild(row('Editing time', total + ' min')); any = true; }
 
     // --- Core: subject / keywords ---
-    try {
-      if (zip.has('docProps/core.xml')) {
-        const xml = await zip.text('docProps/core.xml');
-        if (xml) {
-          const grab = (tag: string) => { const m = xml.match(new RegExp('<(?:dc:|cp:)?' + tag + '[^>]*>([^<]+)<')); return m ? m[1].trim() : null; };
-          const subject = grab('subject'); if (subject) { tbl.appendChild(row('Subject', subject)); any = true; }
-          const keywords = grab('keywords'); if (keywords) { tbl.appendChild(row('Keywords', keywords)); any = true; }
-        }
-      }
-    } catch (_) { /* ignore */ }
+    const subject = core('subject'); if (subject) { tbl.appendChild(row('Subject', subject)); any = true; }
+    const keywords = core('keywords'); if (keywords) { tbl.appendChild(row('Keywords', keywords)); any = true; }
 
     if (!any) return null;
     card.appendChild(tbl);
@@ -508,7 +463,6 @@ export async function renderDocx(file: File, container: HTMLElement) {
     // Read generously: embedded images (word/media/*) usually sit after
     // document.xml in the archive, so a small cap would miss them.
     const zip = await openZip(file, 128 * 1024 * 1024);
-    const meta = await extractMeta(zip);
 
     if (!zip.has('word/document.xml')) {
       container.innerHTML = '';
@@ -522,6 +476,9 @@ export async function renderDocx(file: File, container: HTMLElement) {
       return;
     }
 
+    const doc = parseXml(docXml);
+    const core = await readProps(zip, 'docProps/core.xml'), app = await readProps(zip, 'docProps/app.xml');
+
     container.innerHTML = '';
     // Put the placeholder straight back: the collaboration card and the image map
     // below are both awaited, so the pages are still some way off.
@@ -533,7 +490,7 @@ export async function renderDocx(file: File, container: HTMLElement) {
       ['File', file.name],
       ['Size', fmtBytes(file.size)],
       file.type && rowHelp('MIME', file.type, "The MIME type is a short standard label for what kind of file this is - for example image/jpeg for a photo or audio/mpeg for an MP3. The browser guesses it from the file's extension or from the operating system, so it's a hint about the format, not proof."),
-      ...Object.entries(meta).map(([k, v]) =>
+      ...Object.entries(extractMeta(core, app)).map(([k, v]) =>
         k === 'Revision'
           ? rowHelp(k, v, 'The internal edit counter Word keeps - it rises by one each time the document is saved, so a high number just means it was saved many times. It is not a version name the writer chose.')
           : [k, v]),
@@ -541,28 +498,24 @@ export async function renderDocx(file: File, container: HTMLElement) {
     ]));
     container.appendChild(infoCard);
 
-    try {
-      const collab = await buildCollabCard(zip);
-      if (collab) container.appendChild(collab);
-    } catch (_) { /* never block document rendering */ }
+    const collab = await buildCollabCard(zip, doc, core, app);
+    if (collab) container.appendChild(collab);
 
-    const imageMap = await buildImageMap(zip, imageUrls);
+    const imageMap = { file, urls: await buildImageMap(zip, imageUrls) };
 
     // Render the document body, then lay it out onto page sheets (the PDF-style
     // "Page previews" presentation). textContent must be read before paginating,
     // since paginateFlow moves the blocks out of `rendered`.
-    const rendered = renderDocumentXml(docXml, imageMap);
+    const rendered = renderDocumentXml(doc, imageMap);
     const pages = paginateFlow(rendered);
     const pageTexts = pages.map((p) => p.textContent);
-    skeleton.replaceWith(pagedPreviewCard(pages, { title: 'Page previews', label: 'Page' }));
+    skeleton.replaceWith(pagedPreviewCard(pages, { label: 'Page' }));
 
     if (pageTexts.some((t) => t.trim())) {
       container.appendChild(pagedTextCard(pageTexts, { label: 'Page' }));
     }
 
-    if (file.size <= HASH_FILE_MAX) {
-      container.appendChild(integrityCard(file));
-    }
+    container.appendChild(integrityCard(file));
   } catch (e) {
     container.innerHTML = '';
     container.appendChild(errorCard('Could not read document: ' + (e.message || 'unknown error')));

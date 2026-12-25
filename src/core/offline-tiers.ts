@@ -7,8 +7,9 @@
    pages without the offline markup. COMMIT_COUNT / RELEASE_COMMITS / analyserVersion
    are passed in (COMMIT_COUNT is bumped in app.js by save.bat, so it must live there).
 
-   NOTE: TIERS.essentials below is the offline manifest of app modules - keep it in
-   step with sw.js SHELL when adding a new core/renderer/parser module. */
+   NOTE: what makes the app itself work offline is sw.js SHELL. The app modules in
+   TIERS.essentials below are a second copy that survives a version bump, and not a
+   complete one (tools/check-shell.mjs lists what is missing). */
 
 import { el } from './util.js';
 import { renderHistoryPanel } from './history.js';
@@ -38,6 +39,9 @@ const activeTiers = new Set<string>();
 // a forced re-download of every stale tier (120-345 MB each) in parallel with
 // the previous boot's.
 let autoRefreshStarted = false;
+// The Complete popup, built the first time it opens and reused by every later page.
+let featPopup: HTMLElement|null = null;
+const featButtons: any = {};
 
 export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[], analyserVersion: (n: number, r: number[]) => string) {
   // ----- Offline download buttons -----
@@ -83,15 +87,14 @@ export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[
       './', './about', './patch', './compare', './manifest.json', './assets/css/analyser.css', './assets/css/fonts.css',
       './assets/js/core/app.js', './assets/js/core/formats.js', './assets/js/core/util.js', './assets/js/core/sanitize.js', './assets/js/core/search.js',
       './assets/js/core/stats-page.js', './assets/js/core/history.js', './assets/js/core/file-sniff.js', './assets/js/core/forensics.js', './assets/js/core/overlays.js', './assets/js/core/patch-tldr.js', './assets/js/core/offline-tiers.js', './assets/js/core/format-overlay.js', './assets/js/core/classify.js',
-      './assets/js/renderers/photo.js', './assets/js/renderers/scrub.js', './assets/js/renderers/c2pa.js', './assets/js/renderers/ai-signals.js', './assets/js/renderers/timeline-forensic.js', './assets/js/renderers/audio.js', './assets/js/renderers/audio-analysis.js',
+      './assets/js/renderers/photo.js', './assets/js/renderers/media-ui.js', './assets/js/renderers/scrub.js', './assets/js/renderers/c2pa.js', './assets/js/renderers/ai-signals.js', './assets/js/renderers/timeline-forensic.js', './assets/js/renderers/audio.js', './assets/js/renderers/audio-analysis.js',
       './assets/js/renderers/audio-codec.js', './assets/js/renderers/video.js', './assets/js/renderers/spectrogram.js',
       './assets/js/renderers/pdf.js', './assets/js/renderers/pdf3d.js', './assets/js/renderers/archive.js', './assets/js/renderers/svg.js',
       './assets/js/renderers/csv.js', './assets/js/renderers/unknown.js', './assets/js/renderers/proprietary.js',
       './assets/js/renderers/folder.js', './assets/js/renderers/folder-archive-shared.js',
       './assets/js/renderers/treemap.js', './assets/js/core/navigate.js',
       './assets/js/renderers/photo-convert.js', './assets/js/renderers/gif-frames.js', './assets/js/renderers/audio-player.js', './assets/js/renderers/video-avi.js',
-      // The asteroids easter-egg game and its modules - the whole set the
-      // service-worker SHELL precaches, so Essentials really is the whole app.
+      // The asteroids easter-egg game and its modules.
       './assets/js/games/asteroids.js', './assets/js/games/config.js', './assets/js/games/style.js',
       './assets/js/games/state.js', './assets/js/games/geometry.js', './assets/js/games/world.js',
       './assets/js/games/ufos.js', './assets/js/games/drones.js', './assets/js/games/weapons.js',
@@ -108,9 +111,8 @@ export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[
       './assets/js/parsers/parsers-image.js', './assets/js/parsers/parsers-threed.js', './assets/js/parsers/parsers-geodata.js',
       './assets/js/parsers/parsers-audio.js', './assets/js/parsers/parsers-video.js', './assets/js/parsers/parsers-docs.js',
       './assets/js/parsers/parsers-raw.js', './assets/js/parsers/parser-util.js',
-      // Format viewers + helpers kept in step with the service-worker SHELL so the
-      // "Essentials" download really is the whole app (each is small JS; the heavy
-      // viewer libraries they may pull in live in the Everything/Complete tiers).
+      // Format viewers + helpers (each is small JS; the heavy viewer libraries they
+      // may pull in live in the Everything/Complete tiers).
       './assets/js/renderers/aftereffects.js', './assets/js/renderers/psd.js', './assets/js/renderers/paint.js',
       './assets/js/renderers/illustrator.js', './assets/js/renderers/font.js', './assets/js/renderers/djvu.js',
       './assets/js/renderers/mdb.js', './assets/js/renderers/mobi.js', './assets/js/renderers/dwg.js',
@@ -122,8 +124,7 @@ export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[
       './assets/js/lib/tiff-strips.js', './assets/js/lib/tiff-worker.js',
       './assets/js/renderers/mpo.js', './assets/js/renderers/ico.js', './assets/js/renderers/embedded-images.js',
       './assets/js/renderers/gif-encode.js', './assets/js/renderers/webp-frames.js', './assets/js/renderers/media-reverse.js', './assets/js/renderers/compare.js',
-      // Editing-project / engine viewers + the video gyro-metadata helper, kept in
-      // step with the service-worker SHELL so Essentials remains the whole app.
+      // Editing-project / engine viewers + the video gyro-metadata helper.
       './assets/js/core/video-sync.js', './assets/js/renderers/premiere.js', './assets/js/renderers/davinci.js',
       './assets/js/renderers/vegas.js', './assets/js/renderers/sony-rtmd.js', './assets/js/renderers/gcsv.js',
       './assets/js/renderers/unity.js', './assets/js/renderers/vssolution.js',
@@ -290,9 +291,6 @@ export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[
   // ORT runtime is shared between the AI packs, so add only the denoise MODEL on
   // top of MDX_OFFLINE_URLS (which already carries the runtime) to avoid duplicates.
   TIERS.complete = LANG_URLS.concat(MDX_OFFLINE_URLS).concat([DFN_MODEL.url]);
-  // Built lazily the first time the Complete popup opens.
-  let featPopup: HTMLElement|null = null;
-  const featButtons: any = {};
 
   // Shared note under the download buttons (created on first use), used to report
   // any files that failed to download. Pass '' to clear it.
@@ -315,39 +313,33 @@ export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[
   // Persisted record of which tiers are fully cached and at what app version, so
   // the "Cached" tag can be restored on load and a tier refreshed when the app
   // updates. localStorage 'anr-offline' = { <tier>: <COMMIT_COUNT cached at>, ... }.
-  function readOfflineState() {
-    try { return JSON.parse(localStorage.getItem('anr-offline') || '{}') || {}; }
+  function readJson(key: string) {
+    try { return JSON.parse(localStorage.getItem(key) || '{}') || {}; }
     catch (_) { return {}; }
   }
-  function writeOfflineState(state: Record<string, any>) {
-    try { localStorage.setItem('anr-offline', JSON.stringify(state)); } catch (_) {}
+  function writeJson(key: string, state: Record<string, any>) {
+    try { localStorage.setItem(key, JSON.stringify(state)); } catch (_) {}
   }
+  const readOfflineState = () => readJson('anr-offline');
+  const writeOfflineState = (state: Record<string, any>) => writeJson('anr-offline', state);
   // Which optional Complete-popup packs (languages / ai) are cached, at what app
   // version. Separate from the tier record so a pack can be held on its own.
-  function readFeatState() {
-    try { return JSON.parse(localStorage.getItem('anr-offline-feat') || '{}') || {}; }
-    catch (_) { return {}; }
-  }
-  function writeFeatState(state: Record<string, any>) {
-    try { localStorage.setItem('anr-offline-feat', JSON.stringify(state)); } catch (_) {}
-  }
+  const readFeatState = () => readJson('anr-offline-feat');
+  const writeFeatState = (state: Record<string, any>) => writeJson('anr-offline-feat', state);
 
-  // Probe the offline cache for the highest tier actually present, by checking a
-  // sentinel file each tier adds last (downloads run in order, so the last file
-  // being cached means the tier finished). Lets the "Cached" tag self-heal when
-  // a tier was cached before this record existed, or localStorage was wiped.
+  // Probe the offline cache for the highest tier whose every file is there (a failed
+  // download can leave the last file cached and an earlier one missing). Lets the
+  // "Cached" tag self-heal when a tier was cached before this record existed, or
+  // localStorage was wiped.
   async function detectCachedTier() {
     try {
       const cache = await caches.open('analyser-offline');
-      const has = async (url: URL|RequestInfo) => !!(url && await cache.match(new Request(url)));
-      // Complete's sentinel is the AI model, which the audio panel can download on
-      // its own (without the tier) - so require an Everything-tier file too, or a
-      // lone model fetched from the Isolate panel would be misread as a full
-      // Complete cache.
-      if (await has(TIERS.complete[TIERS.complete.length - 1])
-          && await has(TIERS.everything[TIERS.everything.length - 1])) return 'complete';
-      if (await has(TIERS.everything[TIERS.everything.length - 1])) return 'everything';
-      if (await has(TIERS.essentials[TIERS.essentials.length - 1])) return 'essentials';
+      const hasAll = async (urls: string[]) => {
+        // From the end: nothing downloaded, or a half-finished run, is out on the first probe.
+        for (const url of urls.reverse()) if (!(await cache.match(new Request(url)))) return false;
+        return true;
+      };
+      for (const tier of [...TIER_ORDER].reverse()) if (await hasAll(await tierUrls(tier))) return tier;
     } catch (_) {}
     return null;
   }
@@ -421,7 +413,7 @@ export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[
         // The highest cached tier: full "Cached" badge, shown normally (not greyed).
         btn.classList.remove('is-included');
         if (sizeEl) sizeEl.textContent = 'Cached';
-        markCached(btn, state[tier] != null ? state[tier] : COMMIT_COUNT);
+        markCached(btn, state[tier]);
       } else if (idx < cachedIdx) {
         // Already covered by a higher cached tier: grey it out, not clickable.
         cachedBadge(btn).hidden = true;
@@ -480,9 +472,13 @@ export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[
       if (abort.signal.aborted) break;   // Clear storage cancelled us mid-run
       let ok = false;
       try {
-        // force re-fetches even cached entries (used by the daily version
-        // refresh); unchanged files come cheaply from the HTTP cache / 304.
-        const exists = force ? null : await cache.match(new Request(url));
+        // force re-fetches the site's own files even when cached (the version
+        // refresh): the header makes sw.js step aside, where it would answer from
+        // the very copy being replaced, and an unchanged file is a cheap 304.
+        // Remote files carry their version in the URL, so a cached one is current.
+        const remote = url.startsWith('http');
+        const fresh = force && !remote;
+        const exists = fresh ? null : await cache.match(new Request(url));
         if (exists) {
           ok = true;
         } else {
@@ -491,7 +487,10 @@ export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[
           // fetched in CORS mode, and an opaque cache entry turns that fetch
           // into a network error while the badge claims "Cached". A host that
           // refuses CORS is a real failure the user can retry.
-          const resp = await fetch(url, { mode: url.startsWith('http') ? 'cors' : 'same-origin', signal: abort.signal });
+          const resp = await fetch(url, {
+            mode: remote ? 'cors' : 'same-origin', signal: abort.signal,
+            ...(fresh ? { cache: 'no-cache' as RequestCache, headers: { 'x-anr-refresh': '1' } } : {}),
+          });
           if (resp && resp.ok) {
             await cache.put(url, resp);
             ok = true;
@@ -673,6 +672,8 @@ export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[
     requestAnimationFrame(() => featPopup!.classList.add('is-open'));
   }
 
+  closeFeaturePopup();   // left open over the previous page
+
   // The help-panel legend always shows the absolute per-tier totals (it describes the
   // tiers, not the live upgrade state). Stamped from the canonical map so every page
   // agrees and any stale figure baked into the markup is overridden.
@@ -753,11 +754,14 @@ export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[
     // Once per page load (see autoRefreshStarted): later boots only repaint.
     if (autoRefreshStarted || !Object.keys(buttons).length) return;
     autoRefreshStarted = true;
-    for (const tier of Object.keys(state)) {
-      if (state[tier] !== COMMIT_COUNT && buttons[tier]) {
-        await downloadTier(buttons[tier], { force: true, auto: true });
-      }
-    }
+    // Tiers are cumulative, so refreshing the highest one refreshes them all.
+    const have = TIER_ORDER.filter((t) => state[t] != null);
+    const top = have[have.length - 1];
+    if (!top) return;
+    if (state[top] !== COMMIT_COUNT && !(buttons[top] && await downloadTier(buttons[top], { force: true, auto: true }))) return;
+    state = readOfflineState();
+    for (const t of have) if (state[t] != null) state[t] = COMMIT_COUNT;
+    writeOfflineState(state);
     refreshTierButtons();
   })();
 
@@ -766,20 +770,15 @@ export function setupOfflineTiers(COMMIT_COUNT: number, RELEASE_COMMITS: number[
   // desktop and Android apps are. It no longer offers the browser's PWA install.
   // Desktop app and Android: the reader already has the app, so the button
   // becomes "Check for updates" and asks the shell (desktop/updater.mjs,
-  // AnrUpdate.java), which shows the answer itself. A shell without that
-  // method hides it. The download tiers stay - those still matter there (the
+  // AnrUpdate.java), which shows the answer itself. The download tiers stay - those still matter there (the
   // ffmpeg core, OCCT, Tesseract data and the ONNX models are all remote).
   // onclick, not addEventListener: this runs on every SPA navigation, and one
   // handler must not become several.
   const installBtn = document.getElementById('offlineInstall');
   if (installBtn && window.anrDesktop) {
-    const check = window.anrDesktop.checkUpdates;
-    if (check) {
-      installBtn.textContent = 'Check for updates';
-      installBtn.onclick = () => { check().catch(() => {}); };
-    } else {
-      installBtn.hidden = true;
-    }
+    const check = window.anrDesktop.checkUpdates!;
+    installBtn.textContent = 'Check for updates';
+    installBtn.onclick = () => { check().catch(() => {}); };
   } else if (installBtn) {
     installBtn.onclick = () => { window.open(RELEASES_URL, '_blank', 'noopener'); };
   }

@@ -30,21 +30,15 @@ export interface Spectrum {
   sampleRate: number;
   /** Hz per bin. */
   binHz: number;
-  /** How many windows were averaged. */
-  windows: number;
 }
 
 // ---------- shared long-average (Welch) power spectrum ----------
 // One high-resolution averaged power spectrum spread across the whole file. A
 // large window keeps low-frequency resolution fine enough for mains hum while
 // still reaching the Nyquist ceiling for the transcode/ultrasonic reads.
-export async function longAverageSpectrum(
-  mono: FloatBuf, sampleRate: number,
-  opts: { fftSize?: number; maxWindows?: number; tick?: Tick } = {},
-): Promise<Spectrum> {
-  const N = opts.fftSize || 32768;
-  const maxWindows = opts.maxWindows || 160;
-  const tick = opts.tick;
+export async function longAverageSpectrum(mono: FloatBuf, sampleRate: number, tick?: Tick): Promise<Spectrum> {
+  const N = 32768;
+  const maxWindows = 160;
   const half = N >> 1;
   const power = new Float64Array(half);
   const win = new Float64Array(N);
@@ -81,7 +75,7 @@ export async function longAverageSpectrum(
   for (let b = 0; b < half; b++) if (power[b] > peak) peak = power[b];
   for (let b = 0; b < half; b++) db[b] = 10 * Math.log10(power[b] / peak + 1e-30);
 
-  return { power, db, fftSize: N, bins: half, sampleRate, binHz: sampleRate / N, windows };
+  return { power, db, fftSize: N, bins: half, sampleRate, binHz: sampleRate / N };
 }
 
 const binOfHz = (spec: Spectrum, hz: number) => Math.round(hz / spec.binHz);
@@ -112,9 +106,14 @@ export function analyzeTranscode(spec: Spectrum, opts: { declaredLossless?: bool
 
   // Highest frequency whose energy is still within 40 dB of the passband.
   const FLOOR = -40;
-  let cutoffBin = db.length - 1;
+  let cutoffBin = -1;
   for (let b = db.length - 1; b > refTop; b--) {
     if (sm[b] - ref > FLOOR) { cutoffBin = b; break; }
+  }
+  // A phone call or a pure low tone: there is no top end for a codec to have cut.
+  if (cutoffBin < 0) {
+    return { cutoffHz: null, fillFrac: 0, steepDbPerKHz: 0, sourceGuess: null, level: 'info',
+      verdict: 'Almost no sound above 4 kHz, so a lossy source cannot be judged' };
   }
   const cutoffHz = hzOfBin(spec, cutoffBin);
 
@@ -155,14 +154,14 @@ export function analyzeTranscode(spec: Spectrum, opts: { declaredLossless?: bool
     level = 'info';
   }
 
-  return { cutoffHz, nyquist, fillFrac, steepDbPerKHz, brickwall, sourceGuess, verdict, level, declaredLossless };
+  return { cutoffHz, fillFrac, steepDbPerKHz, sourceGuess, verdict, level };
 }
 
 // ---------- ultrasonic / near-ultrasonic content ----------
 // Energy above ~18 kHz relative to the whole band, plus any narrowband tones up
 // there (tracking beacons, pairing tones, watermarks).
-export function analyzeUltrasonic(spec: Spectrum, opts: { startHz?: number } = {}) {
-  const startHz = opts.startHz || 18000;
+export function analyzeUltrasonic(spec: Spectrum) {
+  const startHz = 18000;
   const nyquist = spec.sampleRate / 2;
   if (nyquist <= startHz + 500) return { supported: false, nyquist };
 
@@ -225,7 +224,6 @@ export function analyzeMainsHum(spec: Spectrum) {
   const harmonics = best.parts.filter((p) => p.db > 8).map((p) => ({ hz: p.hz, exactHz: p.exactHz, db: p.db }));
   return {
     present,
-    baseHz: best.base,
     region: best.base === 50 ? '50 Hz (Europe / Asia / Africa / most of the world)' : '60 Hz (North America / parts of South America / Japan)',
     fundamentalDb: best.parts[0].db,
     exactHz: best.parts[0].exactHz,
@@ -277,8 +275,7 @@ export function detectKey(spec: Spectrum) {
   const best = cands[0], alt = cands[1];
   // Confidence: gap between the top two, scaled - a clear winner separates well.
   const confidence = Math.max(0, Math.min(1, (best.score - alt.score) * 3 + best.score * 0.3));
-  const normChroma = Array.from(chroma, (v) => v / any);
-  return { key: best.name, score: best.score, alt: alt.name, altScore: alt.score, confidence, chroma: normChroma };
+  return { key: best.name, alt: alt.name, confidence };
 }
 
 // ---------- EBU R128 loudness (momentary / short-term / integrated + LRA) ----------
@@ -309,7 +306,6 @@ async function kWeight(samples: FloatBuf, sampleRate: number, tick?: Tick) {
   const a0h = 1 + al2;
   return applyBiquad(st1, ((1 + c2) / 2) / a0h, (-(1 + c2)) / a0h, ((1 + c2) / 2) / a0h, (-2 * c2) / a0h, (1 - al2) / a0h);
 }
-// (kWeight returns the promise from its final applyBiquad; loudnessR128 awaits it.)
 
 const msToLufs = (ms: number) => -0.691 + 10 * Math.log10(ms + 1e-30);
 
@@ -383,7 +379,7 @@ export async function loudnessR128(channels: FloatBuf[], sampleRate: number, tic
 }
 
 // ---------- true peak (4x oversampled inter-sample peak, dBTP) ----------
-export async function truePeakDb(channels: FloatBuf[], sampleRate: number, tick?: Tick) {
+export async function truePeakDb(channels: FloatBuf[], tick?: Tick) {
   const OS = 4, half = 8; // 4x oversampling, 16 taps per phase
   // Polyphase sub-filters of a Hann-windowed sinc whose centre sits ON a sample
   // (the odd-length, integer-centred kernel), so phase p evaluates the signal at
@@ -461,7 +457,7 @@ export async function signalHealth(channels: FloatBuf[], tick?: Tick) {
   if (orAccum === 0) effectiveBits = 0;
   else { let tz = 0; while (tz < 24 && !((orAccum >> tz) & 1)) tz++; effectiveBits = 24 - tz; }
 
-  return { crestDb, peakDb, rmsDb, dcOffset: maxDc, dcDb, effectiveBits, dcPerCh };
+  return { crestDb, dcOffset: maxDc, dcDb, effectiveBits };
 }
 
 // ---------- DTMF touch-tone decoder (Goertzel) ----------
@@ -502,7 +498,9 @@ export async function detectDtmf(mono: FloatBuf, sampleRate: number, tick?: Tick
     for (let i = 0; i < 4; i++) { if (i !== li && mag[i] > secLow) secLow = mag[i]; if (4 + i !== hi && mag[4 + i] > secHigh) secHigh = mag[4 + i]; }
     // Twist + presence + purity checks.
     const rowColSum = low + high;
-    if (rowColSum < total * 0.30) return null;              // tones must dominate the frame
+    // Tones must dominate the frame. Goertzel power is W/2 times the tone's own sum of
+    // squares; one that falls between two bins reads as low as 0.4 of that.
+    if (rowColSum < total * (W / 2) * 0.30) return null;
     if (low < secLow * 4 || high < secHigh * 4) return null; // one clear tone per group
     const twist = 10 * Math.log10((low + 1e-30) / (high + 1e-30));
     if (Math.abs(twist) > 8) return null;   // ITU-T Q.24 receivers accept ~8 dB twist; looser than that admits music transients

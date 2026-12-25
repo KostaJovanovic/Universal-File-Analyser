@@ -10,14 +10,17 @@
    chrome (headings, sliders, lightbox) so this module stays UI-free and reusable. */
 
 import { md5Hex, type Drawable} from '../core/util.js';
+import { hexBytes, startsWithAscii } from '../core/binutil.js';
+import { extractXmp } from './ai-signals.js';
+import { ZIG } from './jpeg-salvage.js';
 
 // Draw an image (or canvas) onto a fresh 2D context at a bounded size. Returns
 // { canvas, ctx, w, h } or null when the source has no dimensions.
-function drawBounded(src: Drawable, maxDim: number) {
+function drawBounded(src: Drawable, maxDim: number, smooth = true) {
   const nw = src.naturalWidth || src.width, nh = src.naturalHeight || src.height;
   if (!nw || !nh) return null;
   let w = nw, h = nh;
-  if (maxDim && Math.max(w, h) > maxDim) {
+  if (Math.max(w, h) > maxDim) {
     const s = maxDim / Math.max(w, h);
     w = Math.max(1, Math.round(w * s));
     h = Math.max(1, Math.round(h * s));
@@ -25,6 +28,7 @@ function drawBounded(src: Drawable, maxDim: number) {
   const canvas = document.createElement('canvas');
   canvas.width = w; canvas.height = h;
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  ctx.imageSmoothingEnabled = smooth;
   ctx.drawImage(src, 0, 0, w, h);
   return { canvas, ctx, w, h };
 }
@@ -79,8 +83,9 @@ function channelEmbedProb(hist: Float64Array) {
   return 1 - gammp((df - 1) / 2, chi / 2);  // p(embedding): small chi -> near 1
 }
 
-export function lsbChiSquare(src: Drawable, { maxDim = 1024 } : any = {}) {
-  const base = drawBounded(src, maxDim);
+export function lsbChiSquare(src: Drawable) {
+  // No smoothing: blended pixels no longer carry the low bits under test.
+  const base = drawBounded(src, 1024, false);
   if (!base) return null;
   const { ctx, w, h } = base;
   const d = ctx.getImageData(0, 0, w, h).data;
@@ -104,10 +109,10 @@ function loadImage(url: string) {
 // Error-Level Analysis. `src` is a decoded HTMLImageElement/canvas/ImageBitmap.
 // - quality: the JPEG quality to recompress at (0..1). ~0.90 is the usual choice.
 // - amplify: gain applied to the absolute difference so faint errors are visible.
-// - maxDim: cap the working resolution so very large images stay responsive.
+// Works at 1600 px at most, so very large images stay responsive.
 // Returns an HTMLCanvasElement holding the amplified error map, or null on failure.
-export async function computeElaCanvas(src: Drawable, { quality = 0.9, amplify = 18, maxDim = 1600 } : any = {}) {
-  const base = drawBounded(src, maxDim);
+export async function computeElaCanvas(src: Drawable, { quality = 0.9, amplify = 18 } : any = {}) {
+  const base = drawBounded(src, 1600);
   if (!base) return null;
   const { canvas, ctx, w, h } = base;
   const orig = ctx.getImageData(0, 0, w, h);
@@ -117,14 +122,8 @@ export async function computeElaCanvas(src: Drawable, { quality = 0.9, amplify =
   if (!blob) return null;
   const url = URL.createObjectURL(blob);
   let recImg: HTMLImageElement;
-  try {
-    recImg = await new Promise<HTMLImageElement>((res, rej) => {
-      const im = new Image();
-      im.onload = () => res(im);
-      im.onerror = rej;
-      im.src = url;
-    });
-  } catch (_) { URL.revokeObjectURL(url); return null; }
+  try { recImg = await loadImage(url); }
+  catch (_) { URL.revokeObjectURL(url); return null; }
 
   const rc = document.createElement('canvas');
   rc.width = w; rc.height = h;
@@ -152,7 +151,7 @@ export async function computeElaCanvas(src: Drawable, { quality = 0.9, amplify =
   const outCanvas = document.createElement('canvas');
   outCanvas.width = w; outCanvas.height = h;
   outCanvas.getContext('2d')!.putImageData(out, 0, 0);
-  outCanvas._elaStats = { maxErr, meanErr: n ? sumErr / n : 0, w, h };
+  outCanvas._elaStats = { maxErr, meanErr: n ? sumErr / n : 0 };
   return outCanvas;
 }
 
@@ -164,13 +163,6 @@ export async function computeElaCanvas(src: Drawable, { quality = 0.9, amplify =
 // quality slider. So a photo that claims a camera in EXIF but carries exact
 // standard tables has almost certainly been re-saved by software.
 
-// Zig-zag scan order: natural8x8[ZIGZAG[k]] = stored[k].
-const ZIGZAG = [
-  0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
-  12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
-  35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-  58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-];
 // Standard JPEG (Annex K) luminance and chrominance tables, natural (row-major).
 const STD_LUMA = [
   16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
@@ -230,7 +222,7 @@ export function parseJpegQuantTables(bytes: Uint8Array) {
         for (let k = 0; k < 64; k++) {
           const v = pq ? ((bytes[c] << 8) | bytes[c + 1]) : bytes[c];
           c += bytesPer;
-          natural[ZIGZAG[k]] = v;
+          natural[ZIG[k]] = v;
         }
         out.push({ id: tq, precision: pq ? 16 : 8, table: natural });
       }
@@ -253,12 +245,7 @@ export function analyzeJpegQuantization(bytes: Uint8Array) {
   const lumaStd = lq.diff <= 2;
   const chromaStd = cq ? cq.diff <= 2 : true;
   const isStandard = lumaStd && chromaStd;
-  return {
-    tables, luma, chroma,
-    lumaQuality: lq.quality, lumaDiff: lq.diff,
-    chromaQuality: cq ? cq.quality : null, chromaDiff: cq ? cq.diff : null,
-    isStandard,
-  };
+  return { luma, lumaQuality: lq.quality, chromaQuality: cq ? cq.quality : null, isStandard };
 }
 
 // ---------- JPEG ghosts ----------
@@ -268,9 +255,9 @@ export function analyzeJpegQuantization(bytes: Uint8Array) {
 // near q, while its surroundings do not - revealing content spliced in from a
 // differently-compressed source. Returns [{ quality, canvas (block-res grayscale) }]
 // normalised across the whole set so the maps are directly comparable, or null.
-export async function computeJpegGhosts(src: Drawable, { qualities, maxDim = 1024, block = 4 } : any = {}) {
-  qualities = qualities || [40, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95];
-  const base = drawBounded(src, maxDim);
+export async function computeJpegGhosts(src: Drawable) {
+  const qualities = [40, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95], block = 4;
+  const base = drawBounded(src, 1024);
   if (!base) return null;
   const { canvas, w, h } = base;
   const orig = base.ctx.getImageData(0, 0, w, h).data;
@@ -328,24 +315,6 @@ export async function computeJpegGhosts(src: Drawable, { qualities, maxDim = 102
 }
 
 // ---------- XMP edit history + Photoshop IPTC-digest check ----------
-function extractXmpText(bytes: Uint8Array) {
-  const open = '<x:xmpmeta';
-  // Byte scan for the packet start/end (the XMP may sit in any APPn / iTXt).
-  const find = (needle: string, from: number) => {
-    outer: for (let i = from; i <= bytes.length - needle.length; i++) {
-      for (let j = 0; j < needle.length; j++) if (bytes[i + j] !== needle.charCodeAt(j)) continue outer;
-      return i;
-    }
-    return -1;
-  };
-  const s = find(open, 0);
-  if (s < 0) return null;
-  const e = find('</x:xmpmeta>', s);
-  const end = e < 0 ? Math.min(bytes.length, s + 200000) : e + 12;
-  let out = '';
-  for (let i = s; i < end; i++) out += String.fromCharCode(bytes[i]);
-  return out;
-}
 // String.fromCodePoint throws a RangeError on anything past U+10FFFF (or NaN),
 // which would take the whole XMP panel down with it - substitute U+FFFD instead.
 function safeCodePoint(cp: number) {
@@ -358,7 +327,7 @@ function xmlDecode(str: string) {
 }
 // Parse xmpMM:History (Lightroom/Photoshop edit log) plus a few provenance ids.
 export function parseXmpHistory(bytes: Uint8Array) {
-  const xmp = extractXmpText(bytes);
+  const xmp = extractXmp(bytes);
   if (!xmp) return null;
   const history = [];
   const hm = xmp.match(/History>([\s\S]*?)<\/[^>]*History>/);
@@ -374,7 +343,7 @@ export function parseXmpHistory(bytes: Uint8Array) {
       const action = g('action');
       const soft = g('softwareAgent'), when = g('when');
       if (!action && !soft && !when) continue;
-      history.push({ action, when, softwareAgent: soft, changed: g('changed'), params: g('parameters') });
+      history.push({ action, when, softwareAgent: soft, changed: g('changed') });
     }
   }
   const one = (re: RegExp) => { const m = xmp.match(re); return m ? xmlDecode(m[1].trim()) : ''; };
@@ -385,13 +354,9 @@ export function parseXmpHistory(bytes: Uint8Array) {
     instanceId: one(/xmpMM:InstanceID>([\s\S]*?)</) || one(/xmpMM:InstanceID="([^"]*)"/),
   };
 }
-function startsWithAscii(bytes: Uint8Array, off: number, s: string) {
-  for (let i = 0; i < s.length; i++) if (bytes[off + i] !== s.charCodeAt(i)) return false;
-  return true;
-}
 // Photoshop stores an MD5 of the IPTC (8BIM resource 0x0404) in resource 0x0425.
 // If the two disagree, the IPTC metadata was changed after Photoshop last wrote it.
-// Returns { hasDigest, match, stored, computed } or null when there's nothing to check.
+// Returns { match, computed } or null when there's nothing to check.
 export function checkIptcDigest(bytes: Uint8Array) {
   if (!(bytes[0] === 0xFF && bytes[1] === 0xD8)) return null;
   const n = bytes.length;
@@ -402,7 +367,7 @@ export function checkIptcDigest(bytes: Uint8Array) {
     if (marker === 0xDA || marker === 0xD9) break;
     if (marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { p += 2; continue; }
     const len = (bytes[p + 2] << 8) | bytes[p + 3];
-    if (marker === 0xED && startsWithAscii(bytes, p + 4, 'Photoshop 3.0\0')) {
+    if (marker === 0xED && startsWithAscii(bytes, 'Photoshop 3.0\0', p + 4)) {
       irb = { start: p + 4 + 14, end: p + 2 + len };      // past the "Photoshop 3.0\0" id
       break;
     }
@@ -411,7 +376,7 @@ export function checkIptcDigest(bytes: Uint8Array) {
   if (!irb) return null;
   let iptcData = null, storedDigest = null, c = irb.start;
   while (c + 12 <= irb.end) {
-    if (!startsWithAscii(bytes, c, '8BIM')) break;
+    if (!startsWithAscii(bytes, '8BIM', c)) break;
     const id = (bytes[c + 4] << 8) | bytes[c + 5];
     let q = c + 6;
     const nameLen = bytes[q];                              // Pascal name, padded to even (incl. length byte)
@@ -424,7 +389,6 @@ export function checkIptcDigest(bytes: Uint8Array) {
     c = dataEnd + (dataLen % 2);                           // data padded to even
   }
   if (!storedDigest || storedDigest.length < 16) return null;
-  const storedHex = [...storedDigest].map((x) => x.toString(16).padStart(2, '0')).join('');
   const computed = iptcData ? md5Hex(iptcData) : null;
-  return { hasDigest: true, stored: storedHex, computed, match: computed != null && computed === storedHex };
+  return { computed, match: computed === hexBytes(storedDigest) };
 }

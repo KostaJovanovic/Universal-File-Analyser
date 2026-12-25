@@ -9,7 +9,6 @@
    tracebacks). Everything is escaped and no scripts ever run.
    ============================================================================ */
 import { el, row, buildReadout, fmtBytes, rowHelp, integrityCard, errorCard } from '../core/util.js';
-import { HASH_FILE_MAX } from '../core/limits.js';
 function esc(s) {
     // Escape quotes too: mdInline() emits already-esc()'d text into href="..."
     // attributes, so an unescaped " would let a crafted markdown link break out
@@ -98,6 +97,18 @@ function mdToEl(src) {
     wrap.innerHTML = html;
     return wrap;
 }
+// A cell of an nbformat 3 notebook under its nbformat 4 names: results were "pyout",
+// tracebacks "pyerr", each kind of data sat directly on the output, and headings had
+// a cell type of their own.
+function fromV3(c) {
+    if (c.cell_type === 'heading')
+        return { cell_type: 'markdown', source: '#'.repeat(Math.max(1, Math.min(6, +c.level || 1))) + ' ' + joinSrc(c.source) };
+    if (c.cell_type !== 'code')
+        return c;
+    return { cell_type: 'code', source: c.input, execution_count: c.prompt_number, outputs: (c.outputs || []).map((o) => o.output_type === 'stream' ? { ...o, name: o.stream }
+            : o.output_type === 'pyerr' ? { ...o, output_type: 'error' }
+                : { output_type: 'execute_result', data: { 'image/png': o.png, 'image/jpeg': o.jpeg, 'text/plain': o.text, 'text/html': o.html } }) };
+}
 // ---------- one output of a code cell ----------
 function renderOutput(out) {
     const t = out.output_type;
@@ -151,7 +162,7 @@ export async function renderNotebook(file, container) {
         return;
     }
     const cells = Array.isArray(nb.cells) ? nb.cells
-        : (nb.worksheets && nb.worksheets[0] && nb.worksheets[0].cells) || []; // nbformat 3
+        : ((nb.worksheets && nb.worksheets[0] && nb.worksheets[0].cells) || []).map(fromV3); // nbformat 3
     const meta = nb.metadata || {};
     const lang = (meta.kernelspec && (meta.kernelspec.language || meta.kernelspec.name)) ||
         (meta.language_info && meta.language_info.name) || '';
@@ -170,7 +181,7 @@ export async function renderNotebook(file, container) {
         ['File', file.name],
         ['Size', fmtBytes(file.size)],
         nb.nbformat && ['Notebook format', 'v' + nb.nbformat + (nb.nbformat_minor != null ? '.' + nb.nbformat_minor : '')],
-        kernel && rowHelp('Kernel', kernel, 'The kernel is the engine that runs the notebook code - it names the programming language and version (here Python), so it tells you what is needed to actually run the file.'),
+        kernel && rowHelp('Kernel', kernel, 'The kernel is the engine that runs the notebook code - it names the programming language and version' + (lang ? ' (here ' + lang + ')' : '') + ', so it tells you what is needed to actually run the file.'),
         (lang || langVer) && ['Language', [lang, langVer].filter(Boolean).join(' ')],
         ['Cells', cells.length.toLocaleString()],
         rowHelp('Breakdown', counts.code + ' code, ' + counts.markdown + ' markdown' + (counts.raw ? ', ' + counts.raw + ' raw' : ''), 'How the notebook’s cells divide up: code cells that can be run, markdown cells holding the written explanation, and raw cells of plain unformatted text.'),
@@ -188,7 +199,7 @@ export async function renderNotebook(file, container) {
     let shown = 0;
     function addCell(i) {
         const c = cells[i];
-        const src = joinSrc(c.source || c.input);
+        const src = joinSrc(c.source);
         const block = el('div', { class: 'anr-nb-cell anr-nb-cell--' + (c.cell_type || 'raw') });
         if (c.cell_type === 'markdown') {
             block.appendChild(mdToEl(src));
@@ -233,7 +244,6 @@ export async function renderNotebook(file, container) {
     allBtn.addEventListener('click', () => reveal(cells.length));
     reveal(Math.min(cells.length, BATCH));
     container.insertBefore(card, container.firstChild);
-    if (file.size <= HASH_FILE_MAX)
-        container.appendChild(integrityCard(file));
+    container.appendChild(integrityCard(file));
 }
 //# sourceMappingURL=notebook.js.map

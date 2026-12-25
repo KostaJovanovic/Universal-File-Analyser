@@ -3,7 +3,7 @@
    Gets the File itself (a File posts by reference - nothing is copied), reads it
    one slice at a time and posts progress, so hashing a multi-GB file neither
    holds it in memory nor stalls the page. Stateless: lib/hash-client.ts keeps
-   one alive and terminates it to abort a job. */
+   one alive. */
 
 import { hashBlob } from './hash-stream.js';
 

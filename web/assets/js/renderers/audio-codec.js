@@ -1,6 +1,8 @@
 /* Analyser - audio container/codec helpers
    Sniffs the container/codec from a file header, and wraps raw AAC (ADTS)
    in a minimal M4A container so browsers that won't decode bare ADTS can. */
+// AAC ADTS - 12-bit sync 0xFFF, layer=0
+const isAdts = (b) => b[0] === 0xFF && (b[1] & 0xF0) === 0xF0 && (b[1] & 0x06) === 0x00;
 // --- File header peek (sample rate, bit depth, codec hints) ---
 export async function peekContainer(file) {
     const head = new Uint8Array(await file.slice(0, 64).arrayBuffer());
@@ -43,17 +45,23 @@ export async function peekContainer(file) {
     // OGG
     if (ascii(0, 4) === 'OggS')
         return { container: 'OGG' };
-    // ID3-tagged MP3
+    // ID3-tagged MP3, or raw AAC with a leading tag (HLS audio segments start with
+    // one). The detail passes get the audio after the tag, which embedded cover art
+    // can push far past any fixed head read.
     if (ascii(0, 3) === 'ID3') {
-        const base = { container: 'MP3', codec: 'MPEG Layer 3' };
+        const tagEnd = 10 + (((head[6] & 0x7F) << 21) | ((head[7] & 0x7F) << 14) |
+            ((head[8] & 0x7F) << 7) | (head[9] & 0x7F))
+            + ((head[5] & 0x10) ? 10 : 0); // ID3v2.4 footer
+        const audio = file.slice(tagEnd);
+        const isAac = isAdts(new Uint8Array(await audio.slice(0, 2).arrayBuffer()));
+        const base = isAac ? { container: 'AAC', codec: 'AAC (ADTS)' } : { container: 'MP3', codec: 'MPEG Layer 3' };
         try {
-            Object.assign(base, await detailMp3(file));
+            Object.assign(base, await (isAac ? detailAac(audio) : detailMp3(audio)));
         }
         catch (_) { /* best-effort */ }
         return base;
     }
-    // AAC ADTS - 12-bit sync 0xFFF, layer=0
-    if (head[0] === 0xFF && (head[1] & 0xF0) === 0xF0 && (head[1] & 0x06) === 0x00) {
+    if (isAdts(head)) {
         const base = { container: 'AAC', codec: 'AAC (ADTS)' };
         try {
             Object.assign(base, await detailAac(file));
@@ -128,26 +136,13 @@ const MP3_SRATE = {
     2: [22050, 24000, 16000], // MPEG2
     0: [11025, 12000, 8000], // MPEG2.5
 };
-const MP3_LAME_PRESETS = {
-    // a small map of common LAME preset codes (from the LAME tag) to names
-    0xFB: 'V0', 0xF4: 'V2', 0x3C0: 'CBR 320',
-};
-async function detailMp3(file) {
-    // Read enough for an ID3v2 tag + the first audio frame's Xing/VBRI header.
-    const cap = Math.min(file.size, 64 * 1024);
-    const buf = new Uint8Array(await file.slice(0, cap).arrayBuffer());
-    // Skip an ID3v2 tag if present (synchsafe size at offsets 6-9).
-    let off = 0;
-    if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) {
-        const tagSize = ((buf[6] & 0x7F) << 21) | ((buf[7] & 0x7F) << 14) |
-            ((buf[8] & 0x7F) << 7) | (buf[9] & 0x7F);
-        off = 10 + tagSize;
-        const footer = (buf[5] & 0x10) ? 10 : 0; // ID3v2.4 footer
-        off += footer;
-    }
+// `audio` is the file from its first audio byte on, any ID3v2 tag already skipped.
+async function detailMp3(audio) {
+    // Enough for the first audio frame's Xing/VBRI header.
+    const buf = new Uint8Array(await audio.slice(0, 64 * 1024).arrayBuffer());
     // Find the first valid MPEG audio frame header (11 sync bits + sane fields).
     let h = -1;
-    for (let i = off; i + 4 <= buf.length; i++) {
+    for (let i = 0; i + 4 <= buf.length; i++) {
         if (buf[i] !== 0xFF || (buf[i + 1] & 0xE0) !== 0xE0)
             continue;
         const verBits = (buf[i + 1] >> 3) & 0x03; // 0=2.5 1=reserved 2=2 3=1
@@ -170,31 +165,19 @@ async function detailMp3(file) {
     const layer = 4 - layerBits; // 1/2/3
     const verName = verBits === 3 ? 'MPEG-1' : verBits === 2 ? 'MPEG-2' : 'MPEG-2.5';
     const brVer = verBits === 3 ? 1 : 2; // bitrate table group
-    const frameBitrate = (MP3_BITRATES[brVer][layer] || [])[brIdx] || 0; // kbps
-    const sampleRate = (MP3_SRATE[verBits] || MP3_SRATE[2])[srIdx] || 0;
+    const frameBitrate = MP3_BITRATES[brVer][layer][brIdx]; // kbps
+    const sampleRate = MP3_SRATE[verBits][srIdx];
     const channels = chMode === 3 ? 1 : 2;
-    const chName = chMode === 0 ? 'stereo' : chMode === 1 ? 'joint stereo'
-        : chMode === 2 ? 'dual channel' : 'mono';
-    const out = {
-        codec: `${verName} Audio Layer ${layer}`,
-        mpegVersion: verName,
-        mpegLayer: 'Layer ' + layer,
-        channelMode: chName,
-    };
-    if (sampleRate > 0)
-        out.sampleRate = sampleRate;
-    if (channels > 0)
-        out.channels = channels;
+    const out = { codec: `${verName} Audio Layer ${layer}`, sampleRate, channels };
     // Locate the Xing/Info or VBRI header within this frame.
     // Xing/Info side-info offset: MPEG1 mono=21, else 36; MPEG2 mono=13, else 21.
-    let vbr = false, frameCount = 0, encoder = null, hasXing = false, hasVbri = false;
+    let vbr = false, frameCount = 0, encoder = null;
     const xingOff = h + 4 + (verBits === 3 ? (channels === 1 ? 17 : 32)
         : (channels === 1 ? 9 : 17));
     const tag4 = (p) => p + 4 <= buf.length
         ? String.fromCharCode(buf[p], buf[p + 1], buf[p + 2], buf[p + 3]) : '';
     const xt = tag4(xingOff);
     if (xt === 'Xing' || xt === 'Info') {
-        hasXing = true;
         vbr = xt === 'Xing'; // 'Info' = CBR with a Xing-style TOC
         const flags = (buf[xingOff + 4] << 24 | buf[xingOff + 5] << 16 |
             buf[xingOff + 6] << 8 | buf[xingOff + 7]) >>> 0;
@@ -212,24 +195,14 @@ async function detailMp3(file) {
         // LAME / encoder tag: 9 ASCII bytes (e.g. "LAME3.100").
         if (p + 9 <= buf.length) {
             const enc = String.fromCharCode(...buf.slice(p, p + 9)).replace(/\0+$/, '').trim();
-            if (/^(LAME|Lavf|Lavc|GOGO|Xing)/i.test(enc)) {
+            if (enc && /[ -~]/.test(enc[0]))
                 encoder = enc;
-                // LAME revision/preset byte sits a little further on; surface the preset
-                // code when it maps to a known name.
-                const presetCode = (buf[p + 21] << 8 | buf[p + 22]);
-                if (MP3_LAME_PRESETS[presetCode])
-                    encoder += ' (' + MP3_LAME_PRESETS[presetCode] + ')';
-            }
-            else if (enc && /[ -~]/.test(enc[0])) {
-                encoder = enc;
-            }
         }
     }
     else {
         // VBRI header is always 32 bytes after the frame header (Fraunhofer encoders).
         const vbriOff = h + 4 + 32;
         if (tag4(vbriOff) === 'VBRI') {
-            hasVbri = true;
             vbr = true;
             encoder = 'Fraunhofer (VBRI)';
         }
@@ -239,11 +212,10 @@ async function detailMp3(file) {
         let avg = 0;
         // Prefer frame-count-based duration when available, else fall back to the
         // frame header bitrate as a rough hint.
-        if (frameCount > 0 && sampleRate > 0) {
+        if (frameCount > 0) {
             const samplesPerFrame = layer === 1 ? 384 : (verBits === 3 ? 1152 : 576);
             const duration = (frameCount * samplesPerFrame) / sampleRate;
-            if (duration > 0)
-                avg = Math.round((file.size * 8) / duration / 1000);
+            avg = Math.round((audio.size * 8) / duration / 1000);
         }
         if (!avg)
             avg = frameBitrate;
@@ -252,14 +224,12 @@ async function detailMp3(file) {
             out.bitrateText = '~' + avg + ' kbps VBR';
         }
     }
-    else if (frameBitrate > 0) {
+    else {
         out.bitrate = frameBitrate * 1000;
         out.bitrateText = frameBitrate + ' kbps CBR';
     }
     if (encoder)
         out.encoder = encoder;
-    if (frameCount > 0)
-        out.frameCount = frameCount;
     return out;
 }
 // --- AAC ADTS: profile, sample rate, channels, estimated bitrate + duration ---
@@ -275,11 +245,11 @@ async function detailMp3(file) {
 // Each AAC frame is 1024 samples, hence the *1024.
 const AAC_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 const AAC_PROFILES = { 1: 'Main', 2: 'LC', 3: 'SSR', 4: 'LTP' };
-// Walk ADTS frames in `b`, starting near `from`, requiring a short run of valid
+// Walk ADTS frames in `b`, requiring a short run of valid
 // consecutive frames before counting so a stray 0xFFF in the payload can't lock a
 // false sync. Returns { first, frames, bytes } over the fully-contained frames.
-function scanAdts(b, from) {
-    for (let start = from; start + 7 <= b.length; start++) {
+function scanAdts(b) {
+    for (let start = 0; start + 7 <= b.length; start++) {
         if (b[start] !== 0xFF || (b[start + 1] & 0xF6) !== 0xF0)
             continue;
         // Trial-walk from here; accept only if at least 3 frames chain cleanly.
@@ -306,15 +276,12 @@ function scanAdts(b, from) {
     }
     return null;
 }
-async function detailAac(file) {
+// `audio` is the file from its first audio byte on, any ID3v2 tag already skipped.
+async function detailAac(audio) {
     const WIN = 64 * 1024;
-    // Head window: for the exact first-frame profile / sample rate / channels, past any
-    // leading ID3v2 tag.
-    const head = new Uint8Array(await file.slice(0, WIN).arrayBuffer());
-    let headStart = 0;
-    if (head.length > 10 && head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33)
-        headStart = 10 + (((head[6] & 0x7F) << 21) | ((head[7] & 0x7F) << 14) | ((head[8] & 0x7F) << 7) | (head[9] & 0x7F));
-    const headScan = scanAdts(head, headStart);
+    // Head window: for the exact first-frame profile / sample rate / channels.
+    const head = new Uint8Array(await audio.slice(0, WIN).arrayBuffer());
+    const headScan = scanAdts(head);
     if (!headScan || !headScan.first)
         return {};
     const first = headScan.first;
@@ -327,13 +294,13 @@ async function detailAac(file) {
     // Average frame size over windows spread across the whole file (head included), so
     // a soft intro doesn't skew the estimate. Small files fall back to the head window.
     let totFrames = headScan.frames, totBytes = headScan.bytes;
-    if (file.size > WIN * 2) {
-        const offsets = [0.2, 0.4, 0.6, 0.8].map((f) => Math.floor(file.size * f));
-        const wins = await Promise.all(offsets.map((o) => file.slice(o, Math.min(file.size, o + WIN)).arrayBuffer().then((ab) => new Uint8Array(ab)).catch(() => null)));
+    if (audio.size > WIN * 2) {
+        const offsets = [0.2, 0.4, 0.6, 0.8].map((f) => Math.floor(audio.size * f));
+        const wins = await Promise.all(offsets.map((o) => audio.slice(o, o + WIN).arrayBuffer().then((ab) => new Uint8Array(ab)).catch(() => null)));
         for (const w of wins) {
             if (!w)
                 continue;
-            const s = scanAdts(w, 0);
+            const s = scanAdts(w);
             if (s && s.frames >= 3) {
                 totFrames += s.frames;
                 totBytes += s.bytes;
@@ -342,12 +309,12 @@ async function detailAac(file) {
     }
     if (totFrames >= 3 && totBytes > 0) {
         const avgFrame = totBytes / totFrames;
-        const totalFrames = file.size / avgFrame; // frames-per-byte extrapolated to the whole file
+        const totalFrames = audio.size / avgFrame; // frames-per-byte extrapolated to the whole file
         const dur = totalFrames * 1024 / out.sampleRate;
         if (dur > 0 && isFinite(dur)) {
             out.durationEst = dur;
             out.durationEstimated = true;
-            out.bitrate = Math.round((file.size * 8) / dur);
+            out.bitrate = Math.round((audio.size * 8) / dur);
         }
     }
     return out;
@@ -560,13 +527,7 @@ export async function readTagBPM(file) {
                 break;
             if (id === target) {
                 const data = buf.slice(pos + hdrLen, pos + hdrLen + sz);
-                const enc = data[0];
-                let text;
-                if (enc === 0 || enc === 3)
-                    text = String.fromCharCode(...data.slice(1));
-                else
-                    text = new TextDecoder(enc === 2 ? 'utf-16be' : 'utf-16').decode(data.slice(1));
-                const val = parseInt(text.replace(/\0/g, ''), 10);
+                const val = parseInt(decodeStr(data.slice(1), data[0]).replace(/\0/g, ''), 10);
                 if (val > 0 && val < 999)
                     return val;
             }
@@ -743,25 +704,42 @@ export async function readAudioTags(file) {
     return { tags: [], lyrics: null };
 }
 function decodeStr(bytes, enc) {
-    try {
-        if (enc === 1)
-            return new TextDecoder('utf-16').decode(bytes); // UTF-16 w/ BOM
-        if (enc === 2)
-            return new TextDecoder('utf-16be').decode(bytes); // UTF-16BE
-        if (enc === 3)
-            return new TextDecoder('utf-8').decode(bytes); // UTF-8
-        return new TextDecoder('iso-8859-1').decode(bytes); // Latin-1
-    }
-    catch (_) {
-        try {
-            return new TextDecoder().decode(bytes);
-        }
-        catch (__) {
-            return '';
-        }
-    }
+    // UTF-16 with a BOM: TextDecoder never reads the byte order from it.
+    if (enc === 1)
+        return new TextDecoder(bytes[0] === 0xFE && bytes[1] === 0xFF ? 'utf-16be' : 'utf-16le').decode(bytes);
+    if (enc === 2)
+        return new TextDecoder('utf-16be').decode(bytes); // UTF-16BE
+    if (enc === 3)
+        return new TextDecoder('utf-8').decode(bytes); // UTF-8
+    return new TextDecoder('iso-8859-1').decode(bytes); // Latin-1
 }
-const clean = (s) => (s || '').replace(/\0+$/, '').trim();
+const clean = (s) => s.replace(/\0+$/, '').trim();
+// Index of the terminator of the ID3 string at `p`, and of the first byte after it.
+function id3StrEnd(data, p, enc) {
+    if (enc === 1 || enc === 2) {
+        while (p + 1 < data.length && !(data[p] === 0 && data[p + 1] === 0))
+            p += 2;
+        return { end: p, next: p + 2 };
+    }
+    while (p < data.length && data[p] !== 0)
+        p++;
+    return { end: p, next: p + 1 };
+}
+// SYLT: encoding(1) + lang(3) + time format(1) + content type(1) + descriptor,
+// then text(null-term) + time(4) for every synced piece.
+function readSylt(data) {
+    if (data[5] > 2)
+        return ''; // 1 lyrics, 2 transcription, 0 other; the rest are chords, events, URLs
+    const enc = data[0], parts = [];
+    let p = id3StrEnd(data, 6, enc).next;
+    while (p < data.length) {
+        const { end, next } = id3StrEnd(data, p, enc);
+        parts.push(decodeStr(data.slice(p, end), enc));
+        p = next + 4;
+    }
+    // The spec puts line breaks inside the text; many writers store one line per piece.
+    return clean(parts.join(parts.some((s) => /[\r\n]/.test(s)) ? '' : '\n'));
+}
 const ID3_NAMES = {
     TIT2: 'Title', TT2: 'Title', TPE1: 'Artist', TP1: 'Artist', TPE2: 'Album artist', TP2: 'Album artist',
     TALB: 'Album', TAL: 'Album', TYER: 'Year', TYE: 'Year', TDRC: 'Year', TDAT: 'Date', TCON: 'Genre', TCO: 'Genre',
@@ -775,7 +753,7 @@ async function readId3Tags(file, head) {
     const needed = Math.min(tagSize + 10, file.size, 20 * 1024 * 1024);
     const buf = new Uint8Array(await file.slice(0, needed).arrayBuffer());
     const tags = [];
-    let lyrics = null;
+    let lyrics = null, synced = '';
     let pos = id3FirstFrame(buf, ver);
     const idLen = ver === 2 ? 3 : 4;
     const hdrLen = ver === 2 ? 6 : 10;
@@ -793,40 +771,17 @@ async function readId3Tags(file, head) {
         if (sz <= 0 || pos + hdrLen + sz > buf.length)
             break;
         const data = buf.slice(pos + hdrLen, pos + hdrLen + sz);
-        if (id === 'USLT' || id === 'ULT' || id === 'SYLT') {
+        if (id === 'USLT' || id === 'ULT' || id === 'COMM' || id === 'COM') {
             // encoding(1) + lang(3) + descriptor(null-term) + text
             const enc = data[0];
-            let p = 4;
-            if (enc === 1 || enc === 2) {
-                while (p + 1 < data.length && !(data[p] === 0 && data[p + 1] === 0))
-                    p += 2;
-                p += 2;
-            }
-            else {
-                while (p < data.length && data[p] !== 0)
-                    p++;
-                p++;
-            }
-            const txt = clean(decodeStr(data.slice(p), enc));
-            if (txt)
+            const txt = clean(decodeStr(data.slice(id3StrEnd(data, 4, enc).next), enc));
+            if (txt && id[0] === 'U')
                 lyrics = txt;
-        }
-        else if (id === 'COMM' || id === 'COM') {
-            const enc = data[0];
-            let p = 4;
-            if (enc === 1 || enc === 2) {
-                while (p + 1 < data.length && !(data[p] === 0 && data[p + 1] === 0))
-                    p += 2;
-                p += 2;
-            }
-            else {
-                while (p < data.length && data[p] !== 0)
-                    p++;
-                p++;
-            }
-            const txt = clean(decodeStr(data.slice(p), enc));
-            if (txt)
+            else if (txt)
                 tags.push(['Comment', txt]);
+        }
+        else if (id === 'SYLT') {
+            synced = readSylt(data);
         }
         else if (id[0] === 'T' && ID3_NAMES[id]) {
             const txt = clean(decodeStr(data.slice(1), data[0]));
@@ -835,7 +790,7 @@ async function readId3Tags(file, head) {
         }
         pos += hdrLen + sz;
     }
-    return { tags, lyrics };
+    return { tags, lyrics: lyrics || synced || null };
 }
 const VORBIS_NAMES = {
     TITLE: 'Title', ARTIST: 'Artist', ALBUM: 'Album', ALBUMARTIST: 'Album artist', DATE: 'Year', YEAR: 'Year',
@@ -853,11 +808,7 @@ function parseVorbisComments(buf, start, dv) {
     // It is the most reliable "what wrote this" marker, so surface it.
     const vlen = dv.getUint32(p, true);
     p += 4;
-    let vendor = '';
-    try {
-        vendor = clean(new TextDecoder('utf-8').decode(buf.slice(p, p + vlen)));
-    }
-    catch (_) { /* ignore */ }
+    const vendor = clean(new TextDecoder('utf-8').decode(buf.slice(p, p + vlen)));
     p += vlen;
     let count = dv.getUint32(p, true);
     p += 4;
@@ -924,7 +875,7 @@ async function readVorbisLikeTags(file) {
 }
 const MP4_NAMES = {
     '©nam': 'Title', '©ART': 'Artist', 'aART': 'Album artist', '©alb': 'Album', '©day': 'Year',
-    '©gen': 'Genre', 'gnre': 'Genre', '©wrt': 'Composer', '©cmt': 'Comment', '©too': 'Encoder',
+    '©gen': 'Genre', '©wrt': 'Composer', '©cmt': 'Comment', '©too': 'Encoder',
     '©lyr': 'Lyrics', 'cprt': 'Copyright', '©grp': 'Grouping', 'desc': 'Description', 'ldes': 'Long description',
 };
 async function readMp4Tags(file) {

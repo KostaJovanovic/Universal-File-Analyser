@@ -24,7 +24,7 @@ export async function sniffSpiceRaw(file) {
         const utf16 = head.length > 1 && head[1] === 0 && head[0] !== 0;
         const dec = new TextDecoder(utf16 ? 'utf-16le' : 'latin1');
         const s = dec.decode(head);
-        return /^﻿?Title:/i.test(s) || /^﻿?\s*Title:/i.test(s);
+        return /^\s*Title:/i.test(s); // \s takes in a byte-order mark too
     }
     catch (_) {
         return false;
@@ -72,7 +72,7 @@ function parseRaw(buf) {
     };
     const meta = {
         title: get('Title'), date: get('Date'), plotname: get('Plotname'),
-        flags: get('Flags'), command: get('Command'), offset: get('Offset'),
+        flags: get('Flags'), command: get('Command'),
     };
     const nVarsClaimed = parseInt(get('No\\. Variables'), 10) || 0;
     let nPoints = parseInt(get('No\\. Points'), 10) || 0;
@@ -113,12 +113,13 @@ function parseRaw(buf) {
             continue;
         const parts = t.split(/[ \t]+/);
         if (parts.length >= 3)
-            vars.push({ idx: +parts[0], name: parts[1], type: parts[2].toLowerCase() });
+            vars.push({ name: parts[1], type: parts[2].toLowerCase() });
         else if (parts.length === 2)
-            vars.push({ idx: +parts[0], name: parts[1], type: '' });
+            vars.push({ name: parts[1], type: '' });
     }
+    vars.length = Math.min(vars.length, nVars); // the count sizes the data, so a longer table has names with no samples
     while (vars.length < nVars)
-        vars.push({ idx: vars.length, name: 'v' + vars.length, type: '' });
+        vars.push({ name: 'v' + vars.length, type: '' });
     const isBinary = /^Binary:/i.test(mm[0]);
     // Char index just past the marker line's newline -> byte offset of the data.
     const dataCharStart = text.indexOf('\n', mm.index) + 1;
@@ -217,6 +218,9 @@ function parseRaw(buf) {
             data = data.map((d) => d.subarray(0, p));
         }
     }
+    // LTspice's compression writes some time values with a minus sign.
+    if (vars[0].type === 'time')
+        data[0] = data[0].map(Math.abs);
     const truncated = nPoints < pointsClaimed;
     return { meta, vars, nVars, nPoints, complex, data, x: data[0], truncated, pointsClaimed };
 }
@@ -251,14 +255,30 @@ function buildPlot(parsed) {
         }, [el('span', { class: 'anr-spice-swatch' }), document.createTextNode(t.name)]);
         chip.addEventListener('click', () => { t.on = !t.on; chip.classList.toggle('is-off', !t.on); draw(); });
         legend.appendChild(chip);
-        t.chip = chip;
     });
     wrap.appendChild(legend);
     wrap.appendChild(track);
     wrap.appendChild(el('p', { class: 'anr-hint' }, 'X axis: ' + (xType || 'sweep') + (xUnit ? ' (' + xUnit + ')' : '') + '. Click a name to show/hide a trace; hover the plot to read off values.'));
     const PAD = { l: 64, r: 14, t: 12, b: 28 };
     let W = 0, H = 0, dpr = 1;
-    let plot = null; // { x0,x1,y0,y1, vis }
+    let plot = null; // { vis, y0, y1 }
+    let xMin = Infinity, xMax = -Infinity;
+    for (const v of x) {
+        if (!isFinite(v))
+            continue;
+        if (v < xMin)
+            xMin = v;
+        if (v > xMax)
+            xMax = v;
+    }
+    if (!isFinite(xMin)) {
+        xMin = 0;
+        xMax = 1;
+    }
+    // Frequency sweeps run over decades, so they get a logarithmic axis.
+    const logX = xType === 'frequency' && xMin > 0;
+    const xPos = logX ? Math.log10 : (v) => v;
+    const px = (xv) => PAD.l + (xMax === xMin ? 0 : (xPos(xv) - xPos(xMin)) / (xPos(xMax) - xPos(xMin))) * (W - PAD.l - PAD.r);
     function visibleRange() {
         const vis = traces.filter((t) => t.on);
         let y0 = Infinity, y1 = -Infinity;
@@ -283,7 +303,7 @@ function buildPlot(parsed) {
         const pad = (y1 - y0) * 0.06;
         y0 -= pad;
         y1 += pad;
-        return { vis, x0: x[0], x1: x[nPoints - 1], y0, y1 };
+        return { vis, y0, y1 };
     }
     function draw() {
         const cssW = track.clientWidth || 700;
@@ -298,8 +318,7 @@ function buildPlot(parsed) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, W, H);
         plot = visibleRange();
-        const { vis, x0, x1, y0, y1 } = plot;
-        const px = (xv) => PAD.l + (x1 === x0 ? 0 : (xv - x0) / (x1 - x0)) * (W - PAD.l - PAD.r);
+        const { vis, y0, y1 } = plot;
         const py = (yv) => PAD.t + (1 - (yv - y0) / (y1 - y0)) * (H - PAD.t - PAD.b);
         // Grid + axis ticks.
         ctx.strokeStyle = 'rgba(40,55,85,0.16)';
@@ -317,7 +336,7 @@ function buildPlot(parsed) {
             ctx.stroke();
             ctx.fillText(fmtSI(yv, ''), PAD.l - 6, Y);
         }
-        const xTicks = niceTicks(x0, x1, 6);
+        const xTicks = logX && xMax >= xMin * 100 ? decadeTicks(xMin, xMax, 7) : niceTicks(xMin, xMax, 6);
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         for (const xv of xTicks) {
@@ -330,37 +349,45 @@ function buildPlot(parsed) {
         }
         ctx.strokeStyle = 'rgba(40,55,85,0.4)';
         ctx.strokeRect(PAD.l, PAD.t, W - PAD.l - PAD.r, H - PAD.t - PAD.b);
-        // Traces - min/max envelope decimation per pixel column.
-        const cols = Math.max(1, Math.round(W - PAD.l - PAD.r));
+        // Traces - each sample at its own X (steps are rarely even), neighbours that share
+        // a pixel column drawn as one min/max stroke.
         for (const t of vis) {
             ctx.strokeStyle = t.color;
             ctx.lineWidth = 1.4;
             ctx.beginPath();
-            let started = false;
-            for (let c = 0; c < cols; c++) {
-                const i0 = Math.floor(c / cols * nPoints);
-                const i1 = Math.max(i0 + 1, Math.floor((c + 1) / cols * nPoints));
-                let mn = Infinity, mx = -Infinity;
-                for (let i = i0; i < i1 && i < nPoints; i++) {
-                    const y = t.data[i];
-                    if (!isFinite(y))
-                        continue;
-                    if (y < mn)
-                        mn = y;
-                    if (y > mx)
-                        mx = y;
-                }
+            let col = NaN, mn = Infinity, mx = -Infinity, started = false;
+            const flush = () => {
                 if (mn === Infinity)
-                    continue;
-                const X = PAD.l + c;
+                    return;
                 if (!started) {
-                    ctx.moveTo(X, py(mx));
+                    ctx.moveTo(col, py(mx));
                     started = true;
                 }
-                ctx.lineTo(X, py(mx));
+                ctx.lineTo(col, py(mx));
                 if (mn !== mx)
-                    ctx.lineTo(X, py(mn));
+                    ctx.lineTo(col, py(mn));
+                mn = Infinity;
+                mx = -Infinity;
+            };
+            for (let i = 0; i < nPoints; i++) {
+                const y = t.data[i];
+                if (!isFinite(y) || !isFinite(x[i]))
+                    continue;
+                const X = Math.round(px(x[i]));
+                // A stepped simulation goes back to the first X for each run: a new line there.
+                const newRun = i > 0 && x[i] === x[0] && x[i - 1] !== x[0];
+                if (X !== col || newRun) {
+                    flush();
+                    col = X;
+                    if (newRun)
+                        started = false;
+                }
+                if (y < mn)
+                    mn = y;
+                if (y > mx)
+                    mx = y;
             }
+            flush();
             ctx.stroke();
         }
     }
@@ -376,10 +403,17 @@ function buildPlot(parsed) {
             hideHover();
             return;
         }
-        const frac = (mx - PAD.l) / (W - PAD.l - PAD.r);
-        const i = Math.max(0, Math.min(nPoints - 1, Math.round(frac * (nPoints - 1))));
+        // The nearest sample. Not a binary search: a stepped run goes back over X.
+        let i = 0, near = Infinity;
+        for (let k = 0; k < nPoints; k++) {
+            const d = Math.abs(px(x[k]) - mx);
+            if (d < near) {
+                near = d;
+                i = k;
+            }
+        }
         const xv = x[i];
-        const X = PAD.l + (plot.x1 === plot.x0 ? 0 : (xv - plot.x0) / (plot.x1 - plot.x0)) * (W - PAD.l - PAD.r);
+        const X = px(xv);
         guide.hidden = false;
         guide.style.left = X + 'px';
         readout.hidden = false;
@@ -418,6 +452,14 @@ function niceTicks(lo, hi, target) {
     const out = [];
     for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-6; v += step)
         out.push(v);
+    return out;
+}
+// Powers of ten across [lo, hi], thinned to about `max` of them.
+function decadeTicks(lo, hi, max) {
+    const a = Math.ceil(Math.log10(lo) - 1e-9), b = Math.floor(Math.log10(hi) + 1e-9);
+    const out = [];
+    for (let k = a, step = Math.ceil((b - a + 1) / max); k <= b; k += step)
+        out.push(10 ** k);
     return out;
 }
 // ---------------------------------------------------------------------------

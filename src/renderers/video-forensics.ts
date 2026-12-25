@@ -50,7 +50,6 @@ function walkBoxes(view: DataView<ArrayBuffer>, start: number, end: number) {
     }
     if (size < headerSize || pos + size > end + 8) break;
     out.push({ type, start: pos, size, headerSize });
-    if (size <= 0) break;
     pos += size;
   }
   return out;
@@ -163,15 +162,27 @@ const HANDLERS: Record<string, string> = {
   odsm: 'Object description', alis: 'Alias', url: 'Data reference',
 };
 
-// Codec / metadata-format 4CC (from the stsd sample entry) -> friendly name.
-const CODEC_NAMES: Record<string, string> = {
+// Codec / metadata-format 4CC (from the stsd sample entry) -> friendly name. The one
+// table for File info (video.ts) and the Advanced track list.
+export const CODEC_NAMES: Record<string, string> = {
   avc1: 'H.264 / AVC', avc3: 'H.264 / AVC', hvc1: 'H.265 / HEVC', hev1: 'H.265 / HEVC',
   dvh1: 'Dolby Vision (HEVC)', dvhe: 'Dolby Vision (HEVC)', av01: 'AV1', vp09: 'VP9', vp08: 'VP8',
   mp4v: 'MPEG-4 Visual', s263: 'H.263', mjpg: 'Motion JPEG', jpeg: 'Motion JPEG',
-  apcn: 'ProRes 422', apch: 'ProRes 422 HQ', apcs: 'ProRes 422 LT', apco: 'ProRes 422 Proxy',
-  ap4h: 'ProRes 4444', ap4x: 'ProRes 4444 XQ', mp4a: 'AAC', alac: 'ALAC', 'ac-3': 'AC-3',
-  'ec-3': 'E-AC-3', Opus: 'Opus', sowt: 'PCM', twos: 'PCM', lpcm: 'PCM', 'in24': 'PCM 24-bit',
-  samr: 'AMR', gpmd: 'GoPro GPMF', camm: 'CAMM', rtmd: 'Sony RTMD', mebx: 'Timed metadata',
+  // Professional / intermediate codecs. Browsers ship no decoder for these, so
+  // they never play in <video>; we still name them for identification and to
+  // explain why playback fails (see PRO_VIDEO_CODECS in video.ts).
+  apco: 'Apple ProRes 422 Proxy', apcs: 'Apple ProRes 422 LT',
+  apcn: 'Apple ProRes 422', apch: 'Apple ProRes 422 HQ',
+  ap4h: 'Apple ProRes 4444', ap4x: 'Apple ProRes 4444 XQ',
+  AVdn: 'Avid DNxHD / DNxHR', AVdh: 'Avid DNxHR',
+  cfhd: 'GoPro CineForm', CFHD: 'GoPro CineForm',
+  dvc: 'DV', dvcp: 'DV (PAL)', dvpp: 'DVCPRO', dv5p: 'DVCPRO50', dvh5: 'DVCPRO HD',
+  icod: 'Apple Intermediate Codec', 'rle ': 'QuickTime Animation (RLE)',
+  png: 'PNG (video track)', 'v210': 'Uncompressed 10-bit 4:2:2', '2vuy': 'Uncompressed 8-bit 4:2:2',
+  mp4a: 'AAC', alac: 'Apple Lossless (ALAC)', 'ac-3': 'Dolby Digital (AC-3)',
+  'ec-3': 'Dolby Digital Plus (E-AC-3)', Opus: 'Opus', sowt: 'PCM', twos: 'PCM',
+  lpcm: 'PCM', 'in24': 'PCM (24-bit)', 'in32': 'PCM (32-bit)', samr: 'AMR',
+  gpmd: 'GoPro GPMF', camm: 'CAMM', rtmd: 'Sony RTMD', mebx: 'Timed metadata',
   tmcd: 'Timecode', c608: 'CEA-608 caption', c708: 'CEA-708 caption', wvtt: 'WebVTT',
   tx3g: 'Timed text', 'text': 'QuickTime text',
 };
@@ -274,30 +285,11 @@ function readChunkOffsets(view: DataView<ArrayBuffer>, trakStart: number, trakEn
 
 // ---------- edit list ----------
 
-function readElst(view: DataView<ArrayBuffer>, box: BoxRange) {
+// How many segments the list holds, bounded by what the box has room for.
+function countElst(view: DataView<ArrayBuffer>, box: BoxRange) {
   const d = box.start + box.headerSize;
-  const ver = view.getUint8(d);
-  const count = view.getUint32(d + 4);
-  const entries = [];
-  let p = d + 8;
-  for (let i = 0; i < count; i++) {
-    if (ver === 1) {
-      if (p + 20 > box.start + box.size) break;
-      entries.push({
-        segmentDuration: Number(view.getBigUint64(p)),
-        mediaTime: Number(view.getBigInt64(p + 8)),
-      });
-      p += 20;
-    } else {
-      if (p + 12 > box.start + box.size) break;
-      entries.push({
-        segmentDuration: view.getUint32(p),
-        mediaTime: view.getInt32(p + 4),
-      });
-      p += 12;
-    }
-  }
-  return entries;
+  const entrySize = view.getUint8(d) === 1 ? 20 : 12;
+  return Math.min(view.getUint32(d + 4), Math.floor((box.start + box.size - d - 8) / entrySize));
 }
 
 // ---------- timecode (tmcd) ----------
@@ -406,7 +398,8 @@ function computeGopMap(view: DataView<ArrayBuffer>, trakStart: number, trakEnd: 
     avgGop = keyCount ? total / keyCount : total;
     maxGop = 0;
     for (let i = 1; i < keyframes.length; i++) maxGop = Math.max(maxGop, keyframes[i] - keyframes[i - 1]);
-    if (keyframes.length === 1) maxGop = total;
+    // The run from the last keyframe to the end counts too.
+    maxGop = Math.max(maxGop, total + 1 - (keyframes[keyframes.length - 1] || 1));
   } else {
     keyCount = total; avgGop = 1; maxGop = 1;
   }
@@ -427,7 +420,7 @@ function computeGopMap(view: DataView<ArrayBuffer>, trakStart: number, trakEnd: 
     iAvg: iCount ? iBytes / iCount : 0, pAvg: pCount ? pBytes / pCount : 0,
     perSecKbps, avgBitrateKbps: durationSec > 0 ? (perSecBytes.reduce((a, b) => a + b, 0) * 8 / 1000) / durationSec : 0,
     peakKbps,
-    cfr, avgFps, minFps, maxFps, fpsPoints: deltaSet.size,
+    cfr, avgFps, minFps, maxFps,
   };
 }
 
@@ -464,13 +457,12 @@ function readFtyp(file: File, box: BoxRange) {
     const v = new DataView(buf);
     const d = 8;   // box header is 8 bytes here (ftyp never uses 64-bit size)
     const majorBrand = fourcc(v, d).trim();
-    const minorVersion = v.getUint32(d + 4);
     const brands = [];
-    for (let p = d + 8; p + 4 <= buf.byteLength; p += 4) {
+    for (let p = d + 8; p + 4 <= buf.byteLength; p += 4) {   // past the minor version
       const b = fourcc(v, p).trim();
       if (b) brands.push(b);
     }
-    return { majorBrand, minorVersion, brands };
+    return { majorBrand, brands };
   }).catch(() => null);
 }
 
@@ -496,12 +488,13 @@ interface Mp4Track {
 }
 
 interface Mp4Structure {
-  top: any; ftyp: any; tree: BoxNode[];
+  /** The top-level boxes and the moov's bytes, for analyzeBitstream() to reuse. */
+  top: BoxRange[]; moovView: DataView<ArrayBuffer>|null;
+  ftyp: any; tree: BoxNode[];
   faststart: boolean|null; mdatCount: any;
   padBytes: any; padCount: any; fragmented: any;
   trailing: { type: any; size: any }|null;
   tracks: Mp4Track[]; gop: any;
-  tree2?: never;
   movieDurationSec?: number;
 }
 
@@ -534,40 +527,38 @@ export async function analyzeMp4Structure(file: File) {
   const moovIdx = top.indexOf(moovBox!);
   const firstMdatIdx = mdatBoxes.length ? top.indexOf(mdatBoxes[0]) : -1;
   const faststart = moovBox && firstMdatIdx >= 0 ? moovIdx < firstMdatIdx : null;
-  const lastBox = top[top.length - 1];
-  const trailing = lastBox && lastBox.type !== 'mdat' && lastBox.type !== 'moov'
+  // Padding and a fragment index (mfra) are normal ways for a file to end.
+  const lastBox = top.filter((b) => !['free', 'skip', 'wide', 'mfra'].includes(b.type)).pop()!;
+  const trailing = !['mdat', 'moov', 'ftyp'].includes(lastBox.type)
     ? { type: lastBox.type, size: lastBox.size } : null;
 
   const result: Mp4Structure = {
-    top, ftyp, tree: [],
+    top, moovView: null, ftyp, tree: [],
     faststart, mdatCount: mdatBoxes.length,
     padBytes: padBoxes.reduce((a, b) => a + b.size, 0), padCount: padBoxes.length,
-    fragmented: top.some((b) => b.type === 'moof') || false,
+    fragmented: top.some((b) => b.type === 'moof'),
     trailing,
     tracks: [], gop: null,
   };
 
   // Build the tree. Expand only container top-level boxes we can afford to read
   // (moov, plus a small meta/moof/mfra); mdat and huge boxes stay leaves.
-  const BUDGET = 48 * 1024 * 1024;
   for (const b of top) {
     const node: BoxNode = { type: b.type, offset: b.start, size: b.size, headerSize: b.headerSize, children: null };
     result.tree.push(node);
-    if (CONTAINER_BOXES.has(b.type) && b.size <= BUDGET && b.size >= b.headerSize) {
+    if (CONTAINER_BOXES.has(b.type) && b.size <= MOOV_BOX_MAX) {
       try {
         const buf = new DataView(await file.slice(b.start, b.start + b.size).arrayBuffer());
+        if (b === moovBox) result.moovView = buf;
         // buffer index 0 == file offset b.start, so pass a box in buffer-local coords.
         node.children = buildChildren(buf, { type: b.type, start: 0, size: b.size, headerSize: b.headerSize }, b.start, 1);
       } catch (_) { /* leave as a leaf */ }
     }
   }
 
-  if (!moovBox || moovBox.size > MOOV_BOX_MAX) return result;
-
   // Full track + GOP parse from the moov buffer (buffer-local coordinates).
-  let moovView;
-  try { moovView = new DataView(await file.slice(moovBox.start, moovBox.start + moovBox.size).arrayBuffer()); }
-  catch (_) { return result; }
+  const moovView = result.moovView;
+  if (!moovView) return result;
   const moovEnd = moovView.byteLength;
 
   // Movie header timescale/duration.
@@ -591,7 +582,9 @@ export async function analyzeMp4Structure(file: File) {
     const te = trak.start + trak.size;
     const track: Mp4Track = { index: ti + 1 };
     try {
-      const hdlr = first(moovView, ts, te, 'hdlr');
+      // Inside mdia: a track-level meta box carries an hdlr of its own.
+      const mdia = first(moovView, ts, te, 'mdia');
+      const hdlr = mdia && walkBoxes(moovView, mdia.start + mdia.headerSize, mdia.start + mdia.size).find((b) => b.type === 'hdlr');
       let handler: string|null = null;
       if (hdlr) handler = fourcc(moovView, hdlr.start + hdlr.headerSize + 8);
       track.handler = handler;
@@ -625,14 +618,7 @@ export async function analyzeMp4Structure(file: File) {
       const edts = first(moovView, ts, te, 'edts');
       if (edts) {
         const elst = first(moovView, edts.start + edts.headerSize, edts.start + edts.size, 'elst');
-        if (elst) {
-          const entries = readElst(moovView, elst);
-          track.editList = {
-            entries: entries.length,
-            emptyEdit: entries.some((e) => e.mediaTime === -1),
-            hasOffset: entries.some((e) => e.mediaTime > 0),
-          };
-        }
+        if (elst) track.editList = { entries: countElst(moovView, elst) };
       }
 
       // Start timecode for tmcd tracks (reads one 4-byte sample from mdat).
@@ -671,10 +657,6 @@ export async function analyzeMp4Structure(file: File) {
 // the HDR mastering-display / content-light values, Dolby Vision config, and any
 // C2PA / Content Credentials manifest. All best-effort; returns null on non-H.26x.
 
-const PRIMARIES = COLOUR_PRIMARIES;
-const TRANSFER = TRANSFER_CHARS;
-const MATRIX = MATRIX_COEFFS;
-
 // Adapt a shared SPS parse to the shape this module's consistency check and the
 // Advanced card expect. There used to be a second SPS parser in this file; it
 // stopped at the bit depth for H.265, so an HEVC file never produced a frame
@@ -693,13 +675,12 @@ function spsFacts(nal: Uint8Array, h265: boolean) {
   return {
     codec: h265 ? 'H.265' : 'H.264',
     profile: (h265 && parsed.tier) ? parsed.profile + ' (' + parsed.tier + ')' : parsed.profile,
-    profileIdc: parsed.profileIdc,
     level: parsed.level ? parsed.level.replace(/\.0$/, '') : null,
     chroma: parsed.chroma,
     bitDepth: Math.max(parsed.bitDepthLuma || 8, parsed.bitDepthChroma || 8),
     progressive: parsed.progressive !== undefined ? parsed.progressive : true,
     width: parsed.width, height: parsed.height,
-    colour, fps: parsed.fps || null, partial: !!parsed.partial,
+    colour, fps: parsed.fps || null,
   };
 }
 
@@ -811,22 +792,26 @@ async function readFirstSample(file: File, view: DataView<ArrayBuffer>, ts: numb
   const n = view.getUint32(co + 4);
   if (!n) return null;
   const off = stco.type === 'co64' ? Number(view.getBigUint64(co + 8)) : view.getUint32(co + 8);
-  const size = readStsz(view, stsz).sizes ? readStsz(view, stsz).sizes![0] : readStsz(view, stsz).fixed;
+  const table = readStsz(view, stsz);
+  const size = table.sizes ? table.sizes[0] : table.fixed;
   const want = Math.min(size || 512 * 1024, 512 * 1024);
   try { return new Uint8Array(await file.slice(off, off + want).arrayBuffer()); } catch (_) { return null; }
 }
 
+// The luminance pair sits after three primaries and a white point (16 bytes). The VP9
+// boxes (SmDm, CoLL) open with 4 version/flags bytes, and SmDm stores its luminances
+// as 24.8 and 18.14 fixed point.
 function parseMdcv(view: DataView<ArrayBuffer>, box: BoxRange) {
-  const d = box.start + box.headerSize;
+  const vp9 = box.type === 'SmDm';
+  const d = box.start + box.headerSize + (vp9 ? 4 : 0);
   if (d + 24 > box.start + box.size) return null;
-  const prim = [];
-  for (let i = 0; i < 3; i++) prim.push([view.getUint16(d + i * 4) * 0.00002, view.getUint16(d + i * 4 + 2) * 0.00002]);
-  const wp = [view.getUint16(d + 12) * 0.00002, view.getUint16(d + 14) * 0.00002];
-  const maxLum = view.getUint32(d + 16) / 10000, minLum = view.getUint32(d + 20) / 10000;
-  return { prim, wp, maxLum, minLum };
+  return {
+    maxLum: view.getUint32(d + 16) / (vp9 ? 256 : 10000),
+    minLum: view.getUint32(d + 20) / (vp9 ? 16384 : 10000),
+  };
 }
 function parseClli(view: DataView<ArrayBuffer>, box: BoxRange) {
-  const d = box.start + box.headerSize;
+  const d = box.start + box.headerSize + (box.type === 'CoLL' ? 4 : 0);
   if (d + 4 > box.start + box.size) return null;
   return { maxCLL: view.getUint16(d), maxFALL: view.getUint16(d + 2) };
 }
@@ -854,15 +839,10 @@ async function detectC2pa(file: File, top: any[]) {
   return null;
 }
 
-export async function analyzeBitstream(file: File) {
-  if (!file || file.size < 16) return null;
-  let top;
-  try { top = await topLevelBoxes(file); } catch (_) { return null; }
-  const moovBox = top.find((b) => b.type === 'moov');
-  if (!moovBox || moovBox.size > MOOV_BOX_MAX) return null;
-
-  let view;
-  try { view = new DataView(await file.slice(moovBox.start, moovBox.start + moovBox.size).arrayBuffer()); } catch (_) { return null; }
+// `s` is analyzeMp4Structure()'s result for the same file.
+export async function analyzeBitstream(file: File, s: Mp4Structure) {
+  const { top, moovView: view } = s;
+  if (!view) return null;
   const moovEnd = view.byteLength;
 
   // First video trak.
@@ -892,8 +872,8 @@ export async function analyzeBitstream(file: File) {
         result.lenSize = lenSize;
         const c = result.sps.colour;
         if (c && c.primaries != null) {
-          result.sps.colourText = (PRIMARIES[c.primaries] || ('primaries ' + c.primaries)) + ' / '
-            + (TRANSFER[c.transfer] || ('transfer ' + c.transfer)) + ' / ' + (MATRIX[c.matrix] || ('matrix ' + c.matrix))
+          result.sps.colourText = (COLOUR_PRIMARIES[c.primaries] || ('primaries ' + c.primaries)) + ' / '
+            + (TRANSFER_CHARS[c.transfer] || ('transfer ' + c.transfer)) + ' / ' + (MATRIX_COEFFS[c.matrix] || ('matrix ' + c.matrix))
             + (c.fullRange ? ' · full range' : ' · limited range');
         }
       }
@@ -916,17 +896,17 @@ export async function analyzeBitstream(file: File) {
     }
     if (result.sps.colour.primaries != null && cf.primaries != null) {
       const match = cf.primaries === result.sps.colour.primaries && cf.transfer === result.sps.colour.transfer;
-      push('Colour', (PRIMARIES[cf.primaries] || cf.primaries) + ' / ' + (TRANSFER[cf.transfer] || cf.transfer),
-        (PRIMARIES[result.sps.colour.primaries] || result.sps.colour.primaries) + ' / ' + (TRANSFER[result.sps.colour.transfer] || result.sps.colour.transfer), match);
+      push('Colour', (COLOUR_PRIMARIES[cf.primaries] || cf.primaries) + ' / ' + (TRANSFER_CHARS[cf.transfer] || cf.transfer),
+        (COLOUR_PRIMARIES[result.sps.colour.primaries] || result.sps.colour.primaries) + ' / ' + (TRANSFER_CHARS[result.sps.colour.transfer] || result.sps.colour.transfer), match);
     }
   }
 
   // Encoder fingerprint from the first sample's SEI.
-  if (result.sps && (isAvc || isHevc)) {
+  if (result.sps) {
     try {
       const bytes = await readFirstSample(file, view, ts, te);
       if (bytes) {
-        const str = findEncoderSei(bytes, result.lenSize || 4, isHevc);
+        const str = findEncoderSei(bytes, result.lenSize!, isHevc);
         if (str) {
           const tool = /x264/i.test(str) ? 'x264' : /x265/i.test(str) ? 'x265' : /lavc|ffmpeg/i.test(str) ? 'FFmpeg (libav)' : null;
           result.encoder = { string: str.length > 400 ? str.slice(0, 400) + '…' : str, tool };

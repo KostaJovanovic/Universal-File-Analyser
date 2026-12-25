@@ -11,21 +11,37 @@
 
    The engine is loaded lazily on first use and cached for offline. Everything is
    guarded so a malformed file degrades to an error card. */
-import { el, row, rowHelp, fmtBytes, integrityCard, errorCard, loadScript } from '../core/util.js';
-import { HASH_FILE_MAX, DECOMP_ENTRY_MAX } from '../core/limits.js';
+import { el, row, rowHelp, fileExt, fmtBytes, integrityCard, errorCard, loadScript } from '../core/util.js';
+import { DECOMP_ENTRY_MAX } from '../core/limits.js';
 import { gunzip } from '../core/binutil.js';
 const LOTTIE_URL = 'assets/vendor/lottie/lottie.min.js';
 async function loadLottie() {
-    if (!window.lottie && !window.bodymovin)
+    if (!window.lottie)
         await loadScript(LOTTIE_URL);
-    return window.lottie || window.bodymovin || null;
+    return window.lottie || null;
 }
 // Does a parsed object look like a Lottie animation? (version + frame-rate +
-// in/out points + a layers array.) Used here and by the JSON inspector's offer.
-export function isLottie(obj) {
+// in/out points + a layers array.)
+function isLottie(obj) {
     return !!obj && typeof obj === 'object'
         && 'v' in obj && typeof obj.fr === 'number'
         && typeof obj.op === 'number' && Array.isArray(obj.layers);
+}
+// The "play" button for a viewer that has parsed some JSON of its own, or null when
+// that JSON is not an animation. The player lands at the end of `resultsEl`.
+export function lottieOffer(data, file, resultsEl) {
+    if (!isLottie(data))
+        return null;
+    const btn = el('button', { type: 'button', class: 'anr-btn' }, '▶ Play as Lottie animation');
+    btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = 'Loading…';
+        const holder = el('div', {});
+        resultsEl.appendChild(holder);
+        await renderLottie(file, holder);
+        btn.remove();
+    });
+    return el('div', { class: 'anr-btn-row', style: 'margin-top:8px;' }, [btn]);
 }
 // Pull the Lottie JSON out of whatever carrier the file is.
 async function readLottieData(file, ext) {
@@ -107,9 +123,8 @@ function neutraliseLottie(data) {
         a.e = 1;
     }
 }
-// Build the player + metadata for an already-parsed Lottie object. Exported so the
-// JSON inspector can offer "play as animation" without re-reading the file.
-export async function renderLottieData(data, resultsEl, file) {
+// Build the player + metadata for an already-parsed Lottie object.
+async function renderLottieData(data, resultsEl, file) {
     const lib = await loadLottie();
     if (!lib) {
         resultsEl.appendChild(errorCard('Could not load the Lottie engine.'));
@@ -125,10 +140,8 @@ export async function renderLottieData(data, resultsEl, file) {
     const metaCard = el('div', { class: 'anr-card' });
     metaCard.appendChild(el('h3', {}, 'Lottie animation'));
     const t = el('table', { class: 'anr-readout' });
-    if (file) {
-        t.appendChild(row('File', file.name));
-        t.appendChild(row('Size', fmtBytes(file.size)));
-    }
+    t.appendChild(row('File', file.name));
+    t.appendChild(row('Size', fmtBytes(file.size)));
     if (data.nm)
         t.appendChild(row('Name', String(data.nm)));
     t.appendChild(row('Bodymovin version', String(data.v || '-')));
@@ -219,7 +232,7 @@ export async function renderLottie(file, resultsEl) {
     resultsEl.hidden = false;
     resultsEl.innerHTML = '';
     resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading animation "${file.name}"…`));
-    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    const ext = fileExt(file.name);
     let data;
     try {
         data = await readLottieData(file, ext);
@@ -231,7 +244,6 @@ export async function renderLottie(file, resultsEl) {
     }
     resultsEl.innerHTML = '';
     await renderLottieData(data, resultsEl, file);
-    if (file.size <= HASH_FILE_MAX)
-        resultsEl.appendChild(integrityCard(file));
+    resultsEl.appendChild(integrityCard(file));
 }
 //# sourceMappingURL=lottie.js.map

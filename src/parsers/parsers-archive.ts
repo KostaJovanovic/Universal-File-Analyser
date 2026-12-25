@@ -17,6 +17,7 @@ import { Reader, ascii, matchMagic, latin1, utf8, gunzip, inflate, hexBytes } fr
 import { openZip } from '../renderers/zip.js';
 import { xzDecompress } from '../lib/xz-loader.js';
 import { SCAN_SMALL, SCAN_MED, DECOMP_OUTPUT_MAX, LIST_ENTRIES_MAX } from '../core/limits.js';
+import { ident, tarStr, readSquashfs } from './parser-util.js';
 import type { Row, ParseFn } from '../core/types.js';
 
 /** One row of a `fileListSection()` listing: a member name plus optional size
@@ -45,7 +46,7 @@ async function zstdDecompress(bytes: Uint8Array, maxOut: number = DECOMP_OUTPUT_
       if (total > maxOut) throw OVER;
       chunks.push(chunk.slice());
     });
-    ds.push(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), true);
+    ds.push(bytes, true);
     const out = new Uint8Array(total);
     let o = 0;
     for (const c of chunks) { out.set(c, o); o += c.length; }
@@ -83,15 +84,10 @@ function octal(bytes: Uint8Array, off: number, len: number) {
   }
   return s ? parseInt(s, 8) : 0;
 }
-function tarStr(bytes: Uint8Array, off: number, len: number) {
-  let end = off;
-  while (end < off + len && bytes[end] !== 0) end++;
-  return ascii(bytes, off, end - off).trim();
-}
 async function parseTar(file: File) {
   // Cap the scan so a giant tar doesn't pull the whole thing into memory.
   const cap = Math.min(file.size, 8 * 1024 * 1024);
-  const b = await readSlice(file, 0,cap);
+  const b = await readSlice(file, 0, cap);
   // Validate: ustar magic, or a plausible octal size field at offset 124.
   const hasUstar = ascii(b, 257, 5) === 'ustar';
   if (!hasUstar) {
@@ -109,17 +105,14 @@ async function parseTar(file: File) {
     for (let i = 0; i < 512; i++) { if (b[pos + i] !== 0) { allZero = false; break; } }
     if (allZero) break;
     const name = tarStr(b, pos, 100);
-    const mode = octal(b, pos + 100, 8);
     const size = octal(b, pos + 124, 12);
-    const mtime = octal(b, pos + 136, 12);
     const typeChar = String.fromCharCode(b[pos + 156] || 0x30);
     const prefix = ascii(b, 257, 5) === 'ustar' ? tarStr(b, pos + 345, 155) : '';
     let full = prefix ? prefix + '/' + name : name;
     if (longName) { full = longName; longName = null; }
     if (typeChar === 'L') {
       // GNU long name: payload (next blocks) is the real name.
-      const nameBytes = b.subarray(pos + 512, pos + 512 + size);
-      longName = ascii(nameBytes, 0, nameBytes.length).replace(/\0+$/, '');
+      longName = tarStr(b, pos + 512, size);
     } else if (!/[gx]/.test(typeChar)) {
       members++;
       total += size;
@@ -151,7 +144,7 @@ async function parseTar(file: File) {
 // ---------- GZIP (.gz, .tgz) ----------
 const GZIP_OS = ['FAT', 'Amiga', 'VMS', 'Unix', 'VM/CMS', 'Atari', 'HPFS', 'Macintosh', 'Z-System', 'CP/M', 'TOPS-20', 'NTFS', 'QDOS', 'Acorn'];
 async function parseGzip(file: File, ext: string) {
-  const b = await readSlice(file, 0,4096);
+  const b = await readSlice(file, 0, 4096);
   if (!(b[0] === 0x1f && b[1] === 0x8b && b[2] === 0x08)) return null;
   const flags = b[3];
   const mtimeRaw = (b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24)) >>> 0;
@@ -213,11 +206,8 @@ function parseBzip2(head: Uint8Array) {
 }
 
 // ---------- xz (.xz) ----------
-// Header-only parse is the always-returned base. When `file` is supplied we
-// lazily decompress via xzwasm (LZMA2 WASM) and, if the inner stream is a tar
-// (e.g. .tar.xz), list its members; otherwise we show the decompressed size and
-// the first bytes / detected inner type. Decompression failures leave the
-// header-only result intact.
+// The header rows are the always-returned base; the stream itself is decompressed
+// lazily via xzwasm (LZMA2 WASM), see addInnerStream.
 const XZ_CHECK: Record<number, string> = { 0: 'none', 1: 'CRC32', 4: 'CRC64', 10: 'SHA-256' };
 function parseXzHeader(head: Uint8Array): Row | null {
   // Magic: FD 37 7A 58 5A 00
@@ -231,19 +221,22 @@ function parseXzHeader(head: Uint8Array): Row | null {
 }
 async function parseXz(head: Uint8Array, file: File, ext: string) {
   const out = parseXzHeader(head);
-  if (!out || !file) return out;
+  return out && addInnerStream(out, file, ext, xzDecompress);
+}
+// Decompress an xz / zstd stream and describe what is inside: the member list of
+// a tar, otherwise the first bytes. A failure leaves the header rows as they are.
+async function addInnerStream(out: Row, file: File, ext: string, decompress: (b: Uint8Array) => Promise<Uint8Array | null>) {
   try {
-    // Cap the compressed input we pull into memory (the output is separately
-    // capped inside xzDecompress).
+    // Cap the compressed input we pull into memory (each decompressor caps its
+    // own output).
     const MAX_IN = 64 * 1024 * 1024;
     if (file.size > MAX_IN) { out['Note'] = 'inner stream not expanded (over ' + fmtBytes(MAX_IN) + ' compressed)'; return out; }
-    const comp = await readSlice(file, 0,file.size);
-    const decoded = await xzDecompress(comp);
+    const decoded = await decompress(await readSlice(file, 0, file.size));
     if (!decoded || !decoded.length) return out;
     out['Decompressed size'] = fmtBytes(decoded.length);
     // Detect an inner tar (ustar magic at 257, or a plausible octal size field).
     const looksTar = ascii(decoded, 257, 5) === 'ustar' || /^[0-7]+$/.test(tarStr(decoded, 148, 8)); // an empty checksum is not a tar
-    const nameIsTar = ext === 'txz' || /\.tar\.xz$/i.test((file.name || '')) || /\.tar$/i.test((file.name || '').replace(/\.xz$/i, ''));
+    const nameIsTar = ext === 'txz' || ext === 'tzst' || /\.tar(\.xz|\.zst)?$/i.test(file.name);
     if (looksTar || nameIsTar) {
       const { items, members, total } = listTarMembers(decoded);
       if (members) {
@@ -261,40 +254,11 @@ async function parseXz(head: Uint8Array, file: File, ext: string) {
 }
 
 // ---------- zstd (.zst) ----------
-// Header-only parse (kept as the base, always returned even if decompression
-// fails). `file`/`ext` are optional; when present and the inner stream is a tar,
-// we lazily decompress via fzstd and list the tar members.
 async function parseZstd(head: Uint8Array, file: File, ext: string) {
   const out = parseZstdHeader(head);
-  if (!out) return out;
-  if (!file) return out;
-  // Only attempt full decompression for a real zstd frame (not a skippable one),
-  // and cap the input so we don't pull a huge file into memory.
-  if (out.Format !== 'Zstandard compressed') return out;
-  try {
-    const MAX_IN = 64 * 1024 * 1024;
-    if (file.size > MAX_IN) { out['Note'] = 'inner stream not expanded (over ' + fmtBytes(MAX_IN) + ' compressed)'; return out; }
-    const comp = await readSlice(file, 0,file.size);
-    const decoded = await zstdDecompress(comp);
-    if (!decoded || !decoded.length) return out;
-    out['Decompressed size'] = fmtBytes(decoded.length);
-    // Detect an inner tar (ustar magic at 257, or a plausible octal size field).
-    const looksTar = ascii(decoded, 257, 5) === 'ustar' || /^[0-7]+$/.test(tarStr(decoded, 148, 8)); // an empty checksum is not a tar
-    const nameIsTar = ext === 'tzst' || /\.tar\.zst$/i.test((file.name || '')) || /\.tar$/i.test((file.name || '').replace(/\.zst$/i, ''));
-    if (looksTar || nameIsTar) {
-      const { items, members, total } = listTarMembers(decoded);
-      if (members) {
-        out['Inner archive'] = 'TAR (' + members.toLocaleString() + ' members, ' + fmtBytes(total) + ')';
-        if (items.length) out._sections = [fileListSection('Files (' + items.length + (members > items.length ? '+' : '') + ')', items, true)];
-      }
-    } else {
-      // Show the first bytes of the decompressed payload for context.
-      const n = Math.min(decoded.length, 64);
-      const hex = hexBytes(decoded.subarray(0, n), ' ');
-      out._sections = [{ title: 'First bytes (decompressed)', node: preBlock(hex) }];
-    }
-  } catch (_) { /* keep header-only result */ }
-  return out;
+  // Only a real zstd frame is worth decompressing, not a skippable one.
+  if (!out || out.Format !== 'Zstandard compressed') return out;
+  return addInnerStream(out, file, ext, zstdDecompress);
 }
 
 function parseZstdHeader(head: Uint8Array): Row | null {
@@ -423,7 +387,7 @@ function octalAscii(s: string) { const v = parseInt(s, 8); return isNaN(v) ? 0 :
 function hexAscii(s: string) { const v = parseInt(s, 16); return isNaN(v) ? 0 : v; }
 async function parseCpio(file: File) {
   const cap = Math.min(file.size, 8 * 1024 * 1024);
-  const b = await readSlice(file, 0,cap);
+  const b = await readSlice(file, 0, cap);
   let variant = null;
   if (b[0] === 0x30 && b[1] === 0x37 && b[2] === 0x30 && b[3] === 0x37 && b[4] === 0x30 && b[5] === 0x37) variant = 'odc'; // 070707
   else if (ascii(b, 0, 6) === '070701') variant = 'newc';
@@ -438,7 +402,7 @@ async function parseCpio(file: File) {
         if (ascii(b, pos, 6) !== '070701' && ascii(b, pos, 6) !== '070702') break;
         const namesize = hexAscii(ascii(b, pos + 94, 8));
         const filesize = hexAscii(ascii(b, pos + 54, 8));
-        const name = ascii(b, pos + 110, namesize).replace(/\0+$/, '');
+        const name = tarStr(b, pos + 110, namesize);
         if (name === 'TRAILER!!!') break;
         const headerLen = 110 + namesize;
         const namePad = (4 - (headerLen % 4)) % 4;
@@ -451,7 +415,7 @@ async function parseCpio(file: File) {
         if (ascii(b, pos, 6) !== '070707') break;
         const namesize = octalAscii(ascii(b, pos + 59, 6));
         const filesize = octalAscii(ascii(b, pos + 65, 11));
-        const name = ascii(b, pos + 76, namesize).replace(/\0+$/, '');
+        const name = tarStr(b, pos + 76, namesize);
         if (name === 'TRAILER!!!') break;
         count++; total += filesize;
         if (items.length < 1000 && name) items.push({ name, size: filesize });
@@ -475,27 +439,45 @@ async function parseCpio(file: File) {
 // ---------- ar (.a) ----------
 // Also the backbone of .deb. Returns parsed members + buffer.
 async function parseArMembers(file: File, maxBytes = 16 * 1024 * 1024) {
-  const b = await readSlice(file, 0,maxBytes);
+  const b = await readSlice(file, 0, maxBytes);
   // Magic "!<arch>\n" and the per-member terminator "`\n" both end in a control
   // byte, so they must be checked raw - the shared ascii() helper drops bytes < 32.
   const AR_MAGIC = [0x21, 0x3c, 0x61, 0x72, 0x63, 0x68, 0x3e, 0x0a]; // !<arch>\n
   if (b.length < 8 || AR_MAGIC.some((c, i) => b[i] !== c)) return null;
   const members = [];
-  let pos = 8;
+  let pos = 8, longNames = -1;
   while (pos + 60 <= b.length) {
-    const name = ascii(b, pos, 16).trim();
+    let name = ascii(b, pos, 16).trim();
     const mtime = ascii(b, pos + 16, 12).trim();
-    const size = parseInt(ascii(b, pos + 48, 10).trim(), 10) || 0;
+    let size = parseInt(ascii(b, pos + 48, 10).trim(), 10) || 0;
     if (b[pos + 58] !== 0x60 || b[pos + 59] !== 0x0a) break; // member header ends with "`\n"
     // A negative size would walk back onto the same header forever; one larger
-    // than the buffer is corrupt. Either ends the walk, as does the entry cap.
-    if (!(size >= 0 && size <= b.length) || members.length >= LIST_ENTRIES_MAX) break;
-    const dataStart = pos + 60;
-    members.push({ name: name.replace(/\/$/, ''), size, mtime: parseInt(mtime, 10) || 0, dataStart });
+    // than the file is corrupt. Either ends the walk, as does the entry cap.
+    if (!(size >= 0 && size <= file.size) || members.length >= LIST_ENTRIES_MAX) break;
+    let dataStart = pos + 60;
     pos = dataStart + size + (size % 2); // members are 2-byte aligned
+    const ref = name.match(/^(\/|#1\/)(\d+)$/);
+    if (name === '//') longNames = dataStart;
+    else if (ref && ref[1] === '/' && longNames >= 0) {
+      // GNU / COFF: "/123" is an offset into the "//" member, where each name
+      // ends in "/\n" (GNU) or NUL (Microsoft).
+      let at = longNames + Number(ref[2]), end = at;
+      while (end < b.length && b[end] !== 0 && b[end] !== 0x0a) end++;
+      name = utf8(b.subarray(at, end)).replace(/\/$/, '');
+    } else if (ref && ref[1] === '#1/') {
+      // BSD: "#1/20" puts a 20-byte name in front of the data.
+      const n = Math.min(Number(ref[2]), size);
+      name = tarStr(b, dataStart, n);
+      dataStart += n; size -= n;
+    } else if (!AR_SYMTAB.test(name)) name = name.replace(/\/$/, '');
+    members.push({ name, size, mtime: parseInt(mtime, 10) || 0, dataStart });
   }
-  return { members, buf: b };
+  const truncated = members.length >= LIST_ENTRIES_MAX || (file.size > b.length && pos < file.size);
+  return { members, buf: b, truncated };
 }
+// Symbol tables: "/" (GNU, Microsoft), "/SYM64/" (GNU 64-bit), "__.SYMDEF" (BSD).
+const AR_SYMTAB = /^(\/|\/SYM64\/|__\.SYMDEF.*)$/;
+const AR_TRUNCATED = 'Only the first part of this large archive was read, so members are missing from the counts and the list.';
 async function parseAr(file: File) {
   const ar = await parseArMembers(file);
   if (!ar) return null;
@@ -504,13 +486,14 @@ async function parseAr(file: File) {
     size: m.size,
     extra: m.mtime ? new Date(m.mtime * 1000).toISOString().slice(0, 10) : '',
   }));
-  const hasSymtab = ar.members.some((m) => m.name === '' || m.name === '/' || m.name === '__.SYMDEF');
-  return {
+  const out: Row = {
     'Format': 'Unix ar archive / static library',
     'Members': ar.members.length,
-    'Symbol table': hasSymtab ? 'present' : 'none',
-    _sections: items.length ? [fileListSection('Members (' + items.length + ')', items, true)] : null,
+    'Symbol table': ar.members.some((m) => AR_SYMTAB.test(m.name)) ? 'present' : 'none',
   };
+  if (ar.truncated) out['Note'] = AR_TRUNCATED;
+  if (items.length) out._sections = [fileListSection('Members (' + items.length + ')', items, true)];
+  return out;
 }
 
 // ---------- Microsoft COFF library / import library (.lib) ----------
@@ -528,9 +511,8 @@ async function parseLib(file: File) {
   const ar = await parseArMembers(file);
   if (!ar) return null;
   const b = ar.buf;
-  // Drop the linker bookkeeping members: the two symbol tables (name trims to
-  // "") and the long-name string table ("//" trims to "/").
-  const objs = ar.members.filter((m) => m.name !== '' && m.name !== '/' && m.name !== '__.SYMDEF');
+  // Drop the linker bookkeeping members: the symbol tables and the long-name table.
+  const objs = ar.members.filter((m) => m.name !== '//' && !AR_SYMTAB.test(m.name));
   let importCount = 0, objCount = 0;
   const dlls = new Set();
   const machines = new Set<number>();
@@ -574,6 +556,7 @@ async function parseLib(file: File) {
   if (objCount) out['Object members'] = objCount.toLocaleString();
   if (importCount) out['Import entries'] = importCount.toLocaleString();
   if (dlls.size) out['Imports from'] = [...dlls].sort().slice(0, 12).join(', ') + (dlls.size > 12 ? ' +' + (dlls.size - 12) + ' more' : '');
+  if (ar.truncated) out['Note'] = AR_TRUNCATED;
   const items = objs.map((m) => ({ name: m.name, size: m.size }));
   if (items.length) out._sections = [fileListSection('Members (' + items.length + ')', items, true)];
   return out;
@@ -605,9 +588,9 @@ async function parseDeb(file: File) {
       // member cut by the 16 MB ar read still yields its leading files.
       if (/\.gz$/.test(ctrl.name)) tarBytes = await gunzip(tarBytes, SCAN_SMALL, { partial: true });
       else if (/\.xz$/.test(ctrl.name)) tarBytes = await xzDecompress(tarBytes); // lazy LZMA2 (null on failure)
-      else if (/\.zst$/.test(ctrl.name)) tarBytes = null; // can't decode natively
+      else if (/\.zst$/.test(ctrl.name)) tarBytes = await zstdDecompress(tarBytes, SCAN_SMALL);
       if (tarBytes) {
-        const ctext = findTarMember(tarBytes, './control') || findTarMember(tarBytes, 'control');
+        const ctext = findTarMember(tarBytes, 'control');
         if (ctext) {
           const f = parseControlFields(utf8(ctext));
           for (const [k, label] of [
@@ -620,8 +603,8 @@ async function parseDeb(file: File) {
             out._sections = [{ title: 'Description', node: preBlock(f['Description']) }];
           }
         }
-      } else if (/\.(xz|zst)$/.test(ctrl.name)) {
-        out['Note'] = 'control.tar.' + ctrl.name.split('.').pop() + ' uses a codec not decodable in-browser';
+      } else {
+        out['Note'] = ctrl.name + ' could not be decompressed';
       }
     } catch (_) {}
   }
@@ -661,7 +644,7 @@ function listTarMembers(tarBytes: Uint8Array, cap = 2000) {
     if (longName) { full = longName; longName = null; }
     const dataStart = pos + 512;
     if (typeChar === 'L') {
-      longName = ascii(tarBytes, dataStart, size).replace(/\0+$/, '');
+      longName = tarStr(tarBytes, dataStart, size);
     } else if (!/[gx]/.test(typeChar)) {
       members++; total += size;
       if (items.length < cap && full) {
@@ -681,14 +664,13 @@ const RPM_TAGS: Record<number, string> = {
   1016: 'Group', 1020: 'URL', 1022: 'Arch', 1021: 'OS', 1006: 'BuildTime',
 };
 async function parseRpm(file: File) {
-  const b = await readSlice(file, 0,65536);
+  const b = await readSlice(file, 0, 65536);
   // Lead magic ED AB EE DB
   if (!(b[0] === 0xed && b[1] === 0xab && b[2] === 0xee && b[3] === 0xdb)) return null;
   const r = new Reader(b); // big-endian
   r.seek(4);
   const major = r.u8(), minor = r.u8();
   const type = r.u16(); // 0 = binary, 1 = source
-  const arch = r.u16();
   const name = tarStr(b, 10, 66);
   const out: Row = {
     'Format': 'RPM package',
@@ -725,7 +707,6 @@ async function parseRpm(file: File) {
       const tag = hr.u32();
       const dtype = hr.u32();
       const offset = hr.u32();
-      const count = hr.u32();
       if (!RPM_TAGS[tag]) continue;
       const dpos = hdr.dataStart + offset;
       if (dpos >= b.length) continue;
@@ -749,7 +730,7 @@ async function parseRpm(file: File) {
 // ---------- gem (.gem) ----------
 async function parseGem(file: File) {
   const cap = Math.min(file.size, 4 * 1024 * 1024);
-  const b = await readSlice(file, 0,cap);
+  const b = await readSlice(file, 0, cap);
   // A .gem is itself an (uncompressed) tar containing metadata.gz + data.tar.gz.
   if (ascii(b, 257, 5) !== 'ustar' && octal(b, 124, 12) <= 0) return null;
   const out: Row = { 'Format': 'RubyGems package (.gem)' };
@@ -763,10 +744,10 @@ async function parseGem(file: File) {
       if (ver) out['Version'] = ver[1].trim();
       if (pick('summary')) out['Summary'] = pick('summary');
       if (pick('homepage')) out['Homepage'] = pick('homepage');
-      const licenses = (yaml.match(/^licenses:\n((?:\s*-\s*.+\n?)+)/m) || [])[1];
-      if (licenses) out['Licenses'] = licenses.replace(/\s*-\s*/g, '').trim().split(/\s+/).join(', ');
-      const authors = (yaml.match(/^authors:\n((?:\s*-\s*.+\n?)+)/m) || [])[1];
-      if (authors) out['Authors'] = authors.replace(/\s*-\s*/g, '').trim().split(/\n/).map((s) => s.trim()).join(', ');
+      const list = (k: string) => ((yaml.match(new RegExp('^' + k + ':\\n((?:[ \\t]*- .+\\n?)+)', 'm')) || [])[1] || '')
+        .split('\n').map((l) => l.replace(/^\s*-\s*/, '').trim()).filter(Boolean).join(', ');
+      if (list('licenses')) out['Licenses'] = list('licenses');
+      if (list('authors')) out['Authors'] = list('authors');
       out._sections = [{ title: 'metadata.yaml', node: preBlock(yaml.length > 16000 ? yaml.slice(0, 16000) + '\n…' : yaml) }];
     } catch (_) {}
   } else {
@@ -777,7 +758,7 @@ async function parseGem(file: File) {
 
 // ---------- cab (.cab) ----------
 async function parseCab(file: File) {
-  const b = await readSlice(file, 0,65536);
+  const b = await readSlice(file, 0, 65536);
   if (ascii(b, 0, 4) !== 'MSCF') return null;
   const r = new Reader(b, true); // little-endian
   r.seek(8);
@@ -812,8 +793,7 @@ async function parseCab(file: File) {
       fr.skip(4); // uoffFolderStart
       fr.skip(2); // iFolder
       const date = fr.u16();
-      const time = fr.u16();
-      const attribs = fr.u16();
+      fr.skip(4); // time, attributes
       let name = ''; let np = fr.tell();
       while (np < b.length && b[np] !== 0) name += String.fromCharCode(b[np++]);
       np++;
@@ -884,7 +864,7 @@ async function parseNupkg(file: File) {
 
 // .crx (Chrome extension) - Cr24 header then inner ZIP.
 async function parseCrx(file: File) {
-  const head = await readSlice(file, 0,16);
+  const head = await readSlice(file, 0, 16);
   if (ascii(head, 0, 4) !== 'Cr24') return null;
   const r = new Reader(head, true); r.seek(4);
   const version = r.u32();
@@ -945,7 +925,7 @@ async function parseXpi(file: File) {
 // .vsix (VS / VS Code extension)
 async function parseVsix(file: File) {
   let zip; try { zip = await openZip(file); } catch (_) { return null; }
-  const manEntry = zip.entries.find((e) => /vsixmanifest$/i.test(e.name)) || zip.entries.find((e) => /extension\.vsixmanifest$/i.test(e.name));
+  const manEntry = zip.entries.find((e) => /vsixmanifest$/i.test(e.name));
   const out: Row = { 'Format': 'VS / VS Code extension (.vsix)' };
   if (manEntry) {
     const xml = await zipText(zip, manEntry.name);
@@ -985,7 +965,7 @@ function walkAsarTree(node: any, prefix: string, out: FileListItem[], sizeRef: {
   }
 }
 async function parseAsar(file: File) {
-  const head = await readSlice(file, 0,16);
+  const head = await readSlice(file, 0, 16);
   const r = new Reader(head, true);
   // Pickle: u32 headerSize wrapper. Layout: [u32=4][u32 jsonStrSize][u32 jsonDataSize][u32 actualLen][json...]
   const p1 = r.u32(); // should be 4
@@ -1004,7 +984,7 @@ async function parseAsar(file: File) {
   walkAsarTree(json, '', items, ref);
   const out: Row = {
     'Format': 'Electron ASAR archive',
-    'Files': ref.count.toLocaleString() + (items.length >= 1000 ? '+' : ''),
+    'Files': ref.count.toLocaleString(),
     'Total size': fmtBytes(ref.total),
   };
   // package.json if present at root
@@ -1020,7 +1000,7 @@ async function parseAsar(file: File) {
       } catch (_) {}
     }
   }
-  if (items.length) out._sections = [fileListSection('Files (' + items.length + ')', items, true)];
+  if (items.length) out._sections = [fileListSection('Files (' + items.length + (ref.count > items.length ? '+' : '') + ')', items, true)];
   return out;
 }
 
@@ -1042,7 +1022,7 @@ async function parseAppx(file: File) {
       out._sections = [{ title: 'Capabilities', node: preBlock(Array.from(new Set(caps)).join('\n')) }];
     }
   }
-  if (zip.has('AppxBundleManifest.xml') || zip.entries.some((e) => /AppxBundleManifest/i.test(e.name))) out['Bundle'] = 'yes (.appxbundle / .msixbundle)';
+  if (zip.entries.some((e) => /AppxBundleManifest/i.test(e.name))) out['Bundle'] = 'yes (.appxbundle / .msixbundle)';
   return Object.keys(out).length > 1 ? out : null;
 }
 
@@ -1141,7 +1121,7 @@ async function parseConda(file: File) {
       if (zstBytes && zstBytes.length) {
         const tarBytes = await zstdDecompress(zstBytes);
         if (tarBytes && tarBytes.length) {
-          const idxBytes = findTarMember(tarBytes, 'info/index.json') || findTarMember(tarBytes, './info/index.json');
+          const idxBytes = findTarMember(tarBytes, 'info/index.json');
           if (idxBytes) {
             const idx = jsonTry(utf8(idxBytes));
             if (idx) {
@@ -1169,7 +1149,7 @@ async function parseConda(file: File) {
 // XML table of contents. Apple's flat .pkg / .mpkg installers are XAR archives.
 // The TOC lists every member (path, type, sizes, checksums, timestamps).
 async function parseXar(file: File, ext: string) {
-  const head = await readSlice(file, 0,28);
+  const head = await readSlice(file, 0, 28);
   // Magic: 'xar!' (0x78 0x61 0x72 0x21).
   if (ascii(head, 0, 4) !== 'xar!') return null;
   const r = new Reader(head); // big-endian
@@ -1177,7 +1157,7 @@ async function parseXar(file: File, ext: string) {
   const headerSize = r.u16();
   const version = r.u16();
   const tocComp = Number(r.u64());   // compressed TOC length
-  const tocUncomp = Number(r.u64()); // uncompressed TOC length
+  r.skip(8);                         // uncompressed TOC length
   const cksumAlg = r.u32();
   const CKSUM: Record<number, string> = { 0: 'none', 1: 'SHA-1', 2: 'MD5', 3: 'SHA-256', 4: 'SHA-512' };
   const isPkg = ext === 'pkg' || ext === 'mpkg';
@@ -1194,29 +1174,31 @@ async function parseXar(file: File, ext: string) {
       const xmlBytes = await inflate(tocBytes, 'deflate', SCAN_MED); // TOC XML is KBs-MBs; a bomb stops here
       if (xmlBytes && xmlBytes.length) {
         const xml = utf8(xmlBytes);
-        // Member count: each <file> with a <name> child.
         const names = Array.from(xml.matchAll(/<name>([^<]*)<\/name>/g)).map((m) => m[1]);
-        const fileEls = (xml.match(/<file\b/g) || []).length;
-        if (fileEls) out['Members'] = fileEls.toLocaleString();
         // Installer-specific metadata from a bundled Distribution / PackageInfo.
         const ver = (xml.match(/<bundle-version>[\s\S]*?CFBundleShortVersionString="([^"]+)"/) || [])[1];
         if (ver) out['Bundle version'] = ver;
-        // Walk <file> blocks to build a member list with sizes/types.
-        const items = [];
-        let total = 0;
-        const fileRe = /<file\b[^>]*>([\s\S]*?)<\/file>/g;
-        let fm;
-        while ((fm = fileRe.exec(xml)) && items.length < 1000) {
-          const body = fm[1];
-          const name = (body.match(/<name>([^<]*)<\/name>/) || [])[1];
-          if (!name) continue;
-          const type = (body.match(/<type>([^<]*)<\/type>/) || [])[1] || 'file';
-          const size = parseInt((body.match(/<size>(\d+)<\/size>/) || [])[1] || '0', 10);
-          total += size;
-          items.push({ name: name + (type === 'directory' ? '/' : ''), size: type === 'directory' ? null : size, extra: type });
-        }
+        // Walk the <file> elements; a directory's members are nested inside it.
+        const items: FileListItem[] = [];
+        let total = 0, members = 0;
+        const child = (e: Element | undefined, tag: string) => e && Array.from(e.children).find((c) => c.localName === tag);
+        const walk = (parent: Element | undefined, prefix: string) => {
+          for (const f of parent ? Array.from(parent.children) : []) {
+            if (f.localName !== 'file') continue;
+            members++;
+            const name = prefix + (child(f, 'name')?.textContent || '');
+            const type = child(f, 'type')?.textContent || 'file';
+            const dir = type === 'directory';
+            const size = parseInt(child(child(f, 'data'), 'size')?.textContent || '0', 10) || 0;
+            total += size;
+            if (items.length < 1000) items.push({ name: name + (dir ? '/' : ''), size: dir ? null : size, extra: type });
+            walk(f, name + '/');
+          }
+        };
+        walk(child(new DOMParser().parseFromString(xml, 'application/xml').documentElement, 'toc'), '');
+        if (members) out['Members'] = members.toLocaleString();
         if (total) out['Total uncompressed'] = fmtBytes(total);
-        if (items.length) out._sections = [fileListSection('Files (' + items.length + (fileEls > items.length ? '+' : '') + ')', items, true)];
+        if (items.length) out._sections = [fileListSection('Files (' + items.length + (members > items.length ? '+' : '') + ')', items, true)];
         else if (names.length) out._sections = [{ title: 'TOC', node: preBlock(names.slice(0, 500).join('\n')) }];
       } else {
         out['Note'] = 'TOC is zlib-compressed; could not be inflated in this browser.';
@@ -1280,15 +1262,14 @@ async function parsePkg(file: File, ext: string, head: Uint8Array) {
 // real header worth decoding (the LZO body itself is not decompressed natively).
 const LZOP_METHOD: Record<number, string> = { 1: 'LZO1X-1', 2: 'LZO1X-1(15)', 3: 'LZO1X-999' };
 async function parseLzo(file: File) {
-  const b = await readSlice(file, 0,4096);
+  const b = await readSlice(file, 0, 4096);
   // Magic: 89 4C 5A 4F 00 0D 0A 1A 0A
   if (!matchMagic(b, [0x89, 0x4c, 0x5a, 0x4f, 0x00, 0x0d, 0x0a, 0x1a, 0x0a])) return null;
   const r = new Reader(b); // big-endian
   r.seek(9);
   const version = r.u16();
   const libVersion = r.u16();
-  let verNeeded = 0;
-  if (version >= 0x0940) verNeeded = r.u16();
+  if (version >= 0x0940) r.skip(2); // version needed to extract
   const method = r.u8();
   const level = version >= 0x0940 ? r.u8() : 0; // the level byte only exists from lzop 0.9.4
   const flags = r.u32();
@@ -1301,9 +1282,9 @@ async function parseLzo(file: File) {
   if (level) out['Level'] = level;
   // Filter field (only present when the F_H_FILTER flag is set).
   if (flags & 0x00000800) r.u32();
-  const mode = r.u32();
+  r.skip(4); // file mode
   const mtimeLow = r.u32();
-  const mtimeHigh = (version >= 0x0940) ? r.u32() : 0;
+  if (version >= 0x0940) r.skip(4); // high half of the time
   if (mtimeLow) out['Modified'] = fmtDate(new Date(mtimeLow * 1000));
   // Original filename (length-prefixed).
   try {
@@ -1314,7 +1295,7 @@ async function parseLzo(file: File) {
       if (nm) out['Original filename'] = nm;
     }
   } catch (_) {}
-  if (flags & 0x00000001) out['Adler32'] = 'header checksum present';
+  if (flags & 0x00000001) out['Adler32'] = 'present, for the uncompressed data';
   if (flags & 0x00001000) out['CRC32'] = 'header checksum present';
   out['Compressed size'] = fmtBytes(file.size);
   out['Note'] = 'LZO body is not decompressed in-browser (header-only).';
@@ -1325,52 +1306,38 @@ async function parseLzo(file: File) {
 // Snap packages (Canonical) are SquashFS images. The 'hsqs'/'sqsh' superblock
 // carries enough to summarise the image; the file tree needs the (lazy) LZO/XZ
 // metadata decode we don't do here, so this is a rich header read.
-const SQFS_COMP: Record<number, string> = { 1: 'gzip', 2: 'lzma', 3: 'lzo', 4: 'xz', 5: 'lz4', 6: 'zstd' };
-async function parseSnap(file: File, ext: string) {
-  const b = await readSlice(file, 0,96);
-  let little;
-  if (b[0] === 0x68 && b[1] === 0x73 && b[2] === 0x71 && b[3] === 0x73) little = true;       // 'hsqs' LE
-  else if (b[0] === 0x73 && b[1] === 0x71 && b[2] === 0x73 && b[3] === 0x68) little = false;  // 'sqsh' BE
-  else return null;
-  const r = new Reader(b, little);
-  r.seek(4);
-  const inodeCount = r.u32();
-  const modTime = r.u32();
-  const blockSize = r.u32();
-  const fragCount = r.u32();
-  const compId = r.u16();
-  r.skip(2); // block log
-  r.skip(2); // flags
-  r.skip(2); // id count
-  const verMajor = r.u16();
-  const verMinor = r.u16();
-  r.skip(8); // root inode
-  const bytesUsed = Number(r.u64());
+async function parseSnap(file: File) {
+  const s = await readSquashfs(file);
+  if (!s) return null;
   const out: Row = {
-    'Format': ext === 'snap' ? 'Snap package (SquashFS image)' : 'SquashFS image',
-    'SquashFS version': verMajor + '.' + verMinor,
-    'Compression': SQFS_COMP[compId] || ('id ' + compId),
-    'Block size': fmtBytes(blockSize),
-    'Inodes': inodeCount.toLocaleString(),
-    'Fragments': fragCount.toLocaleString(),
+    'Format': 'Snap package (SquashFS image)',
+    'SquashFS version': s.version,
+    'Compression': s.codec || ('id ' + s.compId),
+    'Block size': fmtBytes(s.blockSize),
+    'Inodes': s.inodes.toLocaleString(),
+    'Fragments': s.fragments.toLocaleString(),
   };
-  if (bytesUsed) out['Bytes used'] = fmtBytes(bytesUsed);
-  if (modTime) out['Modified'] = fmtDate(new Date(modTime * 1000));
-  if (ext === 'snap') out['Note'] = 'meta/snap.yaml (name/version/confinement) lives inside the compressed image; not extracted in-browser.';
+  if (s.bytesUsed) out['Bytes used'] = fmtBytes(s.bytesUsed);
+  if (s.modTime) out['Modified'] = fmtDate(new Date(s.modTime * 1000));
+  out['Note'] = 'meta/snap.yaml (name/version/confinement) lives inside the compressed image; not extracted in-browser.';
   return out;
 }
 
 // ---------- StuffIt (.sit, .sitx) ----------
-// Classic StuffIt (SIT!/SITD/rLau) and StuffIt X (StuffIt!) magics. The bodies
-// use proprietary codecs with no in-browser decoder, so this is identification.
+// Classic StuffIt ('SIT!' and variants, always with 'rLau' at offset 10),
+// StuffIt 5 ('StuffIt (c)1997-...') and StuffIt X ('StuffIt!' / 'StuffIt?'). The
+// bodies use proprietary codecs with no in-browser decoder, so this is
+// identification.
 function parseSit(head: Uint8Array) {
   const tag4 = ascii(head, 0, 4);
-  const tag7 = ascii(head, 0, 7);
-  if (tag7 === 'StuffIt') {
-    return { 'Format': 'StuffIt X archive (.sitx)', 'Signature': 'StuffIt', 'Note': 'Smith Micro StuffIt X; proprietary codecs - identification only.' };
+  if (ascii(head, 0, 7) === 'StuffIt') {
+    if (/[!?]/.test(ascii(head, 7, 1))) {
+      return { 'Format': 'StuffIt X archive (.sitx)', 'Signature': ascii(head, 0, 8), 'Note': 'Smith Micro StuffIt X; proprietary codecs - identification only.' };
+    }
+    return { 'Format': 'StuffIt 5 archive (.sit)', 'Signature': 'StuffIt', 'Note': 'Aladdin StuffIt 5; proprietary codecs - identification only.' };
   }
-  if (tag4 === 'SIT!' || tag4 === 'SITD' || ascii(head, 0, 5) === 'rLau!' || tag4 === 'rLau') {
-    return { 'Format': 'StuffIt archive (.sit)', 'Signature': tag4 === 'rLau' ? 'rLau' : tag4, 'Note': 'Aladdin/Smith Micro StuffIt; proprietary codecs - identification only.' };
+  if (tag4 === 'SIT!' || tag4 === 'SITD' || ascii(head, 10, 4) === 'rLau') {
+    return { 'Format': 'StuffIt archive (.sit)', 'Signature': tag4, 'Note': 'Aladdin/Smith Micro StuffIt; proprietary codecs - identification only.' };
   }
   return null;
 }
@@ -1380,7 +1347,7 @@ function parseSit(head: Uint8Array) {
 // container (magic 'flatpak' appears in the metadata). No native decoder, so we
 // confirm the ref/metadata strings where visible and otherwise identify.
 async function parseFlatpak(file: File) {
-  const b = await readSlice(file, 0,65536);
+  const b = await readSlice(file, 0, 65536);
   // Bundles embed plain-text metadata; surface the app/runtime ref if present.
   const text = latin1(b);
   const out: Row = { 'Format': 'Flatpak bundle (OSTree static delta)' };
@@ -1421,17 +1388,13 @@ async function parseBr(file: File) {
   return out;
 }
 
-// ---------- identification-only (rare AND hard) ----------
-function ident(name: string, note: string) { return () => ({ 'Format': name, 'Note': note }); }
-
-// ---------- dispatch ----------
 // ---------- Android OBB (.obb) expansion file ----------
 // The APK "opaque binary blob" expansion. Several encodings exist: a plain ZIP
 // (the common case - list it), an encrypted/jobb FAT image, or a game-specific
 // bundle (Unity, custom). Detect the container and, when it is a ZIP, show the
 // member tree; otherwise surface the leading signature.
 async function parseObb(file: File) {
-  const head = await readSlice(file, 0,16);
+  const head = await readSlice(file, 0, 16);
   const out: Row = { 'Format': 'Android APK expansion file (OBB)', 'Size': fmtBytes(file.size) };
   if (head[0] === 0x50 && head[1] === 0x4B) {
     out['Container'] = 'ZIP';
@@ -1450,11 +1413,12 @@ async function parseObb(file: File) {
   }
   const fourcc = ascii(head, 0, 4);
   const printable = /^[\x20-\x7e]{2,4}/.test(fourcc);
-  if (printable) out['Container signature'] = fourcc.replace(/[^\x20-\x7e]/g, '.') + (fourcc === 'WBND' ? ' (game-specific bundle)' : '');
+  if (printable) out['Container signature'] = fourcc + (fourcc === 'WBND' ? ' (game-specific bundle)' : '');
   out['Note'] = 'Not a ZIP-based OBB - this is an encrypted (jobb) or game-specific bundle, so its contents are not unpacked in-browser.';
   return out;
 }
 
+// ---------- dispatch ----------
 export const PARSERS: Record<string, ParseFn> = {
   obb: (c) => parseObb(c.file),
   tar: (c) => parseTar(c.file),
@@ -1497,7 +1461,7 @@ export const PARSERS: Record<string, ParseFn> = {
   xar: (c) => parseXar(c.file, c.ext),
   pkg: (c) => parsePkg(c.file, c.ext, c.head),   // macOS XAR installer or Bungie Tiger package
   mpkg: (c) => parsePkg(c.file, c.ext, c.head),  // macOS meta-installer (XAR)
-  snap: (c) => parseSnap(c.file, c.ext),
+  snap: (c) => parseSnap(c.file),
   sit: (c) => parseSit(c.head),
   sitx: (c) => parseSit(c.head),
   flatpak: (c) => parseFlatpak(c.file),

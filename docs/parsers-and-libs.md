@@ -27,7 +27,7 @@ ParseFn = (ctx: { head: Uint8Array, file: File, ext: string })
 carrying `_`-prefixed extras: `_sections: [{ title, node, open? }]` for
 collapsible blocks, `_previewNode` for an inline preview (a decoded
 `<canvas>`, a vCard photo, ...), `_app`, `_help`, `_fileList`,
-`_readableText`, `_font`. Returning `null`/falsy declines and falls through
+`_readableText`. Returning `null`/falsy declines and falls through
 to the generic identification card. `parser-util.js`'s `safe()` wraps a
 parser so it can never throw into the caller.
 

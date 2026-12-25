@@ -14,27 +14,6 @@ import { DECOMP_OUTPUT_MAX } from '../core/limits.js';
 
 const TYPES = new Set(['blob', 'tree', 'commit', 'tag']);
 
-
-function hasInflate() { return typeof DecompressionStream !== 'undefined'; }
-
-// Inflate at most maxOut decompressed bytes, then stop - so peeking a huge blob's
-// header doesn't decompress the whole thing. A truncated input tail is ignored.
-async function inflatePrefix(blob: Blob, maxOut: number) {
-  const reader = blob.stream().pipeThrough(new DecompressionStream('deflate')).getReader();
-  const chunks = []; let total = 0;
-  try {
-    while (total < maxOut) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value); total += value.length;
-    }
-  } catch (_) { /* truncated tail when the compressed input is cut short - fine */ }
-  try { await reader.cancel(); } catch (_) {}
-  const out = new Uint8Array(total); let o = 0;
-  for (const c of chunks) { out.set(c, o); o += c.length; }
-  return out;
-}
-
 // 'loose' | 'pack' | 'idx' | null. Cheap: magic bytes for pack/idx, and for loose
 // objects a zlib-header check followed by inflating the first few bytes and
 // matching the "<type> <size>\0" signature (the only reliable test, since loose
@@ -45,13 +24,14 @@ export async function sniffGitObject(file: File) {
   try { head = new Uint8Array(await file.slice(0, 4).arrayBuffer()); } catch (_) { return null; }
   if (head[0] === 0x50 && head[1] === 0x41 && head[2] === 0x43 && head[3] === 0x4B) return 'pack';   // "PACK"
   if (head[0] === 0xFF && head[1] === 0x74 && head[2] === 0x4F && head[3] === 0x63) return 'idx';    // \377tOc
-  if (hasInflate() && (head[0] & 0x0f) === 8 && ((((head[0] << 8) | head[1]) % 31) === 0)) {         // zlib stream
-    try {
-      const dec = await inflatePrefix(file.slice(0, 1024), 40);
-      const s = String.fromCharCode.apply(null, dec.subarray(0, Math.min(dec.length, 40)) as unknown as number[]);
+  if ((head[0] & 0x0f) === 8 && ((((head[0] << 8) | head[1]) % 31) === 0)) {         // zlib stream
+    // partial: the 1 KB slice cuts the compressed data short, and 40 bytes are enough.
+    const dec = await inflate(file.slice(0, 1024), 'deflate', 40, { partial: true });
+    if (dec) {
+      const s = String.fromCharCode.apply(null, dec as unknown as number[]);
       const sp = s.indexOf(' '), nul = s.indexOf('\0');
       if (sp > 0 && nul > sp && TYPES.has(s.slice(0, sp)) && /^\d+$/.test(s.slice(sp + 1, nul))) return 'loose';
-    } catch (_) {}
+    }
   }
   return null;
 }

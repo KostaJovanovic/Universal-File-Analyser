@@ -7,7 +7,7 @@
    Returns a plain JS value tree (objects/arrays/strings/numbers/booleans/Date/
    Uint8Array) plus a `format` tag. Used by webloc, mobileconfig, provisioning
    profiles, iOS sprite atlases, game saves, and other Apple-ecosystem formats. */
-import { Reader } from '../core/binutil.js';
+import { SCAN_SMALL } from '../core/limits.js';
 // Set a dict key from the file. A key literally named "__proto__" is defined
 // as an ordinary own property instead of re-pointing the object's prototype.
 function setKey(o, k, v) {
@@ -16,6 +16,32 @@ function setKey(o, k, v) {
     else
         o[k] = v;
 }
+// How big a value gets once every shared object in it is written out again, in
+// nodes plus string characters. A binary plist or a keyed archive can nest a few
+// shared arrays so that ~150 bytes expand without end in JSON.stringify or
+// String(), so a container past the limit is replaced by a note.
+const weights = new WeakMap();
+function weigh(v) {
+    if (typeof v === 'string')
+        return 1 + v.length;
+    if (!v || typeof v !== 'object' || v instanceof Date || v instanceof Uint8Array)
+        return 1;
+    let w = weights.get(v);
+    if (w === undefined) {
+        w = 1;
+        if (Array.isArray(v))
+            for (const x of v)
+                w += weigh(x);
+        else
+            for (const k of Object.keys(v))
+                w += k.length + weigh(v[k]);
+        weights.set(v, w);
+    }
+    return w;
+}
+const bounded = (v, max) => (weigh(v) > max ? '(repeated content, too large to show)' : v);
+// A key is text in any real file; an array used as one is not spelled out.
+const keyText = (k) => (Array.isArray(k) ? '(array)' : String(k));
 // ---------- XML plist ----------
 function parseXmlPlist(text) {
     const doc = new DOMParser().parseFromString(text, 'application/xml');
@@ -52,7 +78,6 @@ function parseXmlPlist(text) {
 function parseBinaryPlist(bytes) {
     if (bytes.length < 40)
         return null;
-    const r = new Reader(bytes); // big-endian
     // trailer: last 32 bytes
     const tStart = bytes.length - 32;
     const offsetSize = bytes[tStart + 6];
@@ -80,6 +105,7 @@ function parseBinaryPlist(bytes) {
     // re-expansion, and track in-progress indices to break true reference cycles.
     const memo = new Map();
     const inProgress = new Set();
+    const maxWeight = Math.max(SCAN_SMALL, bytes.length * 4); // an unshared tree never weighs more than ~2x its bytes
     function obj(index) {
         if (index >= offsets.length || inProgress.has(index))
             return null;
@@ -88,7 +114,7 @@ function parseBinaryPlist(bytes) {
         inProgress.add(index);
         let result = null;
         try {
-            result = build(index);
+            result = bounded(build(index), maxWeight);
         }
         catch (_) {
             result = null;
@@ -118,11 +144,10 @@ function parseBinaryPlist(bytes) {
         switch (type) {
             case 0x0:
                 return info === 0 ? null : info === 8 ? false : info === 9 ? true : null;
-            case 0x1: {
+            case 0x1: { // int; only the 8-byte width is signed
                 const n = 1 << info;
-                const v = readBE(p, n);
-                return v;
-            } // int
+                return n === 8 ? Number(new DataView(bytes.buffer, bytes.byteOffset + p, 8).getBigInt64(0)) : readBE(p, n);
+            }
             case 0x2: {
                 const n = 1 << info;
                 const dv = new DataView(bytes.buffer, bytes.byteOffset + p, n);
@@ -165,7 +190,7 @@ function parseBinaryPlist(bytes) {
                 for (let i = 0; i < n; i++) {
                     const k = obj(readBE(p + i * objRefSize, objRefSize));
                     const v = obj(readBE(p + (n + i) * objRefSize, objRefSize));
-                    setKey(o, String(k), v);
+                    setKey(o, keyText(k), v);
                 }
                 return o;
             }
@@ -189,12 +214,18 @@ export function unarchiveKeyed(v) {
     const objs = v.$objects;
     const memo = new Map();
     const busy = new Set();
+    const arrMemo = new Map();
+    const maxWeight = Math.max(SCAN_SMALL, weigh(objs) * 4);
     const isUid = (x) => x && typeof x === 'object' && !Array.isArray(x) && typeof x['CF$UID'] === 'number';
     const ref = (x, depth) => {
         if (isUid(x))
             return obj(x['CF$UID'], depth + 1);
-        if (Array.isArray(x))
-            return x.map((y) => ref(y, depth + 1));
+        if (Array.isArray(x)) {
+            let out = arrMemo.get(x);
+            if (out === undefined)
+                arrMemo.set(x, out = bounded(x.map((y) => ref(y, depth + 1)), maxWeight));
+            return out;
+        }
         return x;
     };
     const className = (o) => {
@@ -216,7 +247,7 @@ export function unarchiveKeyed(v) {
         const cls = className(o);
         if (Array.isArray(o['NS.keys']) && Array.isArray(o['NS.objects'])) {
             out = {};
-            o['NS.keys'].forEach((k, n) => setKey(out, String(ref(k, depth)), ref(o['NS.objects'][n], depth)));
+            o['NS.keys'].forEach((k, n) => setKey(out, keyText(ref(k, depth)), ref(o['NS.objects'][n], depth)));
         }
         else if (Array.isArray(o['NS.objects']))
             out = ref(o['NS.objects'], depth);
@@ -240,6 +271,7 @@ export function unarchiveKeyed(v) {
                 if (k !== '$class')
                     setKey(out, k, ref(o[k], depth));
         }
+        out = bounded(out, maxWeight);
         busy.delete(i);
         memo.set(i, out);
         return out;

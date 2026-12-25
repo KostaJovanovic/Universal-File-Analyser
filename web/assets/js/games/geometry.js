@@ -105,6 +105,10 @@ export function rescaleScene(oldS, oldCx, oldCy, oldHW, oldHH) {
     }
     for (const b of g.bullets)
         remap(b);
+    for (const m of g.missiles)
+        remap(m);
+    for (const s of g.singularities)
+        remap(s);
     for (const p of g.powerups)
         remap(p);
     for (const p of g.particles) {
@@ -127,8 +131,34 @@ export function rescaleScene(oldS, oldCx, oldCy, oldHW, oldHH) {
         lz.y2 = mapY(lz.y2);
     }
     if (g.lightningMid) {
-        g.lightningMid.ox *= sr;
-        g.lightningMid.oy *= sr;
+        g.lightningMid.lx *= sr;
+        g.lightningMid.ly *= sr;
+    }
+    const b = g.boss;
+    if (b) {
+        remap(b);
+        b.r *= sr;
+        for (const n of b.nodes) {
+            n.r *= sr;
+            if (n.ax !== undefined) {
+                n.ax = mapX(n.ax);
+                n.ay = mapY(n.ay);
+            }
+            else {
+                n.ox *= sr;
+                n.oy *= sr;
+            }
+        }
+        if (b.spacing)
+            b.spacing *= sr;
+        if (b.dieLen) {
+            b.dieLen *= sr;
+            b.dieDist *= sr;
+        }
+        for (const p of b.pings || [])
+            p.r *= sr;
+        for (const p of b.outroRings || [])
+            p.r *= sr;
     }
 }
 // During the megastructure fight the toroidal wrap is switched off: the field edges
@@ -169,6 +199,17 @@ export function wrap(o) {
         o.y += 2 * HH;
     else if (o.y > cy + HH)
         o.y -= 2 * HH;
+}
+// A random spot in the inner `spread` of the field, at least `minDist` from a point (the
+// ship unless told otherwise). Gives up after 30 tries and takes the last one.
+export function randomSpot(spread, minDist, fromX = g.ship.x, fromY = g.ship.y) {
+    const { cx, cy, HW, HH } = g;
+    let x, y, tries = 0;
+    do {
+        x = cx + rand(-HW, HW) * spread;
+        y = cy + rand(-HH, HH) * spread;
+    } while (Math.hypot(x - fromX, y - fromY) < minDist && ++tries < 30);
+    return [x, y];
 }
 export function edgeBounceShip() {
     const { cx, cy, HW, HH, S, ship } = g;

@@ -9,26 +9,18 @@
    HEADER / METADATA extraction only - no WebGL viewer, no mesh render. Just
    counts and metadata. Dependency-free. */
 
-import { fmtBytes, preBlock } from '../core/util.js';
-import { Reader, ascii, latin1, utf8, utf16, gunzip } from '../core/binutil.js';
+import { fmtBytes, preBlock, readSlice, readText } from '../core/util.js';
+import { Reader, ascii, latin1, utf8, utf16, gunzip, inflate } from '../core/binutil.js';
 import { openZip } from '../renderers/zip.js';
 import { openCfbf } from '../lib/cfbf.js';
-import { SCAN_SMALL, PARSE_TEXT_MAX } from '../core/limits.js';
+import { SCAN_SMALL } from '../core/limits.js';
+import { ident } from './parser-util.js';
 import type { Row, ParseFn, ParseCtx } from '../core/types.js';
 
 /** An axis-aligned bounding box accumulated over a point/vertex stream. */
 interface Bbox { min: number[]; max: number[]; }
 
 // ---------- small helpers ----------
-
-// Read the first `n` bytes of a file as a Uint8Array (clamped to file size).
-async function head(file: File, n: number) {
-  return new Uint8Array(await file.slice(0, Math.min(file.size, n)).arrayBuffer());
-}
-// Read the first `n` bytes as text.
-async function headText(file: File, n: number) {
-  return file.slice(0, Math.min(file.size, n)).text();
-}
 
 // Format a bounding box from {min:[x,y,z], max:[..]} (3 dp).
 function fmtBbox(bb: Bbox | null) {
@@ -47,245 +39,37 @@ function newBbox() {
 
 const SAMPLE = 2 * 1024 * 1024;   // bytes scanned for line-based formats / bbox
 
-// ---------- Wavefront OBJ ----------
-async function parseObj(file: File) {
-  const text = await headText(file, Math.min(file.size, SAMPLE));
-  let v = 0, vn = 0, vt = 0, f = 0;
-  const groups = new Set(), objects = new Set(), mtllibs = new Set();
-  let usemtl = 0;
-  const bb = newBbox();
-  const lines = text.split(/\r?\n/);
-  for (const line of lines) {
-    const l = line.trimStart();
-    if (l.charCodeAt(0) === 35) continue;             // '#'
-    if (l.startsWith('v ')) {
-      v++;
-      const p = l.slice(2).trim().split(/\s+/);
-      const x = +p[0], y = +p[1], z = +p[2];
-      if (isFinite(x) && isFinite(y) && isFinite(z)) bboxAdd(bb, x, y, z);
-    } else if (l.startsWith('vn ')) vn++;
-    else if (l.startsWith('vt ')) vt++;
-    else if (l.startsWith('f ')) f++;
-    else if (l.startsWith('g ')) { const n = l.slice(2).trim(); if (n) groups.add(n); }
-    else if (l.startsWith('o ')) { const n = l.slice(2).trim(); if (n) objects.add(n); }
-    else if (l.startsWith('mtllib')) l.slice(6).trim().split(/\s+/).forEach((m) => m && mtllibs.add(m));
-    else if (l.startsWith('usemtl')) usemtl++;
-  }
-  if (!v && !f) return null;
-  const truncated = file.size > SAMPLE;
-  const out: Row = {
-    'Format': 'Wavefront OBJ' + (truncated ? ' (first 2 MB sampled)' : ''),
-    'Vertices (v)': v.toLocaleString(),
-    'Normals (vn)': vn.toLocaleString(),
-    'Texture coords (vt)': vt.toLocaleString(),
-    'Faces (f)': f.toLocaleString(),
-  };
-  if (objects.size) out['Objects'] = objects.size;
-  if (groups.size) out['Groups'] = groups.size;
-  if (usemtl) out['Material refs (usemtl)'] = usemtl;
-  if (mtllibs.size) out['Material libraries'] = Array.from(mtllibs).join(', ');
-  const box = fmtBbox(bb);
-  if (box) out['Bounding box'] = box;
-  return out;
-}
-
-// ---------- PLY (Stanford) ----------
-async function parsePly(file: File) {
-  const text = await headText(file, 65536);
-  if (!/^ply\s/.test(text)) return null;
-  const endIdx = text.indexOf('end_header');
-  const header = endIdx >= 0 ? text.slice(0, endIdx) : text;
-  const lines = header.split(/\r?\n/);
-  let format = '?', version = '';
-  const elements = [];      // {name, count}
-  const comments = [];
-  let cur = null;
-  let hasNormals = false, hasColor = false;
-  for (const raw of lines) {
-    const l = raw.trim();
-    if (l.startsWith('format ')) {
-      const p = l.split(/\s+/); format = p[1]; version = p[2] || '';
-    } else if (l.startsWith('comment ')) comments.push(l.slice(8).trim());
-    else if (l.startsWith('element ')) {
-      const p = l.split(/\s+/); cur = { name: p[1], count: parseInt(p[2], 10) || 0 };
-      elements.push(cur);
-    } else if (l.startsWith('property ')) {
-      const name = l.split(/\s+/).pop()!.toLowerCase();
-      if (name === 'nx' || name === 'ny' || name === 'nz') hasNormals = true;
-      if (name === 'red' || name === 'green' || name === 'blue' || name === 'r' || name === 'g' || name === 'b') hasColor = true;
-    }
-  }
-  const fmtMap: Record<string, string> = { ascii: 'ASCII', binary_little_endian: 'binary (little-endian)', binary_big_endian: 'binary (big-endian)' };
-  const vtx = elements.find((e) => e.name === 'vertex');
-  const face = elements.find((e) => e.name === 'face');
-  const out: Row = {
-    'Format': 'Stanford PLY',
-    'Encoding': (fmtMap[format] || format) + (version ? ' ' + version : ''),
-  };
-  if (vtx) out['Vertices'] = vtx.count.toLocaleString();
-  if (face) out['Faces'] = face.count.toLocaleString();
-  const others = elements.filter((e) => e.name !== 'vertex' && e.name !== 'face');
-  if (others.length) out['Other elements'] = others.map((e) => e.name + ' (' + e.count + ')').join(', ');
-  out['Per-vertex normals'] = hasNormals ? 'yes' : 'no';
-  out['Per-vertex colour'] = hasColor ? 'yes' : 'no';
-  const software = comments.find((c) => /[A-Za-z]/.test(c));
-  if (software) out['Comment'] = comments.slice(0, 4).join(' | ');
-  return out;
-}
-
-// ---------- OFF ----------
-async function parseOff(file: File) {
-  const text = await headText(file, 8192);
-  const lines = text.split(/\r?\n/);
-  let i = 0;
-  // first non-empty, non-comment line
-  const first = () => { while (i < lines.length) { const l = lines[i++].trim(); if (l && l[0] !== '#') return l; } return null; };
-  let l0 = first();
-  if (!l0) return null;
-  let colored = false, hasNormals = false, dim4 = false;
-  // header keyword may be OFF, COFF (colour), NOFF (normals), 4OFF, etc., and the
-  // counts may share that first line.
-  const m = l0.match(/^(ST|C|N|4|n)*OFF\b\s*(.*)$/);
-  if (!m) return null;
-  const pfx = l0.slice(0, l0.indexOf('OFF'));
-  if (/C/.test(pfx)) colored = true;
-  if (/N/.test(pfx)) hasNormals = true;
-  if (/4/.test(pfx)) dim4 = true;
-  let countsLine = m[2].trim();
-  if (!countsLine) countsLine = first() || '';
-  const nums = countsLine.split(/\s+/).map((n) => parseInt(n, 10));
-  if (nums.length < 2 || !isFinite(nums[0])) return null;
-  const [nv, nf, ne] = nums;
-  const out: Row = {
-    'Format': 'OFF mesh' + (dim4 ? ' (4D)' : ''),
-    'Vertices': (nv || 0).toLocaleString(),
-    'Faces': (nf || 0).toLocaleString(),
-  };
-  if (ne) out['Edges'] = ne.toLocaleString();
-  out['Per-vertex colour'] = colored ? 'yes' : 'no';
-  if (hasNormals) out['Per-vertex normals'] = 'yes';
-  return out;
-}
-
-// ---------- glTF (JSON) ----------
-async function parseGltf(file: File) {
-  let j;
-  try { j = JSON.parse(await file.slice(0, Math.min(file.size, PARSE_TEXT_MAX)).text()); } catch (_) { return null; }
-  if (!j || !j.asset) return null;
-  const a = j.asset;
-  const out: Row = { 'Format': 'glTF (JSON)' };
-  if (a.version) out['glTF version'] = a.version;
-  if (a.generator) out['Generator'] = a.generator;
-  if (a.copyright) out['Copyright'] = a.copyright;
-  const cnt = (k: string) => Array.isArray(j[k]) ? j[k].length : 0;
-  out['Scenes'] = cnt('scenes');
-  out['Nodes'] = cnt('nodes');
-  out['Meshes'] = cnt('meshes');
-  out['Materials'] = cnt('materials');
-  out['Textures'] = cnt('textures');
-  out['Images'] = cnt('images');
-  out['Accessors'] = cnt('accessors');
-  out['Animations'] = cnt('animations');
-  out['Skins'] = cnt('skins');
-  if (Array.isArray(j.meshes)) {
-    let prims = 0; for (const m of j.meshes) prims += (m.primitives || []).length;
-    if (prims) out['Mesh primitives'] = prims;
-  }
-  const exts = new Set([...(j.extensionsUsed || []), ...(j.extensionsRequired || [])]);
-  if (exts.size) out['Extensions'] = Array.from(exts).join(', ');
-  return out;
-}
-
-// ---------- 3MF ----------
-async function parse3mf(file: File) {
-  let zip; try { zip = await openZip(file); } catch (_) { return null; }
-  const modelName = zip.names().find((n) => /3D\/.*\.model$/i.test(n)) || zip.names().find((n) => /\.model$/i.test(n));
-  if (!modelName) return null;
-  let xml; try { xml = await zip.text(modelName); } catch (_) { return null; }
-  if (!xml) return null;
-  const out: Row = { 'Format': '3MF (3D Manufacturing Format)' };
-  const unit = (xml.match(/\bunit\s*=\s*"([^"]+)"/) || [])[1];
-  if (unit) out['Units'] = unit;
-  const meta = (k: string) => (xml.match(new RegExp('<metadata[^>]*name="(?:[^":]*:)?' + k + '"[^>]*>([^<]*)</metadata>', 'i')) || [])[1];
-  const title = meta('Title'); if (title) out['Title'] = title;
-  const designer = meta('Designer'); if (designer) out['Designer'] = designer;
-  const app = meta('Application'); if (app) out['Application'] = app;
-  out['Objects'] = (xml.match(/<object\b/gi) || []).length;
-  let tris = (xml.match(/<triangle\b/gi) || []).length;
-  out['Triangles'] = tris.toLocaleString();
-  out['Vertices'] = (xml.match(/<vertex\b/gi) || []).length.toLocaleString();
-  const colors = (xml.match(/<m:color\b/gi) || []).length || (xml.match(/<color\b/gi) || []).length;
-  if (colors) out['Colours'] = colors;
-  const mats = (xml.match(/<basematerials\b/gi) || []).length;
-  if (mats) out['Material groups'] = mats;
-  return out;
-}
-
-// ---------- AMF ----------
-async function parseAmf(file: File) {
-  // AMF may be raw XML or a zip wrapping a .amf
-  const sig = await head(file, 4);
-  let xml = null;
-  if (sig[0] === 0x50 && sig[1] === 0x4B) {
-    try {
-      const zip = await openZip(file);
-      const name = zip.names().find((n) => /\.amf$/i.test(n)) || zip.names()[0];
-      if (name) xml = await zip.text(name);
-    } catch (_) {}
-  } else {
-    xml = await headText(file, Math.min(file.size, SAMPLE));
-  }
-  if (!xml || !/<amf/i.test(xml)) return null;
-  const out: Row = { 'Format': 'AMF (Additive Manufacturing File)' };
-  const unit = (xml.match(/<amf[^>]*\bunit\s*=\s*"([^"]+)"/i) || [])[1];
-  if (unit) out['Units'] = unit;
-  const ver = (xml.match(/<amf[^>]*\bversion\s*=\s*"([^"]+)"/i) || [])[1];
-  if (ver) out['Version'] = ver;
-  const meta = (k: string) => (xml.match(new RegExp('<metadata[^>]*type="' + k + '"[^>]*>([^<]*)</metadata>', 'i')) || [])[1];
-  const title = meta('Name') || meta('Title'); if (title) out['Title'] = title;
-  const author = meta('Author') || meta('Designer'); if (author) out['Author'] = author;
-  out['Objects'] = (xml.match(/<object\b/gi) || []).length;
-  out['Materials'] = (xml.match(/<material\b/gi) || []).length;
-  out['Triangles'] = (xml.match(/<triangle\b/gi) || []).length.toLocaleString();
-  out['Vertices'] = (xml.match(/<vertex\b/gi) || []).length.toLocaleString();
-  return out;
-}
-
 // ---------- MagicaVoxel VOX ----------
 async function parseVox(file: File) {
-  const b = await head(file, Math.min(file.size, 1024 * 1024));
+  const WINDOW = 65536;
+  let b = await readSlice(file, 0, WINDOW), base = 0;
   if (ascii(b, 0, 4) !== 'VOX ') return null;
-  const r = new Reader(b, true); r.seek(4);
-  const version = r.u32();
-  const out: Row = { 'Format': 'MagicaVoxel VOX', 'Version': version };
-  const sizes = []; let voxels = 0, models = 0, paletteCustom = false;
+  const out: Row = { 'Format': 'MagicaVoxel VOX', 'Version': new Reader(b, true).seek(4).u32() };
+  const dims: string[] = []; let sizes = 0, voxels = 0, models = 0, paletteCustom = false;
+  // The chunks follow the 8-byte file header and the 12-byte MAIN header. Only
+  // their first bytes are read, and to the end of the file, because the palette
+  // comes after all the voxels.
+  let pos = 20;
   try {
-    // expect MAIN chunk
-    if (r.ascii(4) !== 'MAIN') { /* keep going anyway */ }
-    r.skip(8); // content size + children size of MAIN
-    while (r.remaining() >= 12) {
+    while (pos + 12 <= file.size) {
+      if (pos + 24 > base + b.length && base !== pos) { base = pos; b = await readSlice(file, pos, WINDOW); }
+      const r = new Reader(b, true).seek(pos - base);
       const id = r.ascii(4);
       const contentSize = r.u32();
-      r.u32(); // children size
-      const next = r.tell() + contentSize;
+      r.skip(4); // children size
       if (id === 'SIZE') {
-        const x = r.u32(), y = r.u32(), z = r.u32();
-        sizes.push([x, y, z]);
+        const dim = [r.u32(), r.u32(), r.u32()].join('x');
+        if (sizes++ < 4) dims.push(dim);
       } else if (id === 'XYZI') {
-        const n = r.u32(); voxels += n; models++;
+        voxels += r.u32(); models++;
       } else if (id === 'RGBA') {
         paletteCustom = true;
-      } else if (id === 'PACK') {
-        // explicit model count
       }
-      // `next` is always past the 12-byte chunk header, so the walk advances even
-      // when the reads above consumed the whole content (SIZE is exactly 12).
-      if (next > b.length) break;
-      r.seek(next);
+      pos += 12 + contentSize;
     }
   } catch (_) {}
-  if (sizes.length) out['Model dimensions'] = sizes.slice(0, 4).map((s) => s.join('x')).join(', ') + (sizes.length > 4 ? ', ...' : '');
-  out['Models'] = models || sizes.length || 1;
+  if (sizes) out['Model dimensions'] = dims.join(', ') + (sizes > 4 ? ', ...' : '');
+  out['Models'] = models || sizes || 1;
   if (voxels) out['Voxels'] = voxels.toLocaleString();
   out['Palette'] = paletteCustom ? 'custom RGBA' : 'default';
   return out;
@@ -317,7 +101,7 @@ function parseDaeXml(xml: string) {
   return out;
 }
 async function parseDae(file: File) {
-  const xml = await headText(file, Math.min(file.size, SAMPLE));
+  const xml = await readText(file, SAMPLE);
   if (!/<COLLADA/i.test(xml)) return null;
   return parseDaeXml(xml);
 }
@@ -337,7 +121,7 @@ async function parseZae(file: File) {
 
 // ---------- USD Crate (.usdc binary) ----------
 async function parseUsdc(file: File) {
-  const b = await head(file, 64);
+  const b = await readSlice(file, 0, 64);
   if (ascii(b, 0, 8) !== 'PXR-USDC') return null;
   const r = new Reader(b, true); r.seek(8);
   const major = r.u8(), minor = r.u8(), patch = r.u8();
@@ -356,7 +140,7 @@ async function parseUsdc(file: File) {
       if (sectionCount > 0 && sectionCount < 64) {
         const names = [];
         for (let i = 0; i < sectionCount && tr.remaining() >= 16; i++) {
-          const name = tr.ascii(16).replace(/\0+$/, '').replace(/[^\x20-\x7e]/g, '');
+          const name = tr.ascii(16);
           tr.skip(16); // start + size (u64 each)
           if (name) names.push(name);
         }
@@ -369,7 +153,7 @@ async function parseUsdc(file: File) {
 
 // ---------- X3D / VRML ----------
 async function parseX3d(file: File, ext: string) {
-  const text = await headText(file, Math.min(file.size, SAMPLE));
+  const text = await readText(file, SAMPLE);
   const isVrml = /^#VRML/i.test(text) || ext === 'wrl' || ext === 'vrml';
   const isX3d = /<X3D/i.test(text) || ext === 'x3d' || ext === 'x3dv';
   if (!isVrml && !isX3d) return null;
@@ -400,7 +184,7 @@ async function parseX3d(file: File, ext: string) {
 
 // ---------- LightWave LWO / LWS ----------
 async function parseLwo(file: File, ext: string) {
-  const b = await head(file, Math.min(file.size, SAMPLE));
+  const b = await readSlice(file, 0, SAMPLE);
   if (ext === 'lws') {
     const text = latin1(b);
     if (!/^LWSC/.test(text)) return null;
@@ -417,8 +201,7 @@ async function parseLwo(file: File, ext: string) {
   }
   // LWO: IFF FORM container
   if (ascii(b, 0, 4) !== 'FORM') return null;
-  const r = new Reader(b, false); r.seek(4);
-  const formLen = r.u32();
+  const r = new Reader(b, false); r.seek(8);   // past the FORM length
   const formType = r.ascii(4);
   if (!/^(LWO2|LWOB|LWO3|LWLO)$/.test(formType)) return null;
   const out: Row = {
@@ -449,7 +232,7 @@ async function parseLwo(file: File, ext: string) {
 
 // ---------- draw.io / diagrams.net ----------
 async function parseDrawio(file: File) {
-  const text = await headText(file, Math.min(file.size, SAMPLE));
+  const text = await readText(file, SAMPLE);
   if (!/<mxfile|<mxGraphModel/i.test(text)) return null;
   const out: Row = { 'Format': 'draw.io / diagrams.net diagram' };
   const host = (text.match(/<mxfile[^>]*\bhost="([^"]+)"/i) || [])[1];
@@ -474,16 +257,13 @@ async function parseDrawio(file: File) {
       if (!payload || /</.test(payload)) continue;
       try {
         const bin = Uint8Array.from(atob(payload), (c) => c.charCodeAt(0));
-        if (typeof DecompressionStream !== 'undefined') {
-          const ds = new DecompressionStream('deflate-raw');
-          const stream = new Blob([bin]).stream().pipeThrough(ds);
-          const xmlBytes = new Uint8Array(await new Response(stream).arrayBuffer());
-          const inner = decodeURIComponent(utf8(xmlBytes));
-          cells += (inner.match(/<mxCell\b/gi) || []).length;
-          vertices += (inner.match(/vertex="1"/gi) || []).length;
-          edges += (inner.match(/edge="1"/gi) || []).length;
-          decoded = true;
-        }
+        const xmlBytes = await inflate(bin, 'deflate-raw');
+        if (!xmlBytes) continue;
+        const inner = decodeURIComponent(utf8(xmlBytes));
+        cells += (inner.match(/<mxCell\b/gi) || []).length;
+        vertices += (inner.match(/vertex="1"/gi) || []).length;
+        edges += (inner.match(/edge="1"/gi) || []).length;
+        decoded = true;
       } catch (_) {}
     }
   }
@@ -496,8 +276,8 @@ async function parseDrawio(file: File) {
 }
 
 // ---------- Quake models md2 / md3 / mdl ----------
-async function parseQuakeModel(file: File, ext: string) {
-  const b = await head(file, Math.min(file.size, 1024 * 1024));
+async function parseQuakeModel(file: File) {
+  const b = await readSlice(file, 0, 1024 * 1024);
   const magic = ascii(b, 0, 4);
   const r = new Reader(b, true);
   if (magic === 'IDP2') {           // Quake II md2
@@ -520,7 +300,7 @@ async function parseQuakeModel(file: File, ext: string) {
   }
   if (magic === 'IDP3') {           // Quake III md3
     r.seek(4); const version = r.u32();
-    const name = r.ascii(64).replace(/\0+$/, '').trim();
+    const name = new Reader(r.bytes_(64), true).cstr().trim();
     r.skip(4); // flags
     const numFrames = r.u32(), numTags = r.u32(), numSurfaces = r.u32(), numSkins = r.u32();
     return {
@@ -556,20 +336,19 @@ async function parseQuakeModel(file: File, ext: string) {
 
 // ---------- LAS / LAZ point cloud ----------
 async function parseLas(file: File, ext: string) {
-  const b = await head(file, 384);
+  const b = await readSlice(file, 0, 384);
   if (ascii(b, 0, 4) !== 'LASF') return null;
   const r = new Reader(b, true); r.seek(4);
   r.skip(2);  // file source id
   r.skip(2);  // global encoding
   r.skip(16); // project GUID
   const verMajor = r.u8(), verMinor = r.u8();
-  const systemId = r.ascii(32).replace(/\0+$/, '').trim();
-  const genSoft = r.ascii(32).replace(/\0+$/, '').trim();
+  const systemId = r.ascii(32).trim();
+  const genSoft = r.ascii(32).trim();
   const creationDay = r.u16(), creationYear = r.u16();
-  const headerSize = r.u16();
-  const offsetToData = r.u32();
+  r.skip(2 + 4); // header size, offset to point data
   const numVlr = r.u32();
-  const pointFormat = r.u8();
+  const pointFormat = r.u8() & 0x3f;   // LASzip sets the top bits to mark compression
   const pointLen = r.u16();
   let pointCount = r.u32();          // legacy 32-bit count
   r.skip(5 * 4);                     // legacy points-by-return (5 x u32)
@@ -607,7 +386,7 @@ async function parseLas(file: File, ext: string) {
 
 // ---------- PCD (Point Cloud Data) ----------
 async function parsePcd(file: File) {
-  const text = await headText(file, 8192);
+  const text = await readText(file, 8192);
   if (!/(^|\n)\s*(#|VERSION|FIELDS)/i.test(text.slice(0, 200)) && !/POINTS/.test(text)) return null;
   const line = (kw: string) => { const m = text.match(new RegExp('^' + kw + '\\s+(.+)$', 'mi')); return m ? m[1].trim() : null; };
   const fields = line('FIELDS');
@@ -628,7 +407,7 @@ async function parsePcd(file: File) {
 
 // ---------- PTS / PTX ASCII point clouds ----------
 async function parsePtsPtx(file: File, ext: string) {
-  const text = await headText(file, Math.min(file.size, SAMPLE));
+  const text = await readText(file, SAMPLE);
   const lines = text.split(/\r?\n/);
   let i = 0;
   const nextNonEmpty = () => { while (i < lines.length) { const l = lines[i++].trim(); if (l) return l; } return null; };
@@ -636,12 +415,12 @@ async function parsePtsPtx(file: File, ext: string) {
     // PTX: cols, rows, then 4 lines scanner position (1x3) + 3x3 axes, then 4x4 transform
     const cols = nextNonEmpty(), rows = nextNonEmpty();
     if (!/^\d+$/.test(cols || '') || !/^\d+$/.test(rows || '')) return null;
-    const out: Row = { 'Format': 'PTX point cloud (Leica/Cyclone)' };
+    // The catalogue names .ptx a Pro Tools session.
+    const out: Row = { _app: 'PTX Point Cloud', 'Format': 'PTX point cloud (Leica/Cyclone)' };
     out['Grid'] = cols + ' cols x ' + rows + ' rows';
     out['Declared points'] = (parseInt(cols!, 10) * parseInt(rows!, 10)).toLocaleString();
     // 4 lines scanner registration (position + 3 axis vectors), then 4 lines matrix
-    const reg = [];
-    for (let k = 0; k < 4; k++) { const l = nextNonEmpty(); if (l) reg.push(l); }
+    for (let k = 0; k < 4; k++) nextNonEmpty();
     const mat = [];
     for (let k = 0; k < 4; k++) { const l = nextNonEmpty(); if (l) mat.push(l); }
     if (mat.length === 4 && mat.every((l) => l.split(/\s+/).length === 4)) {
@@ -663,11 +442,13 @@ async function parsePtsPtx(file: File, ext: string) {
   out['Columns/point'] = describePtsCols(cols);
   // bbox over sampled lines
   const bb = newBbox(); let counted = 0;
-  for (; i < lines.length; i++) {
-    const p = lines[i].trim().split(/\s+/);
+  const add = (l: string) => {
+    const p = l.trim().split(/\s+/);
     const x = +p[0], y = +p[1], z = +p[2];
     if (isFinite(x) && isFinite(y) && isFinite(z)) { bboxAdd(bb, x, y, z); counted++; }
-  }
+  };
+  add(dataLine);
+  for (; i < lines.length; i++) add(lines[i]);
   const box = fmtBbox(bb);
   if (box) out['Bounding box (sampled)'] = box;
   out['Sampled points'] = counted.toLocaleString() + (file.size > SAMPLE ? ' (first 2 MB)' : '');
@@ -683,7 +464,7 @@ function describePtsCols(n: number) {
 
 // ---------- E57 ----------
 async function parseE57(file: File) {
-  const b = await head(file, 64);
+  const b = await readSlice(file, 0, 64);
   if (ascii(b, 0, 8) !== 'ASTM-E57') return null;
   const r = new Reader(b, true); r.seek(8);
   const verMajor = r.u32(), verMinor = r.u32();   // both u32 (ASTM E2807 header)
@@ -710,12 +491,13 @@ async function parseE57(file: File) {
         if ((xmlOffset + i) % pageSize < pageSize - 4) logical[n++] = phys[i];
       }
       const xml = new TextDecoder().decode(logical.subarray(0, n));
-      const scans = (xml.match(/<vectorChild\b/gi) || []).length || (xml.match(/type="Structure"/gi) || []).length;
-      const data3d = (xml.match(/<data3D\b/i) ? (xml.match(/<vectorChild\b/gi) || []).length : 0);
+      // One <vectorChild> per scan; images2D holds vectorChild elements too.
+      const data3d = (xml.match(/<data3D\b[\s\S]*?<\/data3D>/i) || [''])[0];
+      const scans = (data3d.match(/<vectorChild\b/gi) || []).length;
       const guid = (xml.match(/<guid[^>]*>([^<]+)<\/guid>/i) || [])[1];
       const sensorVendor = (xml.match(/<sensorVendor[^>]*>([^<]+)<\/sensorVendor>/i) || [])[1];
       const sensorModel = (xml.match(/<sensorModel[^>]*>([^<]+)<\/sensorModel>/i) || [])[1];
-      const records = Array.from<RegExpMatchArray>(xml.matchAll(/<records\b[^>]*>(\d+)<\/records>/gi)).reduce((a, m) => a + (parseInt(m[1], 10) || 0), 0);
+      const records = Array.from<RegExpMatchArray>(xml.matchAll(/<points\b[^>]*\brecordCount="(\d+)"/gi)).reduce((a, m) => a + parseInt(m[1], 10), 0);
       const ts = (xml.match(/<dateTimeValue[^>]*>([^<]+)<\/dateTimeValue>/i) || [])[1];
       if (scans) out['Scans (data3D)'] = scans;
       if (records) out['Total point records'] = records.toLocaleString();
@@ -727,7 +509,7 @@ async function parseE57(file: File) {
   return out;
 }
 
-// ---------- IFC (STEP) / IFCZIP ----------
+// ---------- IFCZIP (IFC / STEP text in a ZIP) ----------
 function parseIfcText(text: string) {
   const out: Row = { 'Format': 'IFC (Industry Foundation Classes)' };
   const schema = (text.match(/FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'/i) || [])[1];
@@ -748,13 +530,6 @@ function parseIfcText(text: string) {
   out['IfcBuildingStorey'] = count('IFCBUILDINGSTOREY');
   return out;
 }
-async function parseIfc(file: File) {
-  const text = await headText(file, Math.min(file.size, SAMPLE));
-  if (!/ISO-10303-21|FILE_SCHEMA/i.test(text)) return null;
-  const out = parseIfcText(text);
-  if (file.size > SAMPLE) out['Note'] = 'entity counts from first 2 MB';
-  return out;
-}
 async function parseIfcZip(file: File) {
   let zip; try { zip = await openZip(file); } catch (_) { return null; }
   const name = zip.names().find((n) => /\.ifc$/i.test(n));
@@ -770,7 +545,7 @@ async function parseIfcZip(file: File) {
 // ---------- VRM (glTF + VRM extension) ----------
 async function parseVrm(file: File) {
   // VRM is a GLB; the JSON chunk holds the VRM extension.
-  const b = await head(file, Math.min(file.size, 4 * 1024 * 1024));
+  const b = await readSlice(file, 0, 4 * 1024 * 1024);
   if (ascii(b, 0, 4) !== 'glTF') return null;
   const r = new Reader(b, true); r.seek(12);
   let json = null;
@@ -797,9 +572,9 @@ async function parseVrm(file: File) {
     const license = meta.licenseName || meta.licenseUrl || meta.commercialUssageName || meta.avatarPermission; if (license) out['License'] = String(license);
     out['VRM spec'] = j.extensions && j.extensions.VRMC_vrm ? '1.0' : '0.x';
   }
-  const humanoid = ext && (ext.humanoid || (ext.humanBones && ext));
-  if (ext && ext.humanoid && Array.isArray(ext.humanoid.humanBones)) out['Humanoid bones'] = ext.humanoid.humanBones.length;
-  else if (ext && ext.humanBones) out['Humanoid bones'] = Array.isArray(ext.humanBones) ? ext.humanBones.length : Object.keys(ext.humanBones).length;
+  // VRM 0.x lists the bones in an array, 1.0 in an object keyed by bone name.
+  const hb = ext && ext.humanoid && ext.humanoid.humanBones;
+  if (hb) out['Humanoid bones'] = Object.keys(hb).length;
   const bs = ext && (ext.blendShapeMaster || ext.expressions || ext.blendShape);
   if (bs && bs.blendShapeGroups) out['Blendshapes'] = bs.blendShapeGroups.length;
   else if (bs && bs.preset) out['Blendshapes'] = Object.keys(bs.preset).length;
@@ -811,7 +586,7 @@ async function parseVrm(file: File) {
 
 // ---------- JT (Jupiter Tessellation) ----------
 async function parseJt(file: File) {
-  const b = await head(file, 80);
+  const b = await readSlice(file, 0, 80);
   // Version header is an 80-byte ASCII string starting with "Version"
   const hdr = latin1(b.subarray(0, 80));
   if (!/^Version\s/i.test(hdr)) return null;
@@ -848,7 +623,7 @@ async function parseJt(file: File) {
 // Siemens NX also uses .prt but is not "#UGC" - return null and let the
 // generic OLE/magic handling take it.
 async function parseCreo(file: File) {
-  const text = await headText(file, 16384);
+  const text = await readText(file, 16384);
   const m = text.match(/^#UGC:\d+\s+(\w+)/);
   if (!m) return null;
   const out: Row = { 'Format': 'PTC Creo / Pro/ENGINEER model', 'Model type': m[1][0] + m[1].slice(1).toLowerCase() };
@@ -869,7 +644,7 @@ async function parseCreo(file: File) {
     out._sections = [{ title: 'Sections (' + toc.length + ')', node: preBlock(toc.map(t => t[1].padEnd(w + 2) + fmtBytes(parseInt(t[3], 16))).join('\n')) }];
   }
   // The unit system is spelled out as text inside the binary sections.
-  const body = latin1(await head(file, SCAN_SMALL));
+  const body = latin1(await readSlice(file, 0, SCAN_SMALL));
   const units = body.match(/\b([A-Za-z]+ [A-Za-z]+ Second) \((\w+)\)/);
   if (units) out['Units'] = units[1] + ' (' + units[2] + ')';
   out['Note'] = 'Header and section table only - the geometry is stored in PTC\'s undocumented binary format. Export STEP from Creo to view the model.';
@@ -879,11 +654,8 @@ async function parseCreo(file: File) {
 // ---------- Gaussian splats: .splat / .spz ----------
 async function parseSplat(file: File) {
   // Antimatter15 .splat: packed 32-byte records (pos f32x3, scale f32x3, rgba u8x4, rot u8x4)
-  if (file.size < 32 || file.size % 32 !== 0) {
-    // still report if close - but require exact multiple to identify
-    if (file.size % 32 !== 0) return { 'Format': 'Gaussian splat (.splat)', 'Note': 'size not a multiple of 32 - non-standard layout', 'File size': fmtBytes(file.size) };
-  }
-  const count = Math.floor(file.size / 32);
+  if (file.size % 32 !== 0) return { 'Format': 'Gaussian splat (.splat)', 'Note': 'size not a multiple of 32 - non-standard layout', 'File size': fmtBytes(file.size) };
+  const count = file.size / 32;
   const out: Record<string, string> = {
     'Format': 'Gaussian splat (.splat)',
     'Splats': count.toLocaleString(),
@@ -906,7 +678,7 @@ async function parseSplat(file: File) {
   return out;
 }
 async function parseSpz(file: File) {
-  const raw = await head(file, 64);
+  const raw = await readSlice(file, 0, 64);
   let b = raw;
   // SPZ payload is gzip-compressed.
   // Only the 16-byte header is needed: stream-inflate the prefix, never the file.
@@ -914,13 +686,9 @@ async function parseSpz(file: File) {
     const inf = await gunzip(file, 64, { partial: true });
     if (inf) b = inf;
   }
-  // header: magic u32 (0x5053474E 'NGSP'), version u32, numPoints u32, shDegree u8, ...
+  // header: magic 'NGSP', version u32, numPoints u32, shDegree u8, ...
   const r = new Reader(b, true);
-  const magic = r.u32();
-  if (magic !== 0x5053474e) {
-    // try big-endian / ascii fallback
-    if (ascii(b, 0, 4) !== 'NGSP') return null;
-  }
+  if (r.ascii(4) !== 'NGSP') return null;
   const version = r.u32();
   const numPoints = r.u32();
   const shDegree = r.u8();
@@ -941,7 +709,7 @@ async function parseSpz(file: File) {
 async function parseDraco(file: File) {
   // Header: 'DRACO' magic, major u8, minor u8, encoderType u8, encoderMethod u8,
   //         flags u16 (all big-endian).
-  const b = await head(file, 16);
+  const b = await readSlice(file, 0, 16);
   if (ascii(b, 0, 5) !== 'DRACO') return null;
   const r = new Reader(b, false); r.seek(5);
   const major = r.u8(), minor = r.u8();
@@ -952,7 +720,7 @@ async function parseDraco(file: File) {
     'Draco version': major + '.' + minor,
   };
   out['Geometry type'] = encoderType === 0 ? 'point cloud' : encoderType === 1 ? 'triangular mesh' : 'type ' + encoderType;
-  if (encoderType === 1) out['Method'] = encoderMethod === 0 ? 'edgebreaker' : encoderMethod === 1 ? 'sequential' : 'method ' + encoderMethod;
+  if (encoderType === 1) out['Method'] = encoderMethod === 0 ? 'sequential' : encoderMethod === 1 ? 'edgebreaker' : 'method ' + encoderMethod;
   out['File size'] = fmtBytes(file.size);
   out['Note'] = 'Google Draco geometry compression (glTF / web). Full attribute decode needs the Draco library.';
   return out;
@@ -960,7 +728,7 @@ async function parseDraco(file: File) {
 
 // ---------- DirectX model (.x - text 'xof ' or binary) ----------
 async function parseDirectX(file: File) {
-  const b = await head(file, Math.min(file.size, SAMPLE));
+  const b = await readSlice(file, 0, SAMPLE);
   if (ascii(b, 0, 4) !== 'xof ') return null;
   // 16-byte header: 'xof ', 4-byte version (e.g. '0303'), 4-byte format
   // ('txt ', 'bin ', 'tzip', 'bzip'), 4-byte float size ('0032'/'0064').
@@ -993,7 +761,7 @@ async function parseQb(file: File) {
   // Header: version u32 (e.g. 0x01010000), colorFormat u32, zAxisOrientation u32,
   //         compressed u32, visibilityMaskEncoded u32, numMatrices u32. Then per
   //         matrix: nameLen u8, name, sizeX/Y/Z u32, posX/Y/Z i32, voxel data.
-  const b = await head(file, Math.min(file.size, 256 * 1024));
+  const b = await readSlice(file, 0, 256 * 1024);
   const r = new Reader(b, true);
   const verBytes = b.subarray(0, 4);
   const version = verBytes[0] + '.' + verBytes[1] + '.' + verBytes[2] + '.' + verBytes[3];
@@ -1019,7 +787,7 @@ async function parseQb(file: File) {
     for (let i = 0; i < numMatrices && r.remaining() > 16; i++) {
       const nameLen = r.u8();
       if (nameLen > r.remaining()) break;
-      const name = r.ascii(nameLen).replace(/[^\x20-\x7e]/g, '');
+      const name = r.ascii(nameLen);
       const sx = r.u32(), sy = r.u32(), sz = r.u32();
       r.skip(12); // posX/Y/Z (i32 each)
       names.push(name + ' (' + sx + 'x' + sy + 'x' + sz + ')');
@@ -1040,7 +808,7 @@ async function parseKsplat(file: File) {
   // GaussianSplats3D / SuperSplat .ksplat: 4096-byte header. Common layout has a
   // version major/minor near the start and a max-section-count; section headers
   // follow. Layout has changed across versions, so we identify + read conservatively.
-  const b = await head(file, Math.min(file.size, 8192));
+  const b = await readSlice(file, 0, 8192);
   const r = new Reader(b, true);
   const versionMajor = r.u8();
   const versionMinor = r.u8();
@@ -1059,14 +827,13 @@ async function parseKsplat(file: File) {
 async function parseU3d(file: File) {
   // First block is the File Header block: blockType u32 = 0x00443355, then dataSize
   // u32, metaDataSize u32, then version i16 (major), i16 (minor), profile u32.
-  const b = await head(file, 64);
+  const b = await readSlice(file, 0, 64);
   const r = new Reader(b, true);
   const blockType = r.u32();
   if (blockType !== 0x00443355) return null; // 'U3D\0' file-header marker
   const dataSize = r.u32();
   r.u32(); // metaDataSize
-  const verMajor = r.i16 ? r.i16() : r.u16();
-  const verMinor = r.i16 ? r.i16() : r.u16();
+  const verMajor = r.i16(), verMinor = r.i16();
   const profile = r.u32();
   const profiles = [];                 // ECMA-363 9.4.1.3: 0 = base profile
   if (profile & 0x2) profiles.push('extensible');
@@ -1086,10 +853,9 @@ async function parseU3d(file: File) {
 async function parse3dxml(file: File) {
   let zip; try { zip = await openZip(file); } catch (_) { return null; }
   const names = zip.names();
-  const rootName = names.find((n) => /\.3dxml$/i.test(n)) || names.find((n) => /^[^/]+\.3dxml$/i.test(n));
-  // The manifest names the root; fall back to a 3dxml member or Manifest.
+  // The root document, or the manifest when there is none.
   let xml = null, used = null;
-  for (const cand of [rootName, names.find((n) => /Manifest\.xml$/i.test(n)), names.find((n) => /\.3dxml$/i.test(n))]) {
+  for (const cand of [names.find((n) => /\.3dxml$/i.test(n)), names.find((n) => /Manifest\.xml$/i.test(n))]) {
     if (!cand) continue;
     try { const t = await zip.text(cand); if (t && /<\w/.test(t)) { xml = t; used = cand; break; } } catch (_) {}
   }
@@ -1115,7 +881,7 @@ async function parse3dxml(file: File) {
 
 // ---------- Wings3D (.wings - Erlang term binary, gzipped) ----------
 async function parseWings(file: File) {
-  const raw = await head(file, Math.min(file.size, 1024 * 1024));
+  const raw = await readSlice(file, 0, 1024 * 1024);
   // File starts with the ASCII tag '#!WINGS-1.0\r\n' then a gzip stream of an
   // Erlang external term (which itself begins with 0x83).
   const tag = latin1(raw.subarray(0, 16));
@@ -1213,45 +979,26 @@ async function parseVsd(file: File) {
 // ---------- Autodesk Navisworks (.nwd/.nwf/.nwc) ----------
 const NW_KIND: Record<string, string> = { nwd: 'published model', nwf: 'aggregated file set', nwc: 'cache file' };
 async function parseNavisworks(file: File, ext: string) {
-  const b = await head(file, 256);
+  const b = await readSlice(file, 0, 256);
   const text = latin1(b);
-  // Navisworks files open with an XML-ish header line naming the product/version.
-  const isNw = /Navisworks|LcOp|\bRoamer\b/i.test(text) || /^<\?xml/.test(text) && /nwd|nwc|nwf/i.test(text);
-  const out: Row = {
-    'Format': 'Autodesk Navisworks (' + (NW_KIND[ext] || ext) + ')',
-  };
+  const out: Row = { 'Format': 'Autodesk Navisworks (' + NW_KIND[ext] + ')' };
   const verM = text.match(/Navisworks[^0-9]*([0-9]{1,4}(?:\.[0-9]+)?)/i);
   if (verM) out['Navisworks version'] = verM[1];
-  if (!isNw && !verM) {
-    out['Note'] = 'Autodesk Navisworks ' + (NW_KIND[ext] || '') + ' - proprietary binary, identification only.';
-  } else {
-    out['Note'] = 'Autodesk Navisworks ' + (NW_KIND[ext] || '') + '. Proprietary container - identification only.';
-  }
+  out['Note'] = 'Proprietary container - identification only.';
   return out;
 }
 
 // ---------- CATIA V4 (.model/.exp/.dlv/.session) ----------
 async function parseCatiaV4(file: File, ext: string) {
-  const b = await head(file, 512);
+  const b = await readSlice(file, 0, 512);
   const text = latin1(b);
   // CATIA V4 files carry a 'CATIA' / 'V4' signature in the leading record.
-  if (!/CATIA/i.test(text)) {
-    // Some .model files lead with a numeric record header; still identify by ext.
-    return {
-      'Format': 'CATIA V4 ' + ext.toUpperCase(),
-      'Note': 'Dassault CATIA V4 legacy geometry - proprietary binary, identification only.',
-    };
-  }
+  if (!/CATIA/i.test(text)) return null;
   const out: Row = { 'Format': 'CATIA V4 ' + ext.toUpperCase() };
   const verM = text.match(/V4[^0-9]*([0-9]+(?:\.[0-9]+)?)/i) || text.match(/RELEASE[^0-9]*([0-9.]+)/i);
   if (verM) out['Version'] = verM[1];
   out['Note'] = 'Dassault CATIA V4 legacy geometry - identification only.';
   return out;
-}
-
-// ---------- proprietary scanner point clouds (.cl3/.clr/.tzf) ----------
-function scanner(name: string, vendor: string) {
-  return () => ({ 'Format': name, 'Note': vendor + ' - proprietary scan binary, identification only.' });
 }
 
 // ---------- Raise3D ideaMaker (.idea project / exported profile) ----------
@@ -1286,11 +1033,8 @@ function parseIdeaMaker(c: ParseCtx) {
 }
 
 // ---------- identification-only (rare AND hard) ----------
-function ident(name: string, note: string) {
-  return () => ({ 'Format': name, 'Note': note });
-}
 async function parseAbc(file: File) {
-  const b = await head(file, 16);
+  const b = await readSlice(file, 0, 16);
   // Ogawa: 'Ogawa' magic; HDF5: \x89HDF
   let variant = 'unknown';
   if (ascii(b, 0, 5) === 'Ogawa') variant = 'Ogawa';
@@ -1301,9 +1045,8 @@ async function parseAbc(file: File) {
     'Note': 'Animated 3D cache (Maya/Houdini). Full hierarchy decode needs the Alembic library.',
   };
 }
-async function parseVdb(file: File) {
-  const b = await head(file, 16);
-  // OpenVDB magic: 0x56 0x44 0x42 0x00 ... (or starts with 0x20 0x42 0x44 0x56 LE)
+function parseVdb(b: Uint8Array) {
+  if (ascii(b, 0, 4) !== ' BDV') return null;   // 'VDB ' as a little-endian integer
   return {
     'Format': 'OpenVDB',
     'Note': 'Sparse volumetric grids (Houdini/Blender). Grid metadata decode needs the OpenVDB library.',
@@ -1316,7 +1059,7 @@ async function parseVdb(file: File) {
 // this is header identification only.
 const ARCHICAD_KIND: Record<string, string> = { pln: 'solo project', pla: 'archive project' };
 async function parseArchicad(file: File, ext: string) {
-  const b = await head(file, 4096);
+  const b = await readSlice(file, 0, 4096);
   if (b.length < 8) return null;
   const NEW = [0x52, 0x4F, 0x46, 0x20, 0x46, 0x44, 0x42, 0x20]; // "ROF FDB "
   const isNew = NEW.every((c, i) => b[i] === c);
@@ -1334,16 +1077,9 @@ async function parseArchicad(file: File, ext: string) {
 
 // ---------- dispatch ----------
 export const PARSERS: Record<string, ParseFn> = {
-  // meshes / scenes (already in FORMATS as identification - add richer parse)
-  obj:   (c) => parseObj(c.file),
-  ply:   (c) => parsePly(c.file),
-  gltf:  (c) => parseGltf(c.file),
-  '3mf': (c) => parse3mf(c.file),
-  amf:   (c) => parseAmf(c.file),
   idea:  (c) => parseIdeaMaker(c),
 
-  // new mesh / scene formats
-  off:   (c) => parseOff(c.file),
+  // mesh / scene formats
   vox:   (c) => parseVox(c.file),
   dae:   (c) => parseDae(c.file),
   zae:   (c) => parseZae(c.file),
@@ -1356,9 +1092,9 @@ export const PARSERS: Record<string, ParseFn> = {
   lws:   (c) => parseLwo(c.file, c.ext),
   drawio: (c) => parseDrawio(c.file),
   dio:   (c) => parseDrawio(c.file),
-  md2:   (c) => parseQuakeModel(c.file, c.ext),
-  md3:   (c) => parseQuakeModel(c.file, c.ext),
-  mdl:   (c) => parseQuakeModel(c.file, c.ext),
+  md2:   (c) => parseQuakeModel(c.file),
+  md3:   (c) => parseQuakeModel(c.file),
+  mdl:   (c) => parseQuakeModel(c.file),
   vrm:   (c) => parseVrm(c.file),
   jt:    (c) => parseJt(c.file),
   prt:   (c) => parseCreo(c.file),
@@ -1373,7 +1109,6 @@ export const PARSERS: Record<string, ParseFn> = {
   e57:   (c) => parseE57(c.file),
 
   // BIM / CAD exchange
-  ifc:    (c) => parseIfc(c.file),
   ifczip: (c) => parseIfcZip(c.file),
 
   // Gaussian splats
@@ -1420,11 +1155,11 @@ export const PARSERS: Record<string, ParseFn> = {
 
   // identification-only (rare AND hard)
   abc:   (c) => parseAbc(c.file),
-  vdb:   (c) => parseVdb(c.file),
+  vdb:   (c) => parseVdb(c.head),
   prc:   ident('PRC (3D PDF)', 'Adobe/ISO 3D PDF stream. Tessellation/B-rep decode needs a dedicated PRC reader.'),
   fls:   ident('FARO scan (FLS)', 'FARO laser-scan project. Proprietary binary - identification only.'),
   fws:   ident('FARO workspace (FWS)', 'FARO scan workspace. Proprietary binary - identification only.'),
-  cl3:   scanner('FARO scan (CL3)', 'FARO Scene point cloud'),
-  clr:   scanner('FARO scan (CLR)', 'FARO Scene compressed point cloud'),
-  tzf:   scanner('Trimble scan (TZF)', 'Trimble RealWorks / scanner'),
+  cl3:   ident('FARO scan (CL3)', 'FARO Scene point cloud. Proprietary binary - identification only.'),
+  clr:   ident('FARO scan (CLR)', 'FARO Scene compressed point cloud. Proprietary binary - identification only.'),
+  tzf:   ident('Trimble scan (TZF)', 'Trimble RealWorks scan. Proprietary binary - identification only.'),
 };

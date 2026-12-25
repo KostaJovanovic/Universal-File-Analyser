@@ -42,7 +42,6 @@ export interface SanitizeReport {
   script: number; foreignObject: number; style: number; smil: number; html: number;
   handlers: number; jsLinks: number; extRefs: number; cssRefs: number;
 }
-interface CleanOpts { allowRemote: boolean; svg: boolean }
 
 /* Every id / name in sanitised content gets this prefix, and every in-document
    reference to one (href="#x", url(#x), usemap, aria-labelledby, label for=,
@@ -73,8 +72,7 @@ const DROP_ELEMENTS = new Set(['script', 'style', 'link', 'meta', 'iframe', 'fra
   'animate', 'animatemotion', 'animatetransform', 'set', 'discard']);
 const SMIL_ELEMENTS = new Set(['animate', 'animatemotion', 'animatetransform', 'set', 'discard']);
 
-// Attributes that make the browser fetch something. Removed unless the caller
-// opts into remote content (no viewer does today).
+// Attributes that make the browser fetch something. Always removed.
 const NETWORK_ATTRS = new Set(['src', 'srcset', 'background', 'poster', 'lowsrc', 'dynsrc', 'ping', 'data',
   'imagesrcset', 'codebase', 'archive']);
 
@@ -109,7 +107,7 @@ const DATA_IMAGE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|svg\+xml)[;,]/i;
    Normalising the same way the browser does, then allow-listing the result, is
    what closes that hole. Allow-list, never deny-list: data:, blob:, vbscript:,
    filesystem: and friends are all script or exfiltration vectors. */
-export function urlScheme(value: string|null) {
+function urlScheme(value: string|null) {
   const cleaned = String(value == null ? '' : value).replace(/[\x00-\x20]+/g, '');
   const m = /^([a-z][a-z0-9+.-]*):/i.exec(cleaned);
   return m ? m[1].toLowerCase() : null;
@@ -117,9 +115,9 @@ export function urlScheme(value: string|null) {
 
 /* True if `value` carries a scheme that is not on the allow-list. Relative and
    anchor URLs return false (safe). */
-export function isUnsafeUrl(value: string, allowed = SAFE_SCHEMES) {
+function isUnsafeUrl(value: string) {
   const scheme = urlScheme(value);
-  return scheme != null && !allowed.test(scheme);
+  return scheme != null && !SAFE_SCHEMES.test(scheme);
 }
 
 /* A zeroed SanitizeReport, for callers that want the counts. */
@@ -179,7 +177,7 @@ function cleanStyle(elt: Element, attr: Attr, rep: SanitizeReport) {
    qualified name: in an XML-parsed document (an EPUB chapter, an SVG) the
    prefix is whatever the file declares, so `xmlns:q="...xlink"` + `q:href=
    "javascript:..."` is a real xlink:href that a test on attr.name misses. */
-function cleanAttrs(elt: Element, o: CleanOpts, rep: SanitizeReport) {
+function cleanAttrs(elt: Element, rep: SanitizeReport) {
   const local = elt.localName.toLowerCase();
   const navigableEl = local === 'a' || local === 'area';
   const isSvg = elt.namespaceURI === SVG_NS;
@@ -218,7 +216,7 @@ function cleanAttrs(elt: Element, o: CleanOpts, rep: SanitizeReport) {
         // value there is a silent call home - allowed by the scheme allow-list
         // below, but exactly what NETWORK_ATTRS exists to prevent. The URL parser
         // treats a leading backslash as a slash, hence [\/\\].
-        if (!o.allowRemote && (scheme === 'http' || scheme === 'https' || /^[\/\\]{2}/.test(flat))) {
+        if (scheme === 'http' || scheme === 'https' || /^[\/\\]{2}/.test(flat)) {
           drop(); rep.extRefs++; continue;
         }
         if (scheme === 'data' && DATA_IMAGE.test(flat)) continue;
@@ -227,10 +225,7 @@ function cleanAttrs(elt: Element, o: CleanOpts, rep: SanitizeReport) {
       continue;
     }
 
-    if (NETWORK_ATTRS.has(name)) {
-      if (!o.allowRemote || isUnsafeUrl(val)) { drop(); rep.extRefs++; }
-      continue;
-    }
+    if (NETWORK_ATTRS.has(name)) { drop(); rep.extRefs++; continue; }
 
     if (name === 'style') { cleanStyle(elt, attr, rep); continue; }
 
@@ -256,7 +251,7 @@ function cleanAttrs(elt: Element, o: CleanOpts, rep: SanitizeReport) {
 /* Walk `root` (and, with includeRoot, root itself) removing everything unsafe.
    Explicit stack, children snapshotted before descent, so removals never
    disturb the iteration and a deep document cannot overflow the call stack. */
-function cleanTree(root: Element, includeRoot: boolean, o: CleanOpts, rep: SanitizeReport) {
+function cleanTree(root: Element, includeRoot: boolean, svg: boolean, rep: SanitizeReport) {
   const stack: Node[] = includeRoot ? [root] : Array.from(root.childNodes);
   while (stack.length) {
     const node = stack.pop()!;
@@ -282,12 +277,12 @@ function cleanTree(root: Element, includeRoot: boolean, o: CleanOpts, rep: Sanit
     // An SVG preview keeps SVG elements only. An XHTML-namespace <iframe srcdoc>
     // or <p> smuggled into the SVG is HTML in the page once inserted; metadata in
     // editor namespaces (sodipodi, rdf) is merely irrelevant.
-    if (o.svg && ns !== SVG_NS) {
+    if (svg && ns !== SVG_NS) {
       if (ns === HTML_NS || ns === MATHML_NS) rep.html++;
       elt.remove();
       continue;
     }
-    cleanAttrs(elt, o, rep);
+    cleanAttrs(elt, rep);
     for (const c of Array.from(elt.childNodes)) stack.push(c);
   }
 }
@@ -302,10 +297,9 @@ function cleanTree(root: Element, includeRoot: boolean, o: CleanOpts, rep: Sanit
    for any absolutely or fixed positioned descendant, so nothing inside can be
    laid out over the rest of the site.
 
-   opts.allowRemote - keep network-loading attributes (default false).
-   opts.className   - class for the returned wrapper div. */
+   opts.className - class for the returned wrapper div. */
 export function sanitizeDoc(doc: Document, opts: any = {}) {
-  const { allowRemote = false, className = '' } = opts;
+  const { className = '' } = opts;
   const root = doc.body || doc.documentElement;
   const wrapper = document.createElement('div');
   if (className) wrapper.className = className;
@@ -316,7 +310,7 @@ export function sanitizeDoc(doc: Document, opts: any = {}) {
   // Cleaned while still inside the inert parsed document: adopting an
   // <img src onerror> into this page first would start its load (and fire the
   // handler) before any check ran.
-  cleanTree(root, false, { allowRemote: !!allowRemote, svg: false }, emptySanitizeReport());
+  cleanTree(root, false, false, emptySanitizeReport());
 
   for (const child of [...root.childNodes]) wrapper.appendChild(child);
   return wrapper;
@@ -366,7 +360,7 @@ export function sanitizeSvgDoc(doc: Document, report?: SanitizeReport): SVGSVGEl
   // Clone inside the (inert) parsed document, clean the clone, THEN import it.
   const work = src.cloneNode(true) as Element;
   inlineSvgStyles(work);
-  cleanTree(work, true, { allowRemote: false, svg: true }, report || emptySanitizeReport());
+  cleanTree(work, true, true, report || emptySanitizeReport());
   return document.importNode(work, true) as unknown as SVGSVGElement;
 }
 

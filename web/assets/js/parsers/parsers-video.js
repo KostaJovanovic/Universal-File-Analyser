@@ -10,18 +10,18 @@
    Covers: streaming manifests (HLS m3u8/m3u, DASH mpd, Smooth Streaming ism/ismc,
    Adobe HDS f4m, playlists asx/wpl/xspf/pls); pro/broadcast (MXF, GXF, LXF, DV);
    ASF/RealMedia (asf, rm/rmvb); MP4-family wrappers (divx, f4v, insv/insp, lrv,
-   gifv); elementary streams (ivf, y4m, m2v/m1v/mpv, raw H.264/H.265, AV1 obu,
-   MPEG PS/TS); recordings (wtv, dvr-ms, trp/tp PVR, ogm); other containers (nut);
+   gifv); elementary streams (ivf, y4m, m2v/m1v/mpv, AV1 obu, MPEG PS/TS); recordings (wtv, dvr-ms, trp/tp PVR, ogm); other containers (nut);
    plus identification-only for the rare+hard ones (dpx, cin, dav, yuv). */
-import { row, fmtBytes, preBlock, readSlice } from '../core/util.js';
+import { fmtBytes, preBlock, readSlice, readText } from '../core/util.js';
 import { Reader, ascii, findBytes, matchMagic, latin1 } from '../core/binutil.js';
 // ---------- small helpers ----------
 // Seconds -> H:MM:SS(.mmm) string.
 function fmtDuration(sec) {
     if (!isFinite(sec) || sec < 0)
         return '-';
-    const whole = Math.floor(sec);
-    const ms = Math.round((sec - whole) * 1000);
+    const total = Math.round(sec * 1000); // round first, so 59.9996 s carries into the minute
+    const whole = Math.floor(total / 1000);
+    const ms = total % 1000;
     const h = Math.floor(whole / 3600);
     const m = Math.floor((whole % 3600) / 60);
     const s = whole % 60;
@@ -52,21 +52,14 @@ function parseXml(text) {
         return null;
     }
 }
-// Read the full file as text, capped to a sane size for text manifests.
-async function readText(file, cap = 4 * 1024 * 1024) {
-    return file.slice(0, Math.min(file.size, cap)).text();
-}
 // ============================================================================
 //  STREAMING MANIFESTS (text / XML)
 // ============================================================================
 // ---------- HLS .m3u8 / .m3u ----------
 function parseHls(text, ext) {
-    // Plain (non-HLS) M3U fallback handled by parsePlaylist; require #EXTM3U here.
-    if (!/#EXTM3U/.test(text))
+    // A plain (non-HLS) M3U has no #EXT-X- tags and goes to parsePlaylist.
+    if (!/#EXTM3U/.test(text) || !/#EXT-X-/.test(text))
         return null;
-    const isHls = /#EXT-X-/.test(text);
-    if (!isHls)
-        return null; // basic .m3u handled elsewhere
     const lines = text.split(/\r?\n/);
     const out = { 'Format': 'HLS playlist (.' + ext + ')' };
     const ver = (text.match(/#EXT-X-VERSION:(\d+)/) || [])[1];
@@ -80,7 +73,7 @@ function parseHls(text, ext) {
             const l = lines[i];
             if (l.startsWith('#EXT-X-STREAM-INF:')) {
                 const attrs = l.slice('#EXT-X-STREAM-INF:'.length);
-                const bw = (attrs.match(/BANDWIDTH=(\d+)/) || [])[1];
+                const bw = (attrs.match(/(?:^|,)\s*BANDWIDTH=(\d+)/) || [])[1];
                 const res = (attrs.match(/RESOLUTION=([0-9x]+)/) || [])[1];
                 const codecs = (attrs.match(/CODECS="([^"]*)"/) || [])[1];
                 const fr = (attrs.match(/FRAME-RATE=([\d.]+)/) || [])[1];
@@ -146,7 +139,7 @@ function parseHls(text, ext) {
         const fmt = (keyMatch[1].match(/KEYFORMAT="([^"]*)"/) || [])[1];
         out['Encryption'] = (method || 'present') + (fmt ? ' (' + fmt + ')' : '');
     }
-    else {
+    else if (!isMaster) { // a master playlist leaves the keys to its media playlists
         out['Encryption'] = 'none';
     }
     return out;
@@ -251,7 +244,6 @@ function parseSmooth(text) {
     const doc = parseXml(text);
     if (!doc)
         return null;
-    const root = doc.querySelector('SmoothStreamingMedia, smil\\:smil, smil');
     const ssm = doc.querySelector('SmoothStreamingMedia');
     if (!ssm && !/SmoothStreamingMedia|<smil/i.test(text))
         return null;
@@ -332,7 +324,7 @@ function parseF4m(text) {
         out['Stream type'] = stype.textContent.trim();
     const medias = Array.from(doc.querySelectorAll('media'));
     out['Media (bitrates)'] = medias.length;
-    const drm = doc.querySelector('drmAdditionalHeader, pv-2.0, drmMetadata');
+    const drm = doc.querySelector('drmAdditionalHeader, drmMetadata');
     out['DRM'] = drm || /flashaccess|drm/i.test(text) ? 'Adobe Access (DRM present)' : 'none';
     const lines = medias.map((m) => {
         const br = m.getAttribute('bitrate');
@@ -351,8 +343,28 @@ function parseF4m(text) {
         out._sections = [{ title: 'Media renditions', node: preBlock(lines.join('\n')) }];
     return out;
 }
-// ---------- Generic playlists .asx / .wpl / .xspf / .pls ----------
+// ---------- Generic playlists .m3u / .asx / .wpl / .xspf / .pls ----------
 function parsePlaylist(text, ext) {
+    if (ext === 'm3u' || ext === 'm3u8') {
+        // Every line that is not a comment is a track; "#EXTINF:12,Title" names the next one.
+        const tracks = [];
+        let title = '';
+        for (const raw of text.split(/\r?\n/)) {
+            const l = raw.trim();
+            const info = l.match(/^#EXTINF:[^,]*,(.*)$/);
+            if (info)
+                title = info[1].trim();
+            else if (l && l[0] !== '#') {
+                tracks.push((title ? title + '  ' : '') + l);
+                title = '';
+            }
+        }
+        if (!tracks.length)
+            return null;
+        const out = { 'Format': 'M3U playlist (.' + ext + ')', 'Tracks': tracks.length };
+        out._sections = [{ title: 'Tracks', node: preBlock(tracks.join('\n')) }];
+        return out;
+    }
     if (ext === 'pls') {
         if (!/\[playlist\]/i.test(text))
             return null;
@@ -429,28 +441,17 @@ function parsePlaylist(text, ext) {
 const MXF_PARTITION = [0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01];
 async function parseMxf(file) {
     const head = await readSlice(file, 0, 65536);
-    // Header partition pack key: 06 0E 2B 34 02 05 01 01 0D 01 02 01 01 ...
-    if (!matchMagic(head, MXF_PARTITION)) {
-        // Some files start with a run-in; search for the key in the first 64KB.
-        const idx = findBytes(head, new Uint8Array(MXF_PARTITION));
-        if (idx < 0)
-            return null;
-    }
-    const out = { 'Format': 'MXF (Material Exchange Format, SMPTE 377)' };
-    // The partition pack key's byte 14 (index 13) is the partition status; byte 14
-    // onward the version. Operational pattern is in byte 14 region of the key.
-    let base = matchMagic(head, MXF_PARTITION) ? 0 : findBytes(head, new Uint8Array(MXF_PARTITION));
+    // Header partition pack key, usually at 0; some files start with a run-in.
+    const base = findBytes(head, new Uint8Array(MXF_PARTITION));
     if (base < 0)
-        base = 0;
-    // Operational Pattern label is registered; surface the OP byte (index 13 of key = kind).
+        return null;
+    const out = { 'Format': 'MXF (Material Exchange Format, SMPTE 377)' };
     // Key byte 13 is the partition kind (02 = header), byte 14 its status:
     // 01 open/incomplete, 02 closed/incomplete, 03 open/complete, 04 closed/complete.
     const STATUS = { 1: 'open, incomplete', 2: 'closed, incomplete', 3: 'open, complete', 4: 'closed, complete' };
     const status = STATUS[head[base + 14]];
     out['Partition'] = status ? 'Header (' + status + ')' : 'Header partition';
-    // Operational Pattern is stored later in the header metadata; do a cheap scan
-    // for the OP UL family (06 0E 2B 34 04 01 01 ... 0D 01 02 01 ...).
-    // Decode major/minor version from partition pack body if present.
+    // The major/minor version opens the partition pack body.
     try {
         const r = new Reader(head, false);
         r.seek(base + 16); // skip 16-byte key
@@ -469,22 +470,6 @@ async function parseMxf(file) {
             out['KAG size'] = kagSize + ' bytes';
     }
     catch (_) { }
-    // Operational pattern label heuristic: OP1a is the common one.
-    const opUL = [0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01];
-    const opIdx = findBytes(head, new Uint8Array(opUL));
-    if (opIdx >= 0 && opIdx + 14 < head.length) {
-        const b13 = head[opIdx + 12], b14 = head[opIdx + 13], b15 = head[opIdx + 14];
-        if (b13 === 0x0D && b14 === 0x01 && b15 === 0x02) {
-            // some OP labels live here; keep generic
-        }
-    }
-    // Essence container labels carry the codec family - look for known ULs.
-    const codecHints = [];
-    const hex = (arr) => new Uint8Array(arr);
-    if (findBytes(head, hex([0x04, 0x01, 0x02, 0x02, 0x01])) >= 0)
-        codecHints.push('MPEG');
-    if (findBytes(head, hex([0x0A, 0x0E, 0x10, 0x00])) >= 0 || findBytes(head, hex([0x6A, 0x70, 0x65, 0x67])) >= 0)
-        codecHints.push('JPEG2000');
     // Surface any embedded company / product name (UTF-16 strings are common).
     const asciiBlob = ascii(head, 0, head.length);
     const prod = asciiBlob.match(/(Avid|Sony|Canon|Panasonic|FFmpeg|OP1a|XDCAM|ProRes|DNxHD|IMF)/i);
@@ -520,35 +505,28 @@ async function parseLxf(file) {
 // ---------- Raw DV .dv / .dif ----------
 async function parseDv(file) {
     const head = await readSlice(file, 0, 480);
-    // DIF block: section header (SCT) in top 3 bits of byte 0. Header block id is 0x1F at byte 0? Use DV header section: first block sct=0 (header).
-    // DV DIF: byte0 top 3 bits = section type; header section = 000. Validate via the DSF/APT flags in the header block.
-    if (head.length < 80)
+    // A frame is a run of 80-byte DIF blocks; the top 3 bits of a block's first byte
+    // are its section type: 0 header (always the first block), 1 subcode, 2 VAUX.
+    if (head.length < 80 || head[0] >> 5 !== 0)
         return null;
-    // Header DIF block starts the frame; byte 3 of header section holds DSF (50/60).
-    const sct = head[0] >> 5;
-    if (sct !== 0)
-        return null; // not a header section
     const out = { 'Format': 'Raw DV stream (.' + (file.name && /\.dif$/i.test(file.name) ? 'dif' : 'dv') + ')' };
     // DSF bit: byte 3 bit 7. 0 = NTSC (525/60), 1 = PAL (625/50).
     const dsf = (head[3] >> 7) & 1;
     out['Video system'] = dsf ? 'PAL (625/50)' : 'NTSC (525/60)';
     out['Resolution'] = dsf ? '720 x 576' : '720 x 480';
     out['Frame rate'] = dsf ? '25 fps' : '29.97 fps';
-    // VAUX recording date/time lives in subcode/VAUX DIF blocks; do a light scan
-    // of the first frame for the VAUX "recording date" pack (0x62) and time (0x63).
-    try {
-        const blob = head;
-        // VAUX source control pack 0x61 carries aspect ratio bits.
-        for (let i = 0; i + 5 <= blob.length; i += 1) {
-            if (blob[i] === 0x61 && i + 4 < blob.length) {
-                const aspect = (blob[i + 2] >> 0) & 0x07;
-                out['Aspect ratio'] = (aspect === 0x02 || aspect === 0x07) ? '16:9' : '4:3';
-                break;
-            }
-        }
+    // A VAUX block holds 15 five-byte packs from byte 3; the source control pack
+    // (0x61) carries the display bits. Same 16:9 rule as FFmpeg's ff_dv_is_16_9().
+    const apt = head[4] & 7;
+    for (let i = 0; i + 8 <= head.length; i += 5) {
+        const block = i - i % 80;
+        if (head[block] >> 5 !== 2 || i % 80 === 75 || head[i + 3] !== 0x61)
+            continue;
+        const disp = head[i + 5] & 7, bcsys = head[i + 6] & 3;
+        const wide = disp === 2 ? apt !== 0 || bcsys !== 1 : disp === 7 && apt === 0;
+        out['Aspect ratio'] = wide ? '16:9' : '4:3';
+        break;
     }
-    catch (_) { }
-    out['Audio'] = dsf ? '2ch 48kHz (typical PAL DV)' : '2ch 48kHz (typical NTSC DV)';
     out['Note'] = 'DV25 DIF-block stream; per-frame timecode in subcode blocks.';
     return out;
 }
@@ -571,7 +549,6 @@ async function parseAsf(file, ext) {
     const headerSize = Number(r.u64());
     const numObjects = r.u32();
     r.skip(2);
-    const isWmv = ext === 'wmv' || ext === 'wma' || ext === 'dvr-ms';
     const out = { 'Format': ext === 'dvr-ms' ? 'Microsoft Recorded TV (.dvr-ms, ASF)' : 'ASF (Advanced Systems Format)' };
     out['Header objects'] = numObjects;
     // File properties object.
@@ -582,10 +559,9 @@ async function parseAsf(file, ext) {
         fr.skip(16 + 8 + 8); // FileID, FileSize, CreationDate
         const dataPackets = Number(fr.u64());
         const playDur = Number(fr.u64()); // 100-ns units
-        const sendDur = Number(fr.u64());
+        fr.skip(8); // send duration
         const preroll = Number(fr.u64()); // ms
-        fr.skip(4); // flags
-        const minPkt = fr.u32(), maxPkt = fr.u32();
+        fr.skip(4 + 4 + 4); // flags, min and max packet size
         const maxBitrate = fr.u32();
         const seconds = playDur / 1e7 - preroll / 1000;
         if (seconds > 0)
@@ -603,8 +579,6 @@ async function parseAsf(file, ext) {
         if (objSize <= 0 || objSize > headerSize)
             break;
         if (matchMagic(guid, ASF_STREAM_PROPS, 0)) {
-            const sr = new Reader(head, true);
-            sr.seek(pos + 24);
             const stType = head.subarray(pos + 24, pos + 40);
             let kind = 'unknown';
             if (matchMagic(stType, ASF_VIDEO_MEDIA, 0))
@@ -663,8 +637,8 @@ async function parseReal(file) {
                 break;
             if (id === 'PROP') {
                 const pr = new Reader(head, false);
-                pr.seek(pos + 10);
-                const maxBitrate = pr.u32(), avgBitrate = pr.u32();
+                pr.seek(pos + 14); // past the max bitrate
+                const avgBitrate = pr.u32();
                 pr.skip(8); // max/avg packet size
                 const numPackets = pr.u32();
                 const duration = pr.u32(); // ms
@@ -677,10 +651,7 @@ async function parseReal(file) {
             }
             else if (id === 'MDPR') {
                 // Media properties: stream name, mime type, type-specific data with FourCC.
-                const mr = new Reader(head, false);
-                mr.seek(pos + 10);
-                mr.skip(4 * 5 + 2); // maxBitrate, avgBitrate, maxPktSize, avgPktSize, startTime... + preroll/duration vary
-                // simpler: scan the chunk body for a known FourCC.
+                // The fields vary, so scan the chunk body for a known FourCC.
                 const body = head.subarray(pos, Math.min(pos + size, head.length));
                 const bs = ascii(body, 0, body.length);
                 let codec = null;
@@ -724,8 +695,8 @@ async function parseReal(file) {
 // ============================================================================
 //  MP4-FAMILY WRAPPERS
 // ============================================================================
-// Walk top-level MP4/ISOBMFF boxes from a head buffer; returns map of box->offset
-// and basic ftyp info. Also descends into moov/trak/mdia to pull resolution/codec.
+// Walk the top-level MP4/ISOBMFF boxes of a head buffer: the list of boxes with
+// their offsets and sizes, and the ftyp brand.
 function readMp4Boxes(buf) {
     const r = new Reader(buf, false); // boxes are big-endian
     const top = [];
@@ -746,8 +717,6 @@ function readMp4Boxes(buf) {
         if (type === 'ftyp')
             ftyp = ascii(buf, start + 8, Math.min(size - 8, 4));
         top.push({ type, start, size });
-        if (size <= 0)
-            break;
         r.seek(start + size);
         if (top.length > 64)
             break;
@@ -756,7 +725,7 @@ function readMp4Boxes(buf) {
 }
 // Pull video track resolution / codec from a moov box (best effort, head only).
 function mp4TrackInfo(buf, moovStart, moovSize) {
-    const info = { codecs: [], width: 0, height: 0, durationSec: 0, timescale: 0, fps: 0 };
+    const info = { codecs: [], width: 0, height: 0, durationSec: 0, timescale: 0 };
     const end = Math.min(moovStart + moovSize, buf.length);
     // mvhd for overall timescale/duration.
     const mvhd = findBoxIn(buf, moovStart, end, 'mvhd');
@@ -893,62 +862,32 @@ async function parseDivx(file) {
 }
 // ---------- Insta360 .insv / .insp ----------
 async function parseInsta360(file, ext) {
-    const isPhoto = ext === 'insp';
-    if (isPhoto) {
+    if (ext === 'insp') {
         const head = await readSlice(file, 0, 8);
         // .insp is JPEG + trailer.
-        if (!(head[0] === 0xFF && head[1] === 0xD8)) {
-            // Some insp are PNG/other; still flag as Insta360.
-        }
         const out = { 'Format': 'Insta360 photo (.insp)', 'Base image': head[0] === 0xFF && head[1] === 0xD8 ? 'JPEG' : 'image' };
         out['360 content'] = 'yes (dual-fisheye / equirectangular)';
-        const tail = await readTrailerString(file);
-        if (tail.model)
-            out['Camera model'] = tail.model;
+        const model = await insta360Model(file);
+        if (model)
+            out['Camera model'] = model;
         out['Note'] = 'JPEG with an Insta360 trailer (model, dual-lens calibration, gyro/IMU).';
         return out;
     }
-    const buf = await readSlice(file, 0, Math.min(file.size, 1 << 20));
-    const { top, ftyp } = readMp4Boxes(buf);
-    if (!top.some((b) => b.type === 'ftyp'))
+    const out = await parseMp4Wrapper(file, 'Insta360 video (.insv, MP4)');
+    if (!out)
         return null;
-    const out = { 'Format': 'Insta360 video (.insv, MP4)' };
-    if (ftyp)
-        out['Brand'] = ftyp;
-    const moov = top.find((b) => b.type === 'moov');
-    if (moov) {
-        const info = mp4TrackInfo(buf, moov.start, moov.size);
-        if (info.width && info.height)
-            out['Resolution'] = info.width + ' x ' + info.height;
-        if (info.durationSec)
-            out['Duration'] = fmtDuration(info.durationSec);
-        if (info.codecs.length)
-            out['Codecs'] = Array.from(new Set(info.codecs)).join(', ');
-    }
     out['360 content'] = 'yes (dual-lens panoramic)';
-    const tail = await readTrailerString(file);
-    if (tail.model)
-        out['Camera model'] = tail.model;
+    const model = await insta360Model(file);
+    if (model)
+        out['Camera model'] = model;
     out['Note'] = 'MP4 with an Insta360 trailer carrying model/gyro/IMU metadata.';
     return out;
 }
-// Read the file tail and look for an Insta360 magic + model string.
-async function readTrailerString(file) {
-    const res = {};
-    try {
-        const tail = await readSlice(file, Math.max(0, file.size - 64), 64);
-        const s = ascii(tail, 0, tail.length);
-        // Insta360 trailer signature "8db42d694ccc418790edff439fe026bf".
-        if (/8db42d69|4ccc4187/i.test(s))
-            res.signature = true;
-        const probe = await readSlice(file, Math.max(0, file.size - 4096), 4096);
-        const txt = ascii(probe, 0, probe.length);
-        const m = txt.match(/Insta360 ?(ONE [A-Z0-9]+|X\d?|GO ?\d?|RS|Pro ?\d?)/i);
-        if (m)
-            res.model = 'Insta360 ' + m[1];
-    }
-    catch (_) { }
-    return res;
+// The camera model named in the trailer at the end of the file, or null.
+async function insta360Model(file) {
+    const txt = ascii(await readSlice(file, Math.max(0, file.size - 4096), 4096));
+    const m = txt.match(/Insta360 ?(ONE [A-Z0-9]+|X\d?|GO ?\d?|RS|Pro ?\d?)/i);
+    return m ? 'Insta360 ' + m[1] : null;
 }
 // ============================================================================
 //  ELEMENTARY / RAW STREAMS
@@ -961,7 +900,6 @@ async function parseIvf(file) {
     const r = new Reader(head, true);
     r.seek(4);
     const version = r.u16();
-    const hdrLen = r.u16();
     const fourcc = ascii(head, 8, 4);
     const w = r.seek(12).u16(), h = r.u16();
     const rateNum = r.u32(), rateDen = r.u32();
@@ -1046,7 +984,7 @@ async function parseMpegVideo(file, ext) {
     out['Profile'] = findBytes(head, new Uint8Array([0x00, 0x00, 0x01, 0xB5]), idx) >= 0 ? 'MPEG-2 (has sequence extension)' : 'MPEG-1';
     return out;
 }
-// ---------- Exp-Golomb reader (for H.264/H.265 SPS) ----------
+// ---------- bit reader (for the AV1 sequence header) ----------
 class BitReader {
     b;
     pos;
@@ -1054,194 +992,10 @@ class BitReader {
     bit() { const byte = this.b[this.pos >> 3]; const off = 7 - (this.pos & 7); this.pos++; return (byte >> off) & 1; }
     bits(n) { let v = 0; for (let i = 0; i < n; i++)
         v = (v << 1) | this.bit(); return v >>> 0; }
-    ue() { let zeros = 0; while (this.pos < this.b.length * 8 && this.bit() === 0)
-        zeros++; let v = 0; for (let i = 0; i < zeros; i++)
-        v = (v << 1) | this.bit(); return v + (1 << zeros) - 1; }
-    se() { const k = this.ue(); return (k & 1) ? (k + 1) >> 1 : -(k >> 1); }
-}
-// Strip emulation prevention bytes (00 00 03 -> 00 00) from a NAL RBSP.
-function stripEpb(bytes) {
-    const out = [];
-    let zeros = 0;
-    for (let i = 0; i < bytes.length; i++) {
-        if (zeros >= 2 && bytes[i] === 0x03) {
-            zeros = 0;
-            continue;
-        }
-        out.push(bytes[i]);
-        if (bytes[i] === 0)
-            zeros++;
-        else
-            zeros = 0;
-    }
-    return new Uint8Array(out);
-}
-// Find Annex-B NAL units; returns array of {type, start, end} (start at NAL header byte).
-function findNals(buf, hevc) {
-    const nals = [];
-    for (let i = 0; i + 3 < buf.length; i++) {
-        const sc3 = buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 1;
-        const sc4 = buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 0 && buf[i + 3] === 1;
-        if (sc3 || sc4) {
-            const nalStart = i + (sc4 ? 4 : 3);
-            const type = hevc ? (buf[nalStart] >> 1) & 0x3f : buf[nalStart] & 0x1f;
-            nals.push({ type, start: nalStart });
-            i = nalStart;
-            if (nals.length > 64)
-                break;
-        }
-    }
-    // compute ends
-    for (let k = 0; k < nals.length; k++)
-        nals[k].end = k + 1 < nals.length ? nals[k + 1].start - 3 : buf.length;
-    return nals;
-}
-const H264_PROFILES = { 66: 'Baseline', 77: 'Main', 88: 'Extended', 100: 'High', 110: 'High 10', 122: 'High 4:2:2', 244: 'High 4:4:4' };
-async function parseH264(file) {
-    const buf = await readSlice(file, 0, 65536);
-    const nals = findNals(buf, false);
-    const sps = nals.find((n) => n.type === 7);
-    if (!sps)
-        return null;
-    const rbsp = stripEpb(buf.subarray(sps.start + 1, Math.min(sps.end, sps.start + 200)));
-    const br = new BitReader(rbsp);
-    const profileIdc = br.bits(8);
-    br.bits(8); // constraint flags + reserved
-    const levelIdc = br.bits(8);
-    br.ue(); // sps id
-    let chroma = 1, separatePlanes = 0;
-    if ([100, 110, 122, 244, 44, 83, 86, 118, 128].includes(profileIdc)) {
-        chroma = br.ue();
-        if (chroma === 3)
-            separatePlanes = br.bit();
-        br.ue();
-        br.ue();
-        br.bit();
-        if (br.bit()) { // seq_scaling_matrix_present_flag
-            for (let i = 0; i < (chroma !== 3 ? 8 : 12); i++) {
-                if (!br.bit())
-                    continue; // seq_scaling_list_present_flag[i]
-                // scaling_list(): delta-coded entries until nextScale hits 0.
-                let last = 8, next = 8;
-                for (let j = 0; j < (i < 6 ? 16 : 64); j++) {
-                    if (next !== 0)
-                        next = (last + br.se() + 256) % 256;
-                    last = next === 0 ? last : next;
-                }
-            }
-        }
-    }
-    br.ue(); // log2_max_frame_num
-    const pocType = br.ue();
-    if (pocType === 0)
-        br.ue();
-    else if (pocType === 1) {
-        br.bit();
-        br.se();
-        br.se();
-        const n = br.ue();
-        if (n > 256)
-            return null; // the spec allows 255; a forged ~2^31 would spin here for minutes (video-bitstream.ts has the same guard)
-        for (let i = 0; i < n; i++)
-            br.se();
-    }
-    br.ue(); // max_num_ref_frames
-    br.bit(); // gaps_in_frame_num
-    const wMbs = br.ue() + 1;
-    const hMapUnits = br.ue() + 1;
-    const frameMbsOnly = br.bit();
-    if (!frameMbsOnly)
-        br.bit();
-    br.bit(); // direct_8x8
-    let cropL = 0, cropR = 0, cropT = 0, cropB = 0;
-    if (br.bit()) {
-        cropL = br.ue();
-        cropR = br.ue();
-        cropT = br.ue();
-        cropB = br.ue();
-    }
-    // Crop offsets are in chroma-sample units (1 for monochrome / separate planes),
-    // doubled vertically for interlaced (field) coding.
-    const arrayType = separatePlanes ? 0 : chroma;
-    const cropUnitX = arrayType === 0 || arrayType === 3 ? 1 : 2;
-    const cropUnitY = (arrayType === 1 ? 2 : 1) * (2 - frameMbsOnly);
-    const width = wMbs * 16 - (cropL + cropR) * cropUnitX;
-    const height = (2 - frameMbsOnly) * hMapUnits * 16 - (cropT + cropB) * cropUnitY;
-    const chromaNames = ['monochrome', '4:2:0', '4:2:2', '4:4:4'];
-    return {
-        'Format': 'Raw H.264 / AVC stream (Annex B)',
-        'Profile': H264_PROFILES[profileIdc] || ('profile ' + profileIdc),
-        'Level': (levelIdc / 10).toFixed(1),
-        'Resolution': width + ' x ' + height,
-        'Chroma format': chromaNames[chroma] || ('idc ' + chroma),
-        'NAL units (head)': nals.length,
-    };
-}
-const H265_PROFILES = { 1: 'Main', 2: 'Main 10', 3: 'Main Still Picture', 4: 'Range Extensions' };
-async function parseH265(file) {
-    const buf = await readSlice(file, 0, 65536);
-    const nals = findNals(buf, true);
-    const sps = nals.find((n) => n.type === 33);
-    if (!sps)
-        return null;
-    const rbsp = stripEpb(buf.subarray(sps.start + 2, Math.min(sps.end, sps.start + 300)));
-    const br = new BitReader(rbsp);
-    br.bits(4); // sps_video_parameter_set_id
-    const maxSubLayersM1 = br.bits(3); // sps_max_sub_layers_minus1
-    br.bit(); // temporal_id_nesting
-    // profile_tier_level
-    br.bits(2); // general_profile_space
-    br.bit(); // general_tier_flag
-    const profileIdc = br.bits(5);
-    br.bits(32); // compatibility flags
-    br.bits(48); // constraint flags etc.
-    const levelIdc = br.bits(8);
-    // sub-layer present flags
-    const subProfile = [], subLevel = [];
-    for (let i = 0; i < maxSubLayersM1; i++) {
-        subProfile.push(br.bit());
-        subLevel.push(br.bit());
-    }
-    if (maxSubLayersM1 > 0)
-        for (let i = maxSubLayersM1; i < 8; i++)
-            br.bits(2);
-    for (let i = 0; i < maxSubLayersM1; i++) {
-        if (subProfile[i])
-            br.bits(88);
-        if (subLevel[i])
-            br.bits(8);
-    }
-    br.ue(); // sps_seq_parameter_set_id
-    const chromaIdc = br.ue();
-    if (chromaIdc === 3)
-        br.bit();
-    const width = br.ue();
-    const height = br.ue();
-    let cropL = 0, cropR = 0, cropT = 0, cropB = 0;
-    if (br.bit()) {
-        cropL = br.ue();
-        cropR = br.ue();
-        cropT = br.ue();
-        cropB = br.ue();
-    }
-    const bitDepthLuma = br.ue() + 8;
-    const chromaNames = ['monochrome', '4:2:0', '4:2:2', '4:4:4'];
-    const subW = chromaIdc === 1 || chromaIdc === 2 ? 2 : 1;
-    const subH = chromaIdc === 1 ? 2 : 1;
-    return {
-        'Format': 'Raw H.265 / HEVC stream (Annex B)',
-        'Profile': H265_PROFILES[profileIdc] || ('profile ' + profileIdc),
-        'Level': (levelIdc / 30).toFixed(1),
-        'Resolution': (width - (cropL + cropR) * subW) + ' x ' + (height - (cropT + cropB) * subH),
-        'Bit depth': bitDepthLuma + '-bit',
-        'Chroma format': chromaNames[chromaIdc] || ('idc ' + chromaIdc),
-        'NAL units (head)': nals.length,
-    };
 }
 // ---------- AV1 OBU (.obu) ----------
 async function parseObu(file) {
     const buf = await readSlice(file, 0, 4096);
-    const br = new BitReader(buf);
     // Walk OBUs until sequence header (type 1).
     let pos = 0;
     let guard = 0;
@@ -1382,7 +1136,6 @@ async function parseMpegTs(file, ext) {
     out['Packet size'] = pktSize + (pktSize === 192 ? ' (M2TS/BDAV)' : pktSize === 204 ? ' (with FEC)' : '');
     // Collect PMT PIDs from PAT (PID 0), then stream types from PMTs.
     const pmtPids = new Set();
-    const programs = [];
     const streamTypes = new Set();
     let scanned = 0;
     for (let o = off; o + pktSize <= buf.length && scanned < 4000; o += pktSize, scanned++) {
@@ -1406,10 +1159,8 @@ async function parseMpegTs(file, ext) {
             while (q + 4 <= end && q + 4 <= buf.length) {
                 const prog = (buf[q] << 8) | buf[q + 1];
                 const pmtPid = ((buf[q + 2] & 0x1f) << 8) | buf[q + 3];
-                if (prog !== 0) {
+                if (prog !== 0)
                     pmtPids.add(pmtPid);
-                    programs.push(prog);
-                }
                 q += 4;
             }
         }
@@ -1428,7 +1179,8 @@ async function parseMpegTs(file, ext) {
             }
         }
     }
-    out['Programs'] = programs.length || (pmtPids.size ? pmtPids.size : 1);
+    if (pmtPids.size)
+        out['Programs'] = pmtPids.size;
     if (streamTypes.size) {
         const names = Array.from(streamTypes).map((t) => TS_STREAM_TYPES[t] || ('type 0x' + t.toString(16)));
         out['Elementary streams'] = names.join(', ');
@@ -1518,27 +1270,29 @@ async function parseOgm(file) {
         for (let i = 0; i < segCount; i++)
             pageDataLen += buf[pos + 27 + i];
         const dataStart = pos + 27 + segCount;
-        const data = buf.subarray(dataStart, dataStart + Math.min(pageDataLen, 128));
-        const tag = ascii(data, 0, 8);
-        if (/video/.test(tag) || /\x01video/.test(latin1(data))) {
-            video++;
-            const cc = ascii(data, 9, 4);
-            if (cc)
-                codecs.add(cc);
-        }
-        else if (/audio/.test(tag)) {
-            audio++;
-        }
-        else if (/text/.test(tag)) {
-            text2++;
-        }
-        else if (/vorbis/.test(latin1(data))) {
-            audio++;
-            codecs.add('Vorbis');
-        }
-        else if (/theora/.test(latin1(data))) {
-            video++;
-            codecs.add('Theora');
+        if (buf[pos + 5] & 2) { // beginning of stream; comment and setup pages name the codec again
+            const data = buf.subarray(dataStart, dataStart + Math.min(pageDataLen, 128));
+            const tag = ascii(data, 0, 8);
+            if (/video/.test(tag)) {
+                video++;
+                const cc = ascii(data, 9, 4);
+                if (cc)
+                    codecs.add(cc);
+            }
+            else if (/audio/.test(tag)) {
+                audio++;
+            }
+            else if (/text/.test(tag)) {
+                text2++;
+            }
+            else if (/vorbis/.test(latin1(data))) {
+                audio++;
+                codecs.add('Vorbis');
+            }
+            else if (/theora/.test(latin1(data))) {
+                video++;
+                codecs.add('Theora');
+            }
         }
         pos = dataStart + pageDataLen;
         pages++;
@@ -1551,16 +1305,9 @@ async function parseOgm(file) {
 }
 // ---------- NUT container (.nut) ----------
 async function parseNut(file) {
-    const head = await readSlice(file, 0, 64);
-    // Main startcode: "nut/multimedia container\0" begins with 'nut\0' style; actual
-    // NUT file startcode is 0x4E 0x4D ... The main header startcode is a 64-bit
-    // value; the file begins with "nut/multimedia container" in many muxes.
-    const s = ascii(head, 0, 24);
-    const magicMain = head[0] === 0x4E && head[1] === 0x4D; // 'NM'
-    if (!/nut\/multimedia|nut/i.test(s) && !magicMain) {
-        // FFmpeg NUT main startcode bytes: 'N','M' (0x4E4D...) is part of 7-byte code.
+    // The file opens with the text "nut/multimedia container\0".
+    if (!/nut/i.test(ascii(await readSlice(file, 0, 24))))
         return null;
-    }
     return {
         'Format': 'NUT container (.nut)',
         'Origin': 'FFmpeg / MPlayer multimedia container',
@@ -1586,7 +1333,7 @@ async function parseDpx(file) {
         const h = r.seek(776).u32();
         if (w && h && w < 100000 && h < 100000)
             out['Resolution'] = w + ' x ' + h;
-        const creator = ascii(head, 0xA0, 100).replace(/\0.*$/, '').trim();
+        const creator = new Reader(head.subarray(0xA0, 0xA0 + 100), true).cstr().trim();
         if (creator)
             out['Creator'] = creator;
     }
@@ -1605,12 +1352,9 @@ async function parseCin(file) {
     };
 }
 async function parseDav(file) {
-    const head = await readSlice(file, 0, 32);
-    // Dahua DAV often begins with "DHAV" or a proprietary marker; many are encrypted.
-    const s = ascii(head, 0, 8);
-    if (!/DHAV|DAHUA/i.test(s) && !(head[0] === 0x44 && head[1] === 0x48)) {
-        // Accept by extension dispatch even if header is opaque/encrypted.
-    }
+    // Dahua DAV often begins with "DHAV"; many are encrypted, so an unknown header
+    // is still accepted on the extension.
+    const s = ascii(await readSlice(file, 0, 8));
     return {
         'Format': 'Dahua DVR video (.dav)',
         'Header': /DHAV/.test(s) ? 'DHAV signature' : 'opaque / likely encrypted',
@@ -1627,13 +1371,9 @@ async function parseYuv(file) {
 // ============================================================================
 //  DISPATCH
 // ============================================================================
-import { safe as wrap } from './parser-util.js';
 // Text-manifest dispatch reads the file once and routes by extension.
 function textParser(fn) {
-    return wrap(async (c) => {
-        const text = await readText(c.file);
-        return fn(text, c.ext);
-    });
+    return async (c) => fn(await readText(c.file, 4 * 1024 * 1024), c.ext);
 }
 export const PARSERS = {
     // Streaming manifests
@@ -1648,50 +1388,44 @@ export const PARSERS = {
     xspf: textParser((t, e) => parsePlaylist(t, e)),
     pls: textParser((t, e) => parsePlaylist(t, e)),
     // Pro / broadcast
-    mxf: wrap((c) => parseMxf(c.file)),
-    gxf: wrap((c) => parseGxf(c.file)),
-    lxf: wrap((c) => parseLxf(c.file)),
-    dv: wrap((c) => parseDv(c.file)),
-    dif: wrap((c) => parseDv(c.file)),
+    mxf: (c) => parseMxf(c.file),
+    gxf: (c) => parseGxf(c.file),
+    lxf: (c) => parseLxf(c.file),
+    dv: (c) => parseDv(c.file),
+    dif: (c) => parseDv(c.file),
     // ASF / RealMedia
-    asf: wrap((c) => parseAsf(c.file, c.ext)),
-    'dvr-ms': wrap((c) => parseAsf(c.file, c.ext)),
-    rm: wrap((c) => parseReal(c.file)),
-    rmvb: wrap((c) => parseReal(c.file)),
+    asf: (c) => parseAsf(c.file, c.ext),
+    'dvr-ms': (c) => parseAsf(c.file, c.ext),
+    rm: (c) => parseReal(c.file),
+    rmvb: (c) => parseReal(c.file),
     // MP4-family wrappers
-    divx: wrap((c) => parseDivx(c.file)),
-    f4v: wrap((c) => parseMp4Wrapper(c.file, 'Flash MP4 Video (.f4v)', 'Adobe F4V - ISOBMFF/MP4 box structure.')),
-    insv: wrap((c) => parseInsta360(c.file, c.ext)),
-    insp: wrap((c) => parseInsta360(c.file, c.ext)),
-    lrv: wrap((c) => parseMp4Wrapper(c.file, 'Low-Res Video proxy (.lrv)', 'GoPro/DJI/Insta360 low-resolution proxy of a full-res clip.')),
-    gifv: wrap((c) => parseMp4Wrapper(c.file, 'GIFV (video GIF, .gifv)', 'Imgur-style animated clip wrapping an MP4/WebM bitstream.')),
+    divx: (c) => parseDivx(c.file),
+    f4v: (c) => parseMp4Wrapper(c.file, 'Flash MP4 Video (.f4v)', 'Adobe F4V - ISOBMFF/MP4 box structure.'),
+    insv: (c) => parseInsta360(c.file, c.ext),
+    insp: (c) => parseInsta360(c.file, c.ext),
+    lrv: (c) => parseMp4Wrapper(c.file, 'Low-Res Video proxy (.lrv)', 'GoPro/DJI/Insta360 low-resolution proxy of a full-res clip.'),
+    gifv: (c) => parseMp4Wrapper(c.file, 'GIFV (video GIF, .gifv)', 'Imgur-style animated clip wrapping an MP4/WebM bitstream.'),
     // Elementary / raw streams
-    ivf: wrap((c) => parseIvf(c.file)),
-    y4m: wrap((c) => parseY4m(c.file)),
-    m2v: wrap((c) => parseMpegVideo(c.file, c.ext)),
-    m1v: wrap((c) => parseMpegVideo(c.file, c.ext)),
-    mpv: wrap((c) => parseMpegVideo(c.file, c.ext)),
-    '264': wrap((c) => parseH264(c.file)),
-    h264: wrap((c) => parseH264(c.file)),
-    avc: wrap((c) => parseH264(c.file)),
-    '265': wrap((c) => parseH265(c.file)),
-    h265: wrap((c) => parseH265(c.file)),
-    hevc: wrap((c) => parseH265(c.file)),
-    obu: wrap((c) => parseObu(c.file)),
+    ivf: (c) => parseIvf(c.file),
+    y4m: (c) => parseY4m(c.file),
+    m2v: (c) => parseMpegVideo(c.file, c.ext),
+    m1v: (c) => parseMpegVideo(c.file, c.ext),
+    mpv: (c) => parseMpegVideo(c.file, c.ext),
+    obu: (c) => parseObu(c.file),
     // MPEG PS/TS variants & PVR recordings
-    m2p: wrap((c) => parseMpegPs(c.file, c.ext)),
-    h2v: wrap(async (c) => (await parseMpegPs(c.file, c.ext)) || parseMpegTs(c.file, c.ext)),
-    m2t: wrap((c) => parseMpegTs(c.file, c.ext)),
-    trp: wrap((c) => parseMpegTs(c.file, c.ext)),
-    tp: wrap((c) => parseMpegTs(c.file, c.ext)),
+    m2p: (c) => parseMpegPs(c.file, c.ext),
+    h2v: async (c) => (await parseMpegPs(c.file, c.ext)) || parseMpegTs(c.file, c.ext),
+    m2t: (c) => parseMpegTs(c.file, c.ext),
+    trp: (c) => parseMpegTs(c.file, c.ext),
+    tp: (c) => parseMpegTs(c.file, c.ext),
     // Recordings / other containers
-    wtv: wrap((c) => parseWtv(c.file)),
-    ogm: wrap((c) => parseOgm(c.file)),
-    nut: wrap((c) => parseNut(c.file)),
+    wtv: (c) => parseWtv(c.file),
+    ogm: (c) => parseOgm(c.file),
+    nut: (c) => parseNut(c.file),
     // Identification-only (rare AND hard)
-    dpx: wrap((c) => parseDpx(c.file)),
-    cin: wrap((c) => parseCin(c.file)),
-    dav: wrap((c) => parseDav(c.file)),
-    yuv: wrap((c) => parseYuv(c.file)),
+    dpx: (c) => parseDpx(c.file),
+    cin: (c) => parseCin(c.file),
+    dav: (c) => parseDav(c.file),
+    yuv: (c) => parseYuv(c.file),
 };
 //# sourceMappingURL=parsers-video.js.map

@@ -20,7 +20,7 @@
    (M82/M83), inch/millimetre units (G20/G21), G92 origin resets, G2/G3 arcs
    (tessellated), and ;WIDTH:/;HEIGHT: hints. Orbit / pan / zoom / spin, colour by
    height or feedrate, and a build-height scrubber. No external 3D library. */
-import { el, row, rowHelp, fmtBytes, errorCard, attachViewCube, downloadBlob, wheelZoomOn, setWheelZoomOn, paintWheelZoom } from '../core/util.js';
+import { el, row, rowHelp, fmtBytes, errorCard, attachViewCube, downloadBlob, linesPreview, wheelZoomOn, setWheelZoomOn, paintWheelZoom } from '../core/util.js';
 import { byTier, WALL_PARSE } from '../core/limits.js';
 // Rendered-segment caps, scaled to the device's RAM so arc-heavy / multi-day prints
 // (millions of tessellated segments) fill in on a capable desktop without OOM-crashing
@@ -113,6 +113,10 @@ function GrowBuf(stride) {
     };
 }
 // ---------- G-code parsing ----------
+// A bare-coordinate line holds single-letter words only and starts with an axis, a G
+// word or a CNC word (N, T, S, F, H, D, or M3-M9 for spindle, tool and coolant).
+const MODAL_LINE = /^(?:[XYZABCUVWIJKRGNTSFHD][-+]?[\d.]|M0?[3-9]\b)/;
+const NOT_MODAL = /[A-Z_]{2}|\bG(?:0?4|10|12|2[6-9]|3[04]|5[23]|65|92|\d{4})(?!\d)/;
 function parseGcode(text, opts) {
     const len = text.length;
     if (!len)
@@ -145,7 +149,7 @@ function parseGcode(text, opts) {
     // filament" can paint each move in its filament's colour. filamentColors comes from
     // the slicer config block (; filament_colour = #RRGGBB;#RRGGBB;...).
     let curFil = 0, maxFil = 0, sawTool = false;
-    // Tool-change marks for the progress slider: { at: move index, label } per change.
+    // Tool-change marks for the progress slider: one per change, `at` = move index.
     const toolMarks = [];
     const filUsed = new Set();
     let filColRaw = '', extColRaw = '';
@@ -424,15 +428,22 @@ function parseGcode(text, opts) {
                 }
             }
         }
-        line = line.replace(/\([^)]*\)/g, '').trim();
+        line = line.replace(/\([^)]*\)/g, '').trim().toUpperCase();
         if (!line)
             continue;
         // A real command ends the header and resets the trailing-comment run.
         inHeader = false;
         if (footRun.length)
             footRun = [];
+        // Compact posts write no spaces ("G0X0Y0", "T1M6"): put one between the words, so
+        // every match below sees whole words. A block-delete slash and a line number go
+        // too, so the first word is the command. A numbered T word keeps its number: it
+        // preselects a CNC tool, and must not pass for a filament change below.
+        line = line.replace(/([\d.])([A-Z])/g, '$1 $2').replace(/^\/?\s*N\d+(?![\d\s]*T)\s*/, '');
+        if (!line)
+            continue;
         const sp = line.indexOf(' ');
-        const cmd = (sp < 0 ? line : line.slice(0, sp)).toUpperCase();
+        const cmd = sp < 0 ? line : line.slice(0, sp);
         // Active filament for multicolour prints: a tool select (T0/T1/...) switches it;
         // M600 (manual colour change) advances to the next colour. Cheap first-char gate so
         // ordinary coordinate lines don't pay for it. (CNC also uses T<n> M6 - harmless here,
@@ -468,34 +479,29 @@ function parseGcode(text, opts) {
                 maxFil = curFil;
             continue;
         }
-        // Plane select can share a line with an arc - "G17 G2 X.." - so set the plane but
-        // fall through to motion handling rather than swallowing the move (Fusion/Mastercam
-        // posts combine them). Only consume the line when it carries no motion.
-        if (cmd === 'G17' || cmd === 'G18' || cmd === 'G19') {
-            plane = cmd === 'G17' ? 17 : cmd === 'G18' ? 18 : 19;
-            if (!/\bG0?[0-3]\b/i.test(line) && !(motionMode && /(^|\s)[XYZABCUVWIJKR]-?[\d.]/i.test(line)))
-                continue;
+        // Modal words count wherever they stand ("G17 G20 G90 G94", "G90 G0 X50 Y50"), and
+        // the line still goes on to motion handling. The test spares plain moves the scan.
+        if (!/^G0*[0-3]$/.test(cmd) || line.indexOf('G', 1) > 0) {
+            for (const g of line.match(/\bG\d+(?![\d.])/g) || []) {
+                if (g === 'G90')
+                    absXYZ = true;
+                else if (g === 'G91')
+                    absXYZ = false;
+                else if (g === 'G20')
+                    unit = 25.4;
+                else if (g === 'G21')
+                    unit = 1;
+                else if (g === 'G17' || g === 'G18' || g === 'G19')
+                    plane = +g.slice(1);
+            }
         }
-        switch (cmd) {
-            case 'G90':
-                absXYZ = true;
-                continue;
-            case 'G91':
-                absXYZ = false;
-                continue;
-            case 'M82':
-                absE = true;
-                continue;
-            case 'M83':
-                absE = false;
-                continue;
-            case 'G20':
-                unit = 25.4;
-                continue;
-            case 'G21':
-                unit = 1;
-                continue;
-            default: break;
+        if (cmd === 'M82') {
+            absE = true;
+            continue;
+        }
+        if (cmd === 'M83') {
+            absE = false;
+            continue;
         }
         // M104/M140 set a temperature and move on; M109/M190 *wait* for it to be reached,
         // which is a real hold - estimate (and cap) the heat-up so playback pauses for it.
@@ -601,7 +607,7 @@ function parseGcode(text, opts) {
                     d.h = +g[1];
             }
         }
-        if (cmd === 'G92') {
+        if (/\bG92\b/.test(line)) {
             const t = parseAxes(line);
             if (t.x !== null)
                 x = t.x * unit;
@@ -619,11 +625,13 @@ function parseGcode(text, opts) {
         // Motion word anywhere on the line (a CNC post can prefix it with a tool-length
         // offset / plane-select, e.g. "G43 Z.." or "G17 G2 X.."); otherwise a bare-coordinate
         // line continues the previous G0-G3 mode modally.
+        // A line whose axis words belong to another command does not move modally: jerk
+        // limits ("M205 X9"), progress ("M73 P3 R45"), homing ("G28 G91 Z0."), macros.
         let mo = null;
-        const gMove = /\bG0?([0-3])\b/i.exec(line);
+        const gMove = /\bG0*([0-3])(?![\d.])/.exec(line);
         if (gMove)
             mo = 'G' + gMove[1];
-        else if (motionMode && /(^|\s)[XYZABCUVWIJKR]-?[\d.]/i.test(line))
+        else if (motionMode && /(^|\s)[XYZABCUVWIJKR]-?[\d.]/.test(line) && MODAL_LINE.test(line) && !NOT_MODAL.test(line))
             mo = motionMode;
         if (!mo)
             continue;
@@ -794,7 +802,7 @@ function parseGcode(text, opts) {
         pauses: pause.view(), // 1 float / pause move (order==2): hold duration in seconds
         pauseCount: pause.count,
         pauseInfo, // [{ label, realSec }] per pause move, in order - for the wait label
-        toolMarks, // [{ at: move index, label }] per tool change - for the slider markers
+        toolMarks, // one per tool / filament change - for the slider markers
         segFil: segFil.view(), // 1 float / ext segment: active filament index
         filamentColors, // ['#RRGGBB', ...] one per filament slot
         multicolour, // true when the print uses more than one filament / colour
@@ -803,7 +811,9 @@ function parseGcode(text, opts) {
         bbox: { min: [minx, miny, minz], max: [maxx, maxy, maxz] },
         bed, // { x0,y0,x1,y1,w,d,h,type,poly } printable area, or null
         printerModel, // e.g. "Bambu Lab A1" (from the slicer config), or ''
-        units: unit === 1 ? 'mm' : 'in',
+        // What the file is written in. Everything parsed above is already in mm; only the
+        // tool table (cnc.tools), quoted from comments, stays in this unit.
+        fileUnits: unit === 1 ? 'mm' : 'in',
         layerCount: zs.length,
         layerZs: zs, // sorted unique layer heights - drives the live "Layer x / y" readout
         layerHeight,
@@ -1134,18 +1144,17 @@ function buildViewer(data, opts = {}) {
         // Info label as a textured quad lying flat in the front-right corner of the plate
         // (machine +X = reads right, +Y = reads up), lifted a hair above Z=0 so it sits over
         // the grid lines but under the first print layer.
-        const bu = data.units || 'mm';
         const lines = [];
         if (data.printerModel)
             lines.push({ text: data.printerModel, bold: true });
-        lines.push({ text: `${b.w.toFixed(0)} × ${b.d.toFixed(0)}${b.h ? ` × ${b.h.toFixed(0)}` : ''} ${bu}`, bold: false });
+        lines.push({ text: `${b.w.toFixed(0)} × ${b.d.toFixed(0)}${b.h ? ` × ${b.h.toFixed(0)}` : ''} mm`, bold: false });
         if (b.type)
             lines.push({ text: b.type, dim: true });
         bedLabelCanvas = makeBedLabelCanvas(lines);
         const inset = Math.min(b.w, b.d) * 0.03;
         const tw = b.w * 0.34, th = tw * (bedLabelCanvas.height / bedLabelCanvas.width);
         const rx1 = b.x1 - inset, ry0 = b.y0 + inset, rx0 = rx1 - tw, ry1 = ry0 + th;
-        const zl = bu === 'in' ? 0.004 : 0.1; // tiny lift above the plate
+        const zl = 0.1; // tiny lift above the plate
         const v = (mx, my, uu, vv) => { const P = nrm(mx, my, zl); return [P[0], P[1], P[2], uu, vv]; };
         const A = v(rx0, ry1, 0, 0), B = v(rx1, ry1, 1, 0), C = v(rx1, ry0, 1, 1), D = v(rx0, ry0, 0, 1);
         bedLabelQuad = new Float32Array([...A, ...B, ...C, ...A, ...C, ...D]);
@@ -1154,9 +1163,9 @@ function buildViewer(data, opts = {}) {
     const FIL_MAX = 8;
     const filCols = new Float32Array(FIL_MAX * 3);
     const hex2rgb = (h) => { const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(h || ''); return m ? [parseInt(m[1], 16) / 255, parseInt(m[2], 16) / 255, parseInt(m[3], 16) / 255] : [0.7, 0.72, 0.78]; };
-    const palette = data.filamentColors || [];
+    const palette = data.filamentColors; // never empty: parseGcode fills at least one slot
     for (let k = 0; k < FIL_MAX; k++) {
-        const c = hex2rgb(palette[k % Math.max(1, palette.length)]);
+        const c = hex2rgb(palette[k % palette.length]);
         filCols[k * 3] = c[0];
         filCols[k * 3 + 1] = c[1];
         filCols[k * 3 + 2] = c[2];
@@ -1182,7 +1191,7 @@ function buildViewer(data, opts = {}) {
         instData[q + 7] = (data.seg[p + 7] * 0.5) / span; // half height
         instData[q + 8] = data.seg[p + 8]; // feed
         instData[q + 9] = data.seg[p + 9]; // feature type
-        instData[q + 10] = data.segFil ? Math.min(FIL_MAX - 1, data.segFil[s] | 0) : 0; // filament slot
+        instData[q + 10] = Math.min(FIL_MAX - 1, data.segFil[s] | 0); // filament slot
         if (data.seg[p + 6] > 0) {
             if (hw < wHalfMin)
                 wHalfMin = hw;
@@ -1227,10 +1236,10 @@ function buildViewer(data, opts = {}) {
         }
     }
     const vsInst = `attribute float aEnd, aSr, aSu; attribute vec3 aA, aB; attribute float aHW, aHH, aFeed, aType, aTool;
-    uniform mat4 uMVP, uModel, uMV; uniform vec2 uViewport;
+    uniform mat4 uMVP, uModel; uniform vec2 uViewport;
     uniform float uYmin, uYspan, uFmin, uFspan, uMode, uTravel, uMinW, uMinPx, uFlat, uVis[8], uFilVis[8], uWmin, uWspan, uTypeBias, uIsoUseType;
     uniform vec3 uFilCols[8];
-    varying float vT, vVis, vTool; varying vec3 vN, vColor, vEyeN, vEyeP;
+    varying float vT, vVis, vTool; varying vec3 vN, vColor;
     vec3 filColor(float ft){ int t=int(ft+0.5);
       for(int k=0;k<8;k++){ if(k==t) return uFilCols[k]; } return uFilCols[0]; }
     vec3 ramp(float t){ vec3 c1=vec3(0.18,0.32,0.92),c2=vec3(0.10,0.80,0.86),c3=vec3(0.22,0.82,0.30),c4=vec3(0.97,0.80,0.20),c5=vec3(0.96,0.26,0.20);
@@ -1270,10 +1279,6 @@ function buildViewer(data, opts = {}) {
         nrm = normalize(mix(nrm, uv, clamp(1.0 - wpx/3.0, 0.0, 1.0)));
       }
       vN = mat3(uModel) * nrm;
-      // Eye-space normal + position for the "Realistic view" Phong path (fixed
-      // camera-relative lights need lighting evaluated in eye space).
-      vEyeN = mat3(uMV) * nrm;
-      vEyeP = (uMV * vec4(P + off, 1.0)).xyz;
       gl_Position = uMVP*vec4(P + off, 1.0);
       // Anti z-fighting: push higher feature types fractionally back so overlapping
       // beads of different types stop flickering (outer wall stays in front). uTypeBias
@@ -1301,8 +1306,8 @@ function buildViewer(data, opts = {}) {
         else vColor = ramp(wfrac);
         vVis = uVis[int(aType + 0.5)] * uFilVis[int(aTool + 0.5)];
       } }`;
-    const fsInst = `precision mediump float; varying float vT, vVis, vTool; varying vec3 vN, vColor, vEyeN, vEyeP;
-    uniform float uClip, uAlpha, uIsoMode, uIsoTool, uIsoTool2, uReal, uDim;
+    const fsInst = `precision mediump float; varying float vT, vVis, vTool; varying vec3 vN, vColor;
+    uniform float uClip, uAlpha, uIsoMode, uIsoTool, uIsoTool2, uDim;
     void main(){ if(vT > uClip) discard; if(vVis < 0.5) discard;
       // Isolate pass: 1 = draw only uIsoTool, 2 = draw everything EXCEPT uIsoTool and
       // uIsoTool2 (the second exclusion lets a tool-change crossfade draw the outgoing
@@ -1310,19 +1315,9 @@ function buildViewer(data, opts = {}) {
       if(uIsoMode > 0.5){ bool cur = abs(vTool - uIsoTool) < 0.5;
         if(uIsoMode < 1.5){ if(!cur) discard; }
         else { if(cur || abs(vTool - uIsoTool2) < 0.5) discard; } }
-      if(uReal > 0.5){
-        // Realistic view: OrcaSlicer-style two fixed (eye-space) lights, Blinn-Phong
-        // with a glossy filament sheen so beads read as deposited plastic.
-        vec3 N = normalize(vEyeN); vec3 V = normalize(-vEyeP);
-        vec3 LT = vec3(-0.4574957,0.4574957,0.7624929), LF = vec3(0.6985074,0.1397015,0.6985074);
-        float diff = 0.28 + max(dot(N,LT),0.0)*0.5 + max(dot(N,LF),0.0)*0.22;
-        float spec = 0.30*pow(max(dot(N,normalize(LT+V)),0.0),28.0) + 0.10*pow(max(dot(N,normalize(LF+V)),0.0),16.0);
-        gl_FragColor = vec4(clamp(vColor*diff + vec3(spec), 0.0, 1.0) * uDim, uAlpha);
-      } else {
-        vec3 N = normalize(vN); vec3 L = normalize(vec3(0.4,0.78,0.5));
-        float lit = max(max(dot(N,L),0.0), max(dot(-N,L),0.0)*0.4);
-        gl_FragColor = vec4(vColor*(0.34+0.66*lit) * uDim, uAlpha);
-      } }`;
+      vec3 N = normalize(vN); vec3 L = normalize(vec3(0.4,0.78,0.5));
+      float lit = max(max(dot(N,L),0.0), max(dot(-N,L),0.0)*0.4);
+      gl_FragColor = vec4(vColor*(0.34+0.66*lit) * uDim, uAlpha); }`;
     // Plain-line fallback (no instancing): centreline reconstruction.
     const vsLine = `attribute vec3 aPos; uniform mat4 uProj,uView,uModel; uniform float uYmin,uYspan; varying float vT;
     void main(){ gl_Position=uProj*uView*uModel*vec4(aPos,1.0); vT=clamp((aPos.y-uYmin)/uYspan,0.0,1.0); }`;
@@ -1413,21 +1408,21 @@ function buildViewer(data, opts = {}) {
             drawBedLabel(mvp); // the info panel rides on the plate
         };
     }
-    // mode: 0 = feature type, 1 = height, 2 = speed. vis: per-feature-type 1/0.
+    // mode: 0 = feature type / tool, 1 = height, 2 = speed, 3 = filament, 4 = width.
+    // vis: per-feature-type 1/0.
     // shown: how many extrusion segments to draw (in print order) - the progress slider.
-    const state = { yaw: -0.78, pitch: 0.6, dist: 2.6, panX: 0, panY: 0, spin: true, ortho: false, head: false, msaa, ssaa: true, minWidth: 'none', flatten: false, bg: [0, 0, 0], clip: 1, mode: (data.mode === 'print' && data.multicolour) ? 3 : (data.hasTypes || (data.cnc && data.cnc.toolColors.length > 1)) ? 0 : 1, showTravel: false, showBed: !!bedGrid, showLegend: false, vis: new Float32Array([1, 1, 1, 1, 1, 1, 1, 1]), filVis: new Float32Array([1, 1, 1, 1, 1, 1, 1, 1]), shown: segN, partial: 0, fitted: false,
+    const state = { yaw: HOME_YAW, pitch: HOME_PITCH, dist: 2.6, panX: 0, panY: 0, spin: true, ortho: false, head: false, msaa, ssaa: true, minWidth: 'none', flatten: false, bg: [0, 0, 0], clip: 1, mode: (data.mode === 'print' && data.multicolour) ? 3 : (data.hasTypes || (data.cnc && data.cnc.toolColors.length > 1)) ? 0 : 1, showTravel: false, showBed: !!bedGrid, showLegend: false, vis: new Float32Array([1, 1, 1, 1, 1, 1, 1, 1]), filVis: new Float32Array([1, 1, 1, 1, 1, 1, 1, 1]), shown: segN, partial: 0, fitted: false,
         // Travel-aware playback: travShown = full travel segments to draw; playKind marks
         // whether the in-progress (partially drawn) move is an extrusion (1) or a travel (2),
         // so the head can glide along travels too; playFrac is the fraction into it.
         travShown: travN, playKind: 0, playFrac: 0, paused: false, translucentTravel: true,
-        // Follow camera: 0 = off (free), 1 = height (vertical pivot tracks the toolhead's
-        // build height, the rest free), 2 = toolhead (pivot locked to the toolhead, only
-        // rotation/zoom free). headX/Y/Z carry the live tool point (in geometry space) that
-        // draw() pivots on; updated each frame by the draw impl.
+        // Follow camera: 0 = off (free), 1 = pivot locked to the toolhead, only rotation and
+        // zoom free. headX/Y/Z carry the live tool point (in geometry space) that draw()
+        // pivots on; updated each frame by computeHead().
         // restX/Y/Z carry the head's resting tool point (RAW mm; drawImpl normalises) for when
         // it sits at a move boundary and isn't mid-glide - travel-aware, so it doesn't snap back
         // to the last *extrusion* endpoint when the tool actually rests at a travel endpoint.
-        follow: 0, headX: 0, headY: 0, headZ: 0, headValid: false, headLive: false, headToolRank: 1, headToolNum: 0, headToolRaw: 0, toolMarkers: true, isoTool: false, isoAlpha: 0.22, real: false, restX: 0, restY: 0, restZ: 0, restValid: false, pauseText: '',
+        follow: 0, headX: 0, headY: 0, headZ: 0, headValid: false, headLive: false, headToolRank: 1, headToolNum: 0, headToolRaw: 0, toolMarkers: true, isoTool: false, isoAlpha: 0.22, restX: 0, restY: 0, restZ: 0, restValid: false, pauseText: '',
         // "Dim other tools" crossfade: when the head switches tools, the outgoing tool eases
         // from solid to translucent and the incoming one the other way, over ISO_FADE_S rather
         // than snapping. isoCurTool = tool now solid, isoFadeTool = the one fading out,
@@ -1496,7 +1491,7 @@ function buildViewer(data, opts = {}) {
         const L = (n) => gl.getAttribLocation(prog, n);
         const aEnd = L('aEnd'), aSr = L('aSr'), aSu = L('aSu'), aA = L('aA'), aB = L('aB'), aHW = L('aHW'), aHH = L('aHH'), aFeed = L('aFeed'), aType = L('aType'), aTool = L('aTool');
         const U = (n) => gl.getUniformLocation(prog, n);
-        const uMVP = U('uMVP'), uModel = U('uModel'), uMV = U('uMV'), uReal = U('uReal'), uViewport = U('uViewport'), uYmin = U('uYmin'), uYspan = U('uYspan'), uFmin = U('uFmin'), uFspan = U('uFspan'), uClip = U('uClip'), uMode = U('uMode'), uTravel = U('uTravel'), uVis = U('uVis'), uFilVis = U('uFilVis'), uMinW = U('uMinW'), uMinPx = U('uMinPx'), uFlat = U('uFlat'), uAlpha = U('uAlpha'), uFilCols = U('uFilCols'), uWmin = U('uWmin'), uWspan = U('uWspan'), uTypeBias = U('uTypeBias'), uIsoMode = U('uIsoMode'), uIsoTool = U('uIsoTool'), uIsoTool2 = U('uIsoTool2'), uIsoUseType = U('uIsoUseType'), uDim = U('uDim');
+        const uMVP = U('uMVP'), uModel = U('uModel'), uViewport = U('uViewport'), uYmin = U('uYmin'), uYspan = U('uYspan'), uFmin = U('uFmin'), uFspan = U('uFspan'), uClip = U('uClip'), uMode = U('uMode'), uTravel = U('uTravel'), uVis = U('uVis'), uFilVis = U('uFilVis'), uMinW = U('uMinW'), uMinPx = U('uMinPx'), uFlat = U('uFlat'), uAlpha = U('uAlpha'), uFilCols = U('uFilCols'), uWmin = U('uWmin'), uWspan = U('uWspan'), uTypeBias = U('uTypeBias'), uIsoMode = U('uIsoMode'), uIsoTool = U('uIsoTool'), uIsoTool2 = U('uIsoTool2'), uIsoUseType = U('uIsoUseType'), uDim = U('uDim');
         const bindTemplate = () => {
             gl.bindBuffer(gl.ARRAY_BUFFER, tplBuf);
             gl.enableVertexAttribArray(aEnd);
@@ -1573,7 +1568,7 @@ function buildViewer(data, opts = {}) {
         const isCNC = !!data.cnc;
         const toolOff = isCNC ? 9 : 10;
         const slotToNum = new Map();
-        if (isCNC && data.cnc.toolColors)
+        if (data.cnc)
             for (const tc of data.cnc.toolColors)
                 slotToNum.set(tc.slot, tc.n);
         const rawToNum = (raw) => isCNC ? (slotToNum.has(raw) ? slotToNum.get(raw) : raw) : raw;
@@ -1804,14 +1799,11 @@ function buildViewer(data, opts = {}) {
             }
         };
         drawImpl = (proj, view, model) => {
-            const mv = mat4Multiply(view, model);
-            const mvp = mat4Multiply(proj, mv);
+            const mvp = mat4Multiply(proj, mat4Multiply(view, model));
             drawBed(mvp); // floor first, so the solid print draws crisply over it
             gl.useProgram(prog);
             gl.uniformMatrix4fv(uMVP, false, mvp);
             gl.uniformMatrix4fv(uModel, false, model);
-            gl.uniformMatrix4fv(uMV, false, mv);
-            gl.uniform1f(uReal, state.real ? 1 : 0);
             gl.uniform2f(uViewport, viewW, viewH);
             gl.uniform1f(uYmin, yMin);
             gl.uniform1f(uYspan, ySpan);
@@ -2403,8 +2395,7 @@ function buildViewer(data, opts = {}) {
     // active mode directly beneath it. Built into the viewer so it survives the MSAA
     // rebuild and shows in fullscreen. Modes: 0 line type / tool, 1 height, 2 speed,
     // 3 filament (multicolour), 4 width.
-    const lu = data.units;
-    const cncToolCols = (data.cnc && data.cnc.toolColors) ? data.cnc.toolColors : [];
+    const cncToolCols = data.cnc ? data.cnc.toolColors : [];
     const isPrintV = data.mode === 'print';
     const colourSel = el('select', { class: 'anr-btn anr-select anr-gcode-colsel', 'aria-label': 'Colour by', title: 'Colour by' });
     if (data.hasTypes)
@@ -2431,8 +2422,7 @@ function buildViewer(data, opts = {}) {
         legendToggle.setAttribute('aria-pressed', on ? 'true' : 'false');
     };
     legendToggle.addEventListener('click', () => { state.showLegend = !state.showLegend; syncLegendVis(); });
-    const colourPanel = el('div', { class: 'anr-gcode-colpanel' }, [colourSel, legendToggle, legendBody]);
-    wrap.appendChild(colourPanel);
+    wrap.appendChild(el('div', { class: 'anr-gcode-colpanel' }, [colourSel, legendToggle, legendBody]));
     // Top-left overlay slot (renderGcode parks the Quality popup here).
     const topLeftSlot = el('div', { class: 'anr-gcode-topleft' });
     wrap.appendChild(topLeftSlot);
@@ -2447,52 +2437,34 @@ function buildViewer(data, opts = {}) {
             el('div', { class: 'anr-gcode-ramp-scale' }, [el('span', {}, maxTxt), el('span', {}, minTxt)]),
         ]),
     ]);
-    const keyRow = (bg, label) => el('div', { class: 'anr-gcode-key-row' }, [
-        el('span', { class: 'anr-gcode-swatch' }, []), el('span', { class: 'anr-gcode-key-label' }, label),
-    ]);
-    const setSwatch = (rowEl, bg) => { rowEl.firstChild.style.background = bg; return rowEl; };
+    const keyRow = (bg, label) => legendBody.appendChild(el('div', { class: 'anr-gcode-key-row' }, [
+        el('span', { class: 'anr-gcode-swatch', style: 'background:' + bg }), el('span', { class: 'anr-gcode-key-label' }, label),
+    ]));
     const refreshLegend = () => {
         colourSel.value = String(state.mode);
         legendBody.innerHTML = '';
         const m = state.mode;
         if (m === 1) {
-            legendBody.appendChild(rampEl('Height', data.bbox.max[2].toFixed(1) + ' ' + lu, data.bbox.min[2].toFixed(1) + ' ' + lu));
+            legendBody.appendChild(rampEl('Height', data.bbox.max[2].toFixed(1) + ' mm', data.bbox.min[2].toFixed(1) + ' mm'));
         }
         else if (m === 2) {
-            const us = lu === 'mm' ? 'mm/s' : lu + '/s';
-            legendBody.appendChild(rampEl('Speed', Math.round(data.feedRange.max / 60).toLocaleString() + ' ' + us, Math.round(data.feedRange.min / 60).toLocaleString() + ' ' + us));
+            legendBody.appendChild(rampEl('Speed', Math.round(data.feedRange.max / 60).toLocaleString() + ' mm/s', Math.round(data.feedRange.min / 60).toLocaleString() + ' mm/s'));
         }
         else if (m === 4) {
             const wMax = wHalfMax * 2 * span, wMin = wHalfMin * 2 * span;
-            legendBody.appendChild(rampEl('Width', wMax.toFixed(2) + ' ' + lu, wMin.toFixed(2) + ' ' + lu));
+            legendBody.appendChild(rampEl('Width', wMax.toFixed(2) + ' mm', wMin.toFixed(2) + ' mm'));
         }
         else if (m === 3) {
-            const fils = (data.filsUsed && data.filsUsed.length) ? data.filsUsed : [0];
-            for (const fi of fils) {
-                const hex = (data.filamentColors && data.filamentColors[fi]) || '#cccccc';
-                const row = keyRow();
-                setSwatch(row, hex);
-                row.lastChild.textContent = 'Filament ' + (fi + 1);
-                legendBody.appendChild(row);
-            }
+            for (const fi of data.filsUsed)
+                keyRow(data.filamentColors[fi], 'Filament ' + (fi + 1));
         }
-        else if (data.hasTypes && data.features.length) {
-            for (const id of data.features) {
-                const f = FEATURES[id];
-                const row = keyRow();
-                setSwatch(row, swatchRgb(f.rgb));
-                row.lastChild.textContent = f.label;
-                legendBody.appendChild(row);
-            }
+        else if (data.hasTypes) {
+            for (const id of data.features)
+                keyRow(swatchRgb(FEATURES[id].rgb), FEATURES[id].label);
         }
         else if (cncToolCols.length > 1) {
-            for (const t of cncToolCols) {
-                const f = FEATURES[t.slot];
-                const row = keyRow();
-                setSwatch(row, swatchRgb(f.rgb));
-                row.lastChild.textContent = 'T' + t.n;
-                legendBody.appendChild(row);
-            }
+            for (const t of cncToolCols)
+                keyRow(swatchRgb(FEATURES[t.slot].rgb), 'T' + t.n);
         }
         syncLegendVis(); // keep the show/hide state + button label in sync (incl. after MSAA rebuilds)
     };
@@ -2531,7 +2503,7 @@ function buildViewer(data, opts = {}) {
         resetAnim = requestAnimationFrame(tick);
     }
     const api = {
-        wrap, ok: true, state, hasTravel: !!drawImpl.hasTravel, instanced: !!(inst && segN > 0), snapshot, refreshLegend, colourPanel, topLeft: topLeftSlot,
+        wrap, ok: true, state, hasTravel: !!drawImpl.hasTravel, instanced: !!(inst && segN > 0), refreshLegend, topLeft: topLeftSlot,
         // Clip-export hooks: a synchronous draw, the live canvas (rebuilt on the MSAA
         // swap, so exporters must re-read it) and the export-resolution lock. Framing
         // at the export aspect goes through fit(), which reads the locked canvas size.
@@ -2582,23 +2554,26 @@ export async function renderGcode(file, resultsEl, opts) {
         return;
     }
     await new Promise((r) => setTimeout(r, 0));
-    let data;
+    let parsed;
     try {
-        data = parseGcode(text, opts);
+        parsed = parseGcode(text, opts);
     }
     catch (e) {
-        data = null;
+        resultsEl.innerHTML = '';
+        resultsEl.appendChild(errorCard('Could not rebuild this G-code: ' + (e && e.message)));
+        return;
     }
     resultsEl.innerHTML = '';
-    if (!data || !data.sawG) {
+    if (!parsed || !parsed.sawG) {
         resultsEl.appendChild(errorCard('This file does not look like G-code (no G0/G1/G2/G3 moves found).'));
         return;
     }
+    const data = parsed;
     const isPrint = data.mode === 'print';
-    const u = data.units;
+    const cnc = data.cnc;
     const titleCase = (s) => s.toLowerCase().replace(/\b([a-z])/g, (m) => m.toUpperCase());
-    const cncTools = (data.cnc && data.cnc.toolColors) ? data.cnc.toolColors : [];
-    const toolLabel = (n) => { const d = data.cnc && data.cnc.tools.find((t) => t.n === n); return 'T' + n + (d && d.desc ? ' - ' + titleCase(d.desc) : ''); };
+    const cncTools = cnc ? cnc.toolColors : [];
+    const toolLabel = (n) => { const d = cnc && cnc.tools.find((t) => t.n === n); return 'T' + n + (d && d.desc ? ' - ' + titleCase(d.desc) : ''); };
     if (data.segCount > 0) {
         // "Show full anyway" lifts the segment cap, so the geometry can be many millions of
         // beads. Start with the heavy quality settings (MSAA, supersampling, min line width,
@@ -2609,14 +2584,14 @@ export async function renderGcode(file, resultsEl, opts) {
         const viewCard = el('div', { class: 'anr-card' });
         viewCard.appendChild(el('h3', {}, isPrint ? 'Reconstructed print' : 'Toolpath'));
         let viewer = buildViewer(data, { antialias: !uncapped });
-        if (uncapped) {
+        if (viewer.ok && uncapped) {
             viewer.state.ssaa = false;
             viewer.state.minWidth = 'none';
             viewer.state.translucentTravel = false;
         }
-        if (isPrint)
+        if (viewer.ok && isPrint)
             viewCard.appendChild(el('p', { class: 'anr-hint', style: 'margin:0 0 10px;' }, viewer.instanced
-                ? 'Rebuilt from the G-code as solid deposited filament, coloured by layer. Travel moves are hidden.'
+                ? 'Rebuilt from the G-code as solid deposited filament. Travel moves are hidden.'
                 : 'Rebuilt from the G-code toolpath, coloured by layer height. Beads are shown as centrelines because your browser lacks instanced rendering.'));
         viewCard.appendChild(viewer.wrap);
         if (viewer.ok) {
@@ -2637,7 +2612,7 @@ export async function renderGcode(file, resultsEl, opts) {
             // A caption under the canvas explains how to drive the view; every button and
             // slider then lives in one toolbar below it, grouped by job (display controls,
             // what is shown, then the two sliders) so the section reads as a single panel.
-            viewCard.appendChild(el('p', { class: 'anr-gcode-orbithint' }, 'Drag to orbit · right-drag to pan · scroll to zoom'));
+            viewCard.appendChild(el('p', { class: 'anr-gcode-orbithint' }, 'Drag to orbit · right-drag to pan'));
             const toolbar = el('div', { class: 'anr-gcode-toolbar' });
             const viewRow = el('div', { class: 'anr-btn-row anr-gcode-toolrow anr-gcode-viewrow' });
             const spinBtn = el('button', { type: 'button', class: 'anr-btn' }, 'Pause spin');
@@ -2649,7 +2624,7 @@ export async function renderGcode(file, resultsEl, opts) {
             // references `viewer` by binding, so they keep working after the swap.
             function applyMSAA(on) {
                 const s = viewer.state;
-                const keep = { yaw: s.yaw, pitch: s.pitch, dist: s.dist, panX: s.panX, panY: s.panY, spin: s.spin, ortho: s.ortho, head: s.head, clip: s.clip, mode: s.mode, showTravel: s.showTravel, showBed: s.showBed, showLegend: s.showLegend, vis: s.vis, filVis: s.filVis, shown: s.shown, partial: s.partial, ssaa: s.ssaa, minWidth: s.minWidth, flatten: s.flatten, fitted: s.fitted, travShown: s.travShown, playKind: s.playKind, playFrac: s.playFrac, paused: s.paused, translucentTravel: s.translucentTravel, follow: s.follow, toolMarkers: s.toolMarkers, isoTool: s.isoTool, real: s.real };
+                const keep = { yaw: s.yaw, pitch: s.pitch, dist: s.dist, panX: s.panX, panY: s.panY, spin: s.spin, ortho: s.ortho, head: s.head, clip: s.clip, mode: s.mode, showTravel: s.showTravel, showBed: s.showBed, showLegend: s.showLegend, vis: s.vis, filVis: s.filVis, shown: s.shown, partial: s.partial, ssaa: s.ssaa, minWidth: s.minWidth, flatten: s.flatten, fitted: s.fitted, travShown: s.travShown, playKind: s.playKind, playFrac: s.playFrac, paused: s.paused, translucentTravel: s.translucentTravel, follow: s.follow, toolMarkers: s.toolMarkers, isoTool: s.isoTool };
                 const old = viewer;
                 const next = buildViewer(data, { antialias: on });
                 if (!next.ok)
@@ -2659,8 +2634,7 @@ export async function renderGcode(file, resultsEl, opts) {
                 old.wrap.replaceWith(viewer.wrap);
                 old.dispose(); // free the old GL context + its listeners
                 viewer.onSpinChange(updateSpinLabel);
-                if (viewer.topLeft)
-                    viewer.topLeft.appendChild(qWrap); // re-park Quality in the rebuilt overlay
+                viewer.topLeft.appendChild(qWrap); // re-park Quality in the rebuilt overlay
                 viewer.start();
                 viewer.refreshLegend(); // legend reflects the carried-over colour mode, not the build default
                 viewer.markDirty();
@@ -2695,7 +2669,6 @@ export async function renderGcode(file, resultsEl, opts) {
                 qPanel.appendChild(btn);
                 return btn;
             };
-            // aaBtn('Realistic view', () => viewer.state.real, (v) => { viewer.state.real = v; viewer.markDirty(); });
             aaBtn('Hardware MSAA', () => viewer.state.msaa, (v) => applyMSAA(v));
             aaBtn('Supersampling', () => viewer.state.ssaa, (v) => { viewer.state.ssaa = v; viewer.resize(); viewer.markDirty(); });
             aaCycleBtn('Minimum line width', [{ v: 'none', label: 'None' }, { v: 'travel', label: 'Travel lines' }, { v: 'all', label: 'All' }], () => viewer.state.minWidth, (v) => { viewer.state.minWidth = v; viewer.markDirty(); });
@@ -2729,9 +2702,8 @@ export async function renderGcode(file, resultsEl, opts) {
                 });
             }
             // Toolbar display row: travel show-hide sits between perspective and the rest.
-            // Quality moves up into the viewer's top-right colour panel; fullscreen is the
-            // viewer's bottom-right overlay.
-            const hasLegend = data.hasTypes && data.features.length;
+            // Quality sits in the viewer's top-left overlay; fullscreen is the viewer's
+            // bottom-right overlay.
             viewRow.appendChild(spinBtn);
             viewRow.appendChild(resetBtn);
             viewRow.appendChild(projBtn);
@@ -2743,14 +2715,13 @@ export async function renderGcode(file, resultsEl, opts) {
             // changes is appended to viewRow further down.)
             viewCard.insertBefore(viewRow, viewer.wrap);
             // Park the Quality popup in the viewer's top-left overlay.
-            if (viewer.topLeft)
-                viewer.topLeft.appendChild(qWrap);
+            viewer.topLeft.appendChild(qWrap);
             // Show/hide controls - the line-type legend (3D prints) and the CNC tool picker -
             // are built here and placed in the toolbar BELOW the Build height slider (see below).
             // OrcaSlicer-style show/hide by line type - one toggle chip per feature, built
             // exactly like the CNC tool chips below (swatch + label, dims when toggled off).
             let legend = null;
-            if (hasLegend) {
+            if (data.hasTypes) {
                 legend = el('div', { class: 'anr-gcode-legend' });
                 legend.appendChild(el('span', { class: 'anr-gcode-rowlabel' }, 'Show'));
                 for (const id of data.features) {
@@ -2771,13 +2742,12 @@ export async function renderGcode(file, resultsEl, opts) {
             // separate filVis array, so it stacks with the line-type Show toggles above. Placed
             // in the toolbar directly under the line-type legend.
             let filRow = null;
-            if (data.multicolour && (data.filsUsed || []).length > 1) {
+            if (data.multicolour && data.filsUsed.length > 1) {
                 filRow = el('div', { class: 'anr-gcode-legend' });
                 filRow.appendChild(el('span', { class: 'anr-gcode-rowlabel' }, 'Filaments'));
                 for (const idx of data.filsUsed) {
                     const slot = Math.min(7, idx);
-                    const col = (data.filamentColors && data.filamentColors[idx]) || '#888888';
-                    const swatch = el('span', { class: 'anr-gcode-swatch', style: `background:${col}` });
+                    const swatch = el('span', { class: 'anr-gcode-swatch', style: `background:${data.filamentColors[idx]}` });
                     const chip = el('button', { type: 'button', class: 'anr-btn anr-gcode-toolchip', 'aria-pressed': 'true' }, [swatch, document.createTextNode('T' + idx)]);
                     chip.addEventListener('click', () => {
                         const off = chip.classList.toggle('is-off');
@@ -2810,8 +2780,8 @@ export async function renderGcode(file, resultsEl, opts) {
             }
             const zLo = data.bbox.min[2], zHi = data.bbox.max[2];
             const slider = el('input', { type: 'range', class: 'anr-range', min: '1', max: '1000', value: '1000', title: 'Build height', 'aria-label': 'Show build up to height' });
-            const sliderVal = el('span', { class: 'anr-gcode-slider-val' }, zHi.toFixed(1) + ' ' + u);
-            slider.addEventListener('input', () => { const t = (+slider.value) / 1000; viewer.state.clip = t; viewer.markDirty(); sliderVal.textContent = (zLo + t * (zHi - zLo)).toFixed(1) + ' ' + u; });
+            const sliderVal = el('span', { class: 'anr-gcode-slider-val' }, zHi.toFixed(1) + ' mm');
+            slider.addEventListener('input', () => { const t = (+slider.value) / 1000; viewer.state.clip = t; viewer.markDirty(); sliderVal.textContent = (zLo + t * (zHi - zLo)).toFixed(1) + ' mm'; });
             // Built here, but placed lower down (last row of the toolbar).
             const heightRow = el('div', { class: 'anr-gcode-slider' }, [
                 el('span', { class: 'anr-gcode-rowlabel' }, 'Build height'), slider, sliderVal,
@@ -2835,7 +2805,7 @@ export async function renderGcode(file, resultsEl, opts) {
                     gPause[g + 1] = pi + 1;
                     gExt[g + 1] = gExt[g];
                     gTrav[g + 1] = gTrav[g];
-                    gTime[g + 1] = gTime[g] + (data.pauses ? data.pauses[pi] : 0);
+                    gTime[g + 1] = gTime[g] + data.pauses[pi];
                     continue;
                 }
                 let len, feed;
@@ -2865,7 +2835,7 @@ export async function renderGcode(file, resultsEl, opts) {
             // applies (no feedrates -> no time; single-material -> no tool line), and the whole
             // strip is omitted if none apply.
             const hudShowTime = realTotal > 0;
-            const hudShowLayer = isPrint && data.layerZs && data.layerZs.length > 1;
+            const hudShowLayer = isPrint && data.layerZs.length > 1;
             const hudShowTool = (isPrint && data.multicolour) || (!isPrint && cncTools.length > 1);
             const hudTime = el('span', { class: 'anr-gcode-hud-item', title: 'Elapsed / total print time (from feedrates and holds)' });
             const hudLayer = el('span', { class: 'anr-gcode-hud-item', title: 'Current layer at the print head / total layers' });
@@ -2904,9 +2874,9 @@ export async function renderGcode(file, resultsEl, opts) {
                 if (hudShowTool) {
                     const idx = g >= G ? data.segCount - 1 : Math.max(0, Math.min(data.segCount - 1, gExt[g]));
                     if (isPrint) {
-                        const fi = (data.segFil && data.segFil[idx]) | 0;
+                        const fi = data.segFil[idx] | 0;
                         hudToolText.textContent = 'Filament ' + (fi + 1);
-                        hudSwatch.style.background = (data.filamentColors && data.filamentColors[fi]) || '#cccccc';
+                        hudSwatch.style.background = data.filamentColors[fi];
                     }
                     else {
                         const slot = data.seg[idx * 10 + 9] | 0, t = cncTools.find((c) => c.slot === slot), f = FEATURES[slot] || FEATURES[7];
@@ -2976,10 +2946,8 @@ export async function renderGcode(file, resultsEl, opts) {
                         // Wait label: what it is waiting for + how long the VIEWER still waits (the
                         // capped playback hold counted down, frac is 0..1 over it), so it reaches 0
                         // exactly when playback resumes. In real-time mode this ticks at 1 s/second.
-                        const pi = gPause[g];
-                        const info = data.pauseInfo && data.pauseInfo[pi];
-                        const hold = data.pauses ? data.pauses[pi] : 0;
-                        s.pauseText = info ? (hold > 0 ? info.label + '  ' + fmtWait(Math.max(0, hold * (1 - frac))) : info.label) : '';
+                        const pi = gPause[g]; // a pause is only ever recorded with a hold above 0
+                        s.pauseText = data.pauseInfo[pi].label + '  ' + fmtWait(Math.max(0, data.pauses[pi] * (1 - frac)));
                     }
                     else if (order[g] > 0.5) {
                         s.playKind = frac > 0 ? 2 : 0;
@@ -3131,13 +3099,11 @@ export async function renderGcode(file, resultsEl, opts) {
             }
             // Real time: play each move at its true duration. Show the total so it's clear
             // how long that is before committing to it.
-            let rtBtn = null;
             if (realTotal > 0) {
                 const rb = el('button', { type: 'button', class: 'anr-btn anr-spd-opt', title: 'Real time - play at the toolpath\'s real execution time' }, fmtDur(realTotal));
                 rb.addEventListener('click', () => { chooseReal(rb); closeSpd(); });
                 allPresetBtns.push(rb);
                 lenCol.appendChild(rb);
-                rtBtn = rb;
             }
             cols.appendChild(lpsCol);
             cols.appendChild(lenCol);
@@ -3171,7 +3137,7 @@ export async function renderGcode(file, resultsEl, opts) {
             } };
             const openSpd = () => {
                 const fs = document.fullscreenElement;
-                if (fs && viewer && fs === viewer.wrap) {
+                if (fs && fs === viewer.wrap) {
                     spdPanel.classList.add('anr-spd-panel--fs');
                     viewer.wrap.appendChild(spdPanel);
                 }
@@ -3199,7 +3165,7 @@ export async function renderGcode(file, resultsEl, opts) {
             // mousemove on the wrapper and snapped to the nearest tick.
             const Gm = data.orderCount || 1;
             const markBuckets = new Map();
-            for (const m of (data.toolMarks || [])) {
+            for (const m of data.toolMarks) {
                 const pct = Math.max(0, Math.min(1, m.at / Gm));
                 const key = Math.round(pct * 300);
                 let e = markBuckets.get(key);
@@ -3219,10 +3185,10 @@ export async function renderGcode(file, resultsEl, opts) {
                 markPop.textContent = '';
                 const single = e.count === 1;
                 markPop.appendChild(el('div', { style: 'font-weight:600;' }, single ? (e.items[0].kind === 'filament' ? 'Filament change' : 'Tool change') : (e.count + ' tool changes')));
-                for (const m of (single ? e.items : e.items)) {
+                for (const m of e.items) {
                     const line = el('div', {});
                     line.appendChild(document.createTextNode((m.from != null && m.from !== m.to) ? ('T' + m.from + ' → T' + m.to) : ('T' + m.to)));
-                    const col = data.filamentColors && data.filamentColors[m.to];
+                    const col = data.filamentColors[m.to];
                     if (data.multicolour && col) {
                         line.appendChild(el('span', { style: `display:inline-block;width:9px;height:9px;margin:0 4px -1px;border:1px solid rgba(255,255,255,0.45);background:${col};` }));
                         line.appendChild(document.createTextNode(col));
@@ -3234,7 +3200,7 @@ export async function renderGcode(file, resultsEl, opts) {
                 }
                 const m0 = e.items[0];
                 const foot = single
-                    ? `Z ${(+m0.z || 0).toFixed(1)} ${u} · move ${m0.at.toLocaleString()} · ${Math.round(e.pct * 100)}%`
+                    ? `Z ${(+m0.z || 0).toFixed(1)} mm · move ${m0.at.toLocaleString()} · ${Math.round(e.pct * 100)}%`
                     : `~${Math.round(e.pct * 100)}%`;
                 markPop.appendChild(el('div', { style: 'opacity:0.7;margin-top:1px;' }, foot));
             };
@@ -3298,7 +3264,7 @@ export async function renderGcode(file, resultsEl, opts) {
             // Dim other tools: fade every tool except the one currently at the head to a
             // travel-like translucency, leaving just the active tool's beads solid. Only
             // meaningful when the file actually uses more than one tool / filament.
-            const hasMultiTool = (data.multicolour && (data.filsUsed || []).length > 1) || cncTools.length > 1;
+            const hasMultiTool = (data.multicolour && data.filsUsed.length > 1) || cncTools.length > 1;
             const isoBtn = el('button', { type: 'button', class: 'anr-btn', title: 'Fade every tool except the one currently printing - its lines stay solid, the rest go translucent like travel moves' }, 'Dim other tools');
             if (!hasMultiTool) {
                 isoBtn.disabled = true;
@@ -3367,13 +3333,10 @@ export async function renderGcode(file, resultsEl, opts) {
                         : clipCfg.aspect === '9:16' ? [s, Math.round(s * 16 / 9)]
                             : [s, s];
                 };
-                // Bitrate scales with the pixel rate (~0.1 bit per pixel), and the H.264
-                // level (the last two hex digits of the codec string) steps up with the same
-                // rate so 1080p60 doesn't exceed what a Level 4.0 decoder accepts.
-                // Bits per pixel-second, chosen by the Quality row. The render is thin lines
-                // edge-to-edge (high-frequency detail everywhere), so it needs a healthier
-                // bitrate than typical footage to stay crisp - hence the default sits at
-                // 'High' (0.18), not the old flat 0.1.
+                // Bitrate = pixel rate x the bits per pixel picked in the Quality row (default
+                // Standard, 0.12). The H.264 level (the last two hex digits of the codec string)
+                // steps up with the same rate so 1080p60 doesn't exceed what a Level 4.0
+                // decoder accepts.
                 const clipRate = (W, H) => Math.round(W * H * clipCfg.fps * clipCfg.quality);
                 const clipLevel = (W, H) => {
                     const r = W * H * clipCfg.fps;
@@ -3541,7 +3504,7 @@ export async function renderGcode(file, resultsEl, opts) {
                     };
                     const SITE_TAG = 'analyser.valjdakosta.com';
                     if (withInfo) {
-                        const tail = ' · ' + Math.round(t * 100) + '%' + (s.restValid ? ' · Z ' + s.restZ.toFixed(u === 'mm' ? 1 : 2) + ' ' + u : '');
+                        const tail = ' · ' + Math.round(t * 100) + '%' + (s.restValid ? ' · Z ' + s.restZ.toFixed(1) + ' mm' : '');
                         // Ellipsize a long file name so the left chip never collides with the tag:
                         // budget = frame minus both margins, the tag chip and a gap between the two.
                         const leftMax = W - m * 3 - (Math.ceil(ctx.measureText(SITE_TAG).width) + pad * 2);
@@ -4181,7 +4144,7 @@ export async function renderGcode(file, resultsEl, opts) {
             // offset tracking the toolbar's live height (the bar grows and shrinks with
             // More/Fewer controls, legend rows, window size).
             const liftCamBtns = () => {
-                const cam = viewer && viewer.wrap.querySelector('.anr-cam');
+                const cam = viewer.wrap.querySelector('.anr-cam');
                 if (!cam)
                     return;
                 const fs = document.fullscreenElement === viewer.wrap && toolbar.parentNode === viewer.wrap;
@@ -4190,7 +4153,7 @@ export async function renderGcode(file, resultsEl, opts) {
             const camRO = window.ResizeObserver ? new ResizeObserver(liftCamBtns) : null;
             onPage(document, 'fullscreenchange', () => {
                 const fs = document.fullscreenElement;
-                if (fs && viewer && fs === viewer.wrap) {
+                if (fs && fs === viewer.wrap) {
                     toolbar.classList.add('anr-gcode-toolbar--fs');
                     toolbar.classList.add('is-collapsed'); // start slim - the canvas keeps the screen
                     paintFsMore();
@@ -4234,26 +4197,26 @@ export async function renderGcode(file, resultsEl, opts) {
     // Headline outcome - the first things you reach for.
     if (data.printTime)
         tbl.appendChild(rowHelp('Est. print time', data.printTime, 'How long the print is expected to take, as estimated by the slicing software and saved at the top of the file.'));
-    if (data.bbox && isFinite(data.bbox.min[0])) {
+    if (isFinite(data.bbox.min[0])) {
         const dx = data.bbox.max[0] - data.bbox.min[0], dy = data.bbox.max[1] - data.bbox.min[1], dz = data.bbox.max[2] - data.bbox.min[2];
-        tbl.appendChild(rowHelp(isPrint ? 'Object size' : 'Work size', `${dx.toFixed(1)} × ${dy.toFixed(1)} × ${dz.toFixed(1)} ${u}`, 'The size of the smallest box that would contain everything the machine draws, as width × depth × height.'));
+        tbl.appendChild(rowHelp(isPrint ? 'Object size' : 'Work size', `${dx.toFixed(1)} × ${dy.toFixed(1)} × ${dz.toFixed(1)} mm`, 'The size of the smallest box that would contain everything the machine draws, as width × depth × height.'));
     }
     if (isPrint) {
         // Material + print specs.
         if (data.extrudeMM)
-            tbl.appendChild(rowHelp('Filament used', `${(data.extrudeMM / 1000).toFixed(2)} m  (${Math.round(data.extrudeMM).toLocaleString()} ${u})`, 'The total length of plastic filament pushed through the nozzle, added up from the extruder (E axis) movements in the file.'));
+            tbl.appendChild(rowHelp('Filament used', `${(data.extrudeMM / 1000).toFixed(2)} m  (${Math.round(data.extrudeMM).toLocaleString()} mm)`, 'The total length of plastic filament pushed through the nozzle, added up from the extruder (E axis) movements in the file.'));
         if (data.layerCount)
             tbl.appendChild(rowHelp('Layers', data.layerCount.toLocaleString(), 'How many horizontal layers the print is built from - each layer is one pass at a distinct height, stacked to form the object.'));
         if (data.layerHeight)
-            tbl.appendChild(rowHelp('Layer height', data.layerHeight.toFixed(3) + ' ' + u, 'How thick each layer is - the usual vertical step from one layer up to the next (the median gap between layer heights).'));
+            tbl.appendChild(rowHelp('Layer height', data.layerHeight.toFixed(3) + ' mm', 'How thick each layer is - the usual vertical step from one layer up to the next (the median gap between layer heights).'));
         if (data.temps.nozzle)
             tbl.appendChild(rowHelp('Nozzle temp', data.temps.nozzle + ' °C', 'The temperature the nozzle is told to heat to for melting the plastic (set by the M104/M109 commands).'));
         if (data.temps.bed)
             tbl.appendChild(rowHelp('Bed temp', data.temps.bed + ' °C', 'The temperature the heated print bed is told to reach, which helps the first layer stick (set by the M140/M190 commands).'));
         // The build plate it is for.
         if (data.bed) {
-            const b = data.bed, bu = data.units;
-            tbl.appendChild(rowHelp('Bed size', `${b.w.toFixed(0)} × ${b.d.toFixed(0)}${b.h ? ` × ${b.h.toFixed(0)}` : ''} ${bu}`, 'The size of the usable print area (X × Y' + (b.h ? ' × Z height' : '') + ') taken from the slicing software’s settings, and shown as the plate in the viewer.'));
+            const b = data.bed;
+            tbl.appendChild(rowHelp('Bed size', `${b.w.toFixed(0)} × ${b.d.toFixed(0)}${b.h ? ` × ${b.h.toFixed(0)}` : ''} mm`, 'The size of the usable print area (X × Y' + (b.h ? ' × Z height' : '') + ') taken from the slicing software’s settings, and shown as the plate in the viewer.'));
             if (b.type)
                 tbl.appendChild(rowHelp('Build plate', b.type, 'The type of print-bed surface chosen in the slicing software - for example textured PEI, smooth, or glass.'));
         }
@@ -4261,15 +4224,15 @@ export async function renderGcode(file, resultsEl, opts) {
     }
     else {
         // CNC / laser job specs.
-        const c = data.cnc;
+        const c = cnc;
         if (c && c.progNum)
             tbl.appendChild(rowHelp('Program number', 'O' + c.progNum, 'The job number the CAM software wrote into the file (its ‘O’ number) - the identifier the machine’s controller lists.'));
         if (c && c.operations && c.operations.length)
             tbl.appendChild(rowHelp('Operations', c.operations.length.toLocaleString(), 'How many separate machining steps (toolpaths) the program contains. See the operations table below.'));
         if (data.cutMM)
-            tbl.appendChild(rowHelp('Cut path length', `${(data.cutMM / 1000).toFixed(2)} m  (${Math.round(data.cutMM).toLocaleString()} ${u})`, 'The total distance the tool travels while actually cutting (its feed moves).'));
+            tbl.appendChild(rowHelp('Cut path length', `${(data.cutMM / 1000).toFixed(2)} m  (${Math.round(data.cutMM).toLocaleString()} mm)`, 'The total distance the tool travels while actually cutting (its feed moves).'));
         if (c && c.maxDepth != null && c.maxDepth < 0)
-            tbl.appendChild(rowHelp('Max cut depth', `${c.maxDepth.toFixed(2)} ${u}  (${Math.abs(c.maxDepth).toFixed(2)} ${u} below Z0)`, 'How far down the tool reaches at its deepest point.'));
+            tbl.appendChild(rowHelp('Max cut depth', `${c.maxDepth.toFixed(2)} mm  (${Math.abs(c.maxDepth).toFixed(2)} mm below Z0)`, 'How far down the tool reaches at its deepest point.'));
         if (c) {
             if (c.changes.length)
                 tbl.appendChild(rowHelp('Tool changes', `${c.changes.length.toLocaleString()}  (${c.tools.length} tool${c.tools.length === 1 ? '' : 's'})`, 'How many times the machine swaps its cutting tool (M6 commands), and how many different tools it uses in total. See the tooling table below.'));
@@ -4288,14 +4251,14 @@ export async function renderGcode(file, resultsEl, opts) {
     // Provenance.
     if (slicer)
         tbl.appendChild(rowHelp(isPrint ? 'Slicer' : 'CAM / sender', slicer, 'The software that created this G-code, named at the top of the file.'));
-    tbl.appendChild(rowHelp('Units', u === 'mm' ? 'Millimetres (G21)' : 'Inches (G20)', 'The unit of measurement all the coordinates are given in.'));
+    tbl.appendChild(rowHelp('Units', data.fileUnits === 'mm' ? 'Millimetres (G21)' : 'Inches (G20) - shown here in mm', 'The unit of measurement all the coordinates are given in.'));
     // Toolpath technicals - for the curious / the viewer's geometry counts.
     tbl.appendChild(rowHelp(isPrint ? 'Extrusion segments' : 'Cutting moves', data.segCount.toLocaleString(), 'How many individual line segments make up the path shown in the viewer (curves are drawn as many short straight segments).'));
     if (data.counts.arc)
         tbl.appendChild(rowHelp('Arc moves', data.counts.arc.toLocaleString(), 'Curved, circular moves (the G2/G3 commands), drawn here as smooth arcs.'));
     tbl.appendChild(rowHelp('Travel / rapid moves', data.counts.rapid.toLocaleString(), 'Fast moves that reposition the tool without cutting or printing. Hidden in the viewer by default.'));
     if (data.feedRange.max)
-        tbl.appendChild(rowHelp('Feedrate range', `${Math.round(data.feedRange.min).toLocaleString()} - ${Math.round(data.feedRange.max).toLocaleString()} ${u}/min`, 'The range of speeds, from slowest to fastest, at which the tool is told to move while working (the F value).'));
+        tbl.appendChild(rowHelp('Feedrate range', `${Math.round(data.feedRange.min).toLocaleString()} - ${Math.round(data.feedRange.max).toLocaleString()} mm/min`, 'The range of speeds, from slowest to fastest, at which the tool is told to move while working (the F value).'));
     // Raw file metadata - least important, kept last.
     tbl.appendChild(row('File', file.name));
     tbl.appendChild(row('Size', `${fmtBytes(file.size)}   (${file.size.toLocaleString()} bytes)`));
@@ -4304,30 +4267,17 @@ export async function renderGcode(file, resultsEl, opts) {
         tbl.appendChild(row('Note', `Capped at ${SEG_CAP.toLocaleString()} segments for performance; the viewer shows the first ones.`));
     card.appendChild(tbl);
     if (data.headerComments.length) {
-        const lines = data.headerComments, PRE = 200;
-        const det = el('details', { style: 'margin-top:14px;' });
-        det.appendChild(el('summary', {}, `Header comments (${lines.length.toLocaleString()} lines)`));
-        const pre = el('pre', { class: 'anr-code', style: 'max-height:360px;overflow:auto;font-size:12px;' });
-        pre.textContent = lines.slice(0, PRE).join('\n');
-        det.appendChild(pre);
-        if (lines.length > PRE) {
-            const btnRow = el('div', { class: 'anr-btn-row', style: 'margin-top:8px;align-items:center;' });
-            const moreBtn = el('button', { type: 'button', class: 'anr-btn' }, `Show all ${lines.length.toLocaleString()} lines`);
-            const hint = el('span', { class: 'anr-hint', style: 'font-size:12px;' }, `Showing the first ${PRE} lines`);
-            moreBtn.addEventListener('click', () => { pre.textContent = lines.join('\n'); moreBtn.remove(); hint.remove(); });
-            btnRow.appendChild(moreBtn);
-            btnRow.appendChild(hint);
-            det.appendChild(btnRow);
-        }
+        const det = linesPreview('Header comments', data.headerComments);
+        det.style.marginTop = '14px';
         card.appendChild(det);
     }
     resultsEl.appendChild(card);
     // --- Tooling (CNC) ---
-    const cnc = data.cnc;
     if (cnc && (cnc.tools.length || cnc.changes.length)) {
         const tc = el('div', { class: 'anr-card' });
         tc.appendChild(el('h3', {}, 'Tooling'));
         if (cnc.tools.length) {
+            const u = data.fileUnits; // tool sizes are quoted from the file's comments, never converted
             const tt = el('table', { class: 'anr-readout anr-gcode-tooltable' });
             const head = el('tr', {}, [
                 el('th', {}, 'Tool'), el('th', {}, 'Type'), el('th', {}, 'Ø'),
@@ -4371,8 +4321,8 @@ export async function renderGcode(file, resultsEl, opts) {
                     ['Operation', titleCase(o.name)],
                     ['Tool', o.tool != null ? 'T' + o.tool : '-'],
                     ['Moves', o.moves ? o.moves.toLocaleString() : '-'],
-                    ['Cut length', o.cutLen ? (o.cutLen >= 1000 ? (o.cutLen / 1000).toFixed(2) + ' m' : Math.round(o.cutLen).toLocaleString() + ' ' + u) : '-'],
-                    ['Depth', o.zmin != null && o.zmin < 0 ? o.zmin.toFixed(2) + ' ' + u : '-'],
+                    ['Cut length', o.cutLen ? (o.cutLen >= 1000 ? (o.cutLen / 1000).toFixed(2) + ' m' : Math.round(o.cutLen).toLocaleString() + ' mm') : '-'],
+                    ['Depth', o.zmin != null && o.zmin < 0 ? o.zmin.toFixed(2) + ' mm' : '-'],
                 ];
                 ot.appendChild(el('tr', {}, cells.map(([label, val]) => el('td', { 'data-label': label }, val))));
             });

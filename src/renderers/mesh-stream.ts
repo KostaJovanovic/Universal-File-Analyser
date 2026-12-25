@@ -210,7 +210,7 @@ async function eachAsciiStlTri(file: File, cb: TriFn, onProgress: (f: number) =>
   const dec = new TextDecoder('latin1');
   const v: number[] = [];
   let carry = '', open = false;
-  const num = /-?\d+\.?\d*(?:[eE][-+]?\d+)?/g;
+  const num = /[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g;
   const line = (ln: string) => {
     const s = ln.trimStart();
     const w = s.slice(0, 6).toLowerCase();
@@ -234,10 +234,13 @@ async function eachAsciiStlTri(file: File, cb: TriFn, onProgress: (f: number) =>
 }
 
 export async function streamStl(file: File, onProgress: Progress): Promise<StreamedMesh | null> {
-  const ascii = await stlIsAscii(file);
-  const each = ascii ? eachAsciiStlTri : eachBinaryStlTri;
+  let ascii = await stlIsAscii(file);
   const stats = new MeshStats();
-  await each(file, (...t) => stats.add(...t), (f) => onProgress(f, 'Measuring'));
+  const measure = () => (ascii ? eachAsciiStlTri : eachBinaryStlTri)(file, (...t) => stats.add(...t), (f) => onProgress(f, 'Measuring'));
+  await measure();
+  // A binary file that starts with "solid" and has not the exact length reads as ASCII.
+  if (ascii && !stats.count) { ascii = false; await measure(); }
+  const each = ascii ? eachAsciiStlTri : eachBinaryStlTri;
   if (!stats.count || !isFinite(stats.min[0])) return null;
   const dec = new MeshDecimator(stats.min, stats.max, MESH_STREAM_PREVIEW_TRIS);
   await each(file, (...t) => dec.add(...t), (f) => onProgress(f, 'Building the preview'));
@@ -246,8 +249,8 @@ export async function streamStl(file: File, onProgress: Progress): Promise<Strea
 
 // ---------- PLY ----------
 
-const PLY_SIZE: Record<string, number> = { char: 1, uchar: 1, int8: 1, uint8: 1, short: 2, ushort: 2, int16: 2, uint16: 2, int: 4, uint: 4, int32: 4, uint32: 4, float: 4, float32: 4, double: 8, float64: 8 };
-function plyGet(dv: DataView, off: number, t: string, le: boolean) {
+export const PLY_SIZE: Record<string, number> = { char: 1, uchar: 1, int8: 1, uint8: 1, short: 2, ushort: 2, int16: 2, uint16: 2, int: 4, uint: 4, int32: 4, uint32: 4, float: 4, float32: 4, double: 8, float64: 8 };
+export function plyGet(dv: DataView, off: number, t: string, le: boolean) {
   switch (t) {
     case 'char': case 'int8': return dv.getInt8(off);
     case 'uchar': case 'uint8': return dv.getUint8(off);
@@ -263,8 +266,9 @@ function plyGet(dv: DataView, off: number, t: string, le: boolean) {
 interface PlyProp { name: string; isList: boolean; type?: string; countType?: string; valType?: string }
 interface PlyElement { name: string; count: number; props: PlyProp[] }
 
-export async function streamPly(file: File, onProgress: Progress): Promise<StreamedMesh | { error: string } | null> {
-  const head = new Uint8Array(await file.slice(0, 1 << 16).arrayBuffer());
+// The header, from a file's first 64 KB: null when it is not one, or names no
+// vertices. xi/yi/zi are where the coordinates sit among the vertex properties.
+export function parsePlyHeader(head: Uint8Array) {
   const headStr = new TextDecoder('latin1').decode(head);
   const eh = headStr.indexOf('end_header');
   if (eh < 0) return null;
@@ -284,20 +288,26 @@ export async function streamPly(file: File, onProgress: Progress): Promise<Strea
     }
   }
   const vEl = elements.find((e) => e.name === 'vertex');
-  const fEl = elements.find((e) => e.name === 'face');
-  if (!vEl || !fEl) return null;
+  if (!vEl) return null;
+  const at = (axis: string) => vEl.props.findIndex((p) => p.name === axis);
+  return { dataStart, format, elements, vEl, fEl: elements.find((e) => e.name === 'face'), xi: at('x'), yi: at('y'), zi: at('z') };
+}
+
+export async function streamPly(file: File, onProgress: Progress): Promise<StreamedMesh | { error: string } | null> {
+  const header = parsePlyHeader(new Uint8Array(await file.slice(0, 1 << 16).arrayBuffer()));
+  if (!header || !header.fEl) return null;
+  const { dataStart, format, elements, vEl, fEl, xi, yi, zi } = header;
   if (vEl.count > PLY_STREAM_VERTS_MAX) {
     return { error: 'This PLY has ' + vEl.count.toLocaleString() + ' vertices - more than the ' + PLY_STREAM_VERTS_MAX.toLocaleString() + ' that can be held in memory to draw its faces.' };
   }
-  const xi = vEl.props.findIndex((p) => p.name === 'x');
-  const yi = vEl.props.findIndex((p) => p.name === 'y');
-  const zi = vEl.props.findIndex((p) => p.name === 'z');
   const verts = new Float32Array(vEl.count * 3);
   const stats = new MeshStats();
   let dec: MeshDecimator | null = null;
   const vmin = [Infinity, Infinity, Infinity], vmax = [-Infinity, -Infinity, -Infinity];
   const finishVerts = () => {
     for (let i = 0; i < verts.length; i += 3) {
+      // One corrupt coordinate would make the grid infinite; its triangles are skipped anyway.
+      if (!(isFinite(verts[i]) && isFinite(verts[i + 1]) && isFinite(verts[i + 2]))) continue;
       for (let k = 0; k < 3; k++) { const x = verts[i + k]; if (x < vmin[k]) vmin[k] = x; if (x > vmax[k]) vmax[k] = x; }
     }
     dec = new MeshDecimator(vmin, vmax, MESH_STREAM_PREVIEW_TRIS);

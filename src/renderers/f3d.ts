@@ -11,12 +11,10 @@
      - a count of the solid bodies and embedded appearance assets
    so dropping a design shows the model and what it is, not an "unknown blob". */
 
-import { el, row, rowHelp, h3help, fmtBytes, integrityCard, errorCard } from '../core/util.js';
-import { openZip } from './zip.js';
+import { el, row, rowHelp, h3help, fmtBytes, integrityCard, errorCard, blobImg } from '../core/util.js';
+import { openZip, type ZipHandle } from './zip.js';
 
-/** The handle openZip() hands back, and the only two entry fields this reader
-    touches. Structural on purpose: zip.js infers its own shapes. */
-type ZipHandle = Awaited<ReturnType<typeof openZip>>;
+/** The only two entry fields this reader touches. */
 interface ZipEntry { name: string; uncompSize: number; }
 
 // docstruct.type / .subtype come through as kebab-case tokens; map the common
@@ -106,7 +104,6 @@ export async function renderF3d(file: File, resultsEl: HTMLElement) {
   // ---- counts ----
   const bodies = findEntries(zip, /Breps\.BlobParts\/.*\.smb$/i).length;
   const appearances = findEntries(zip, /\.protein$/i).length;
-  const meshes = findEntries(zip, /Fusion_mesh_\d+$/i).length;
 
   // ---- identity / readout card ----
   const card = el('div', { class: 'anr-card' });
@@ -133,13 +130,10 @@ export async function renderF3d(file: File, resultsEl: HTMLElement) {
         const pv = el('div', { class: 'anr-card' });
         const [ph, phelp] = h3help('Preview', 'The thumbnail image Fusion 360 rendered and saved inside the file, so it can be shown without rebuilding the model.');
         pv.appendChild(ph); pv.appendChild(phelp);
-        const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: 'image/png' }));
-        const img = el('img', {
-          src: url, alt: 'Fusion 360 model preview', loading: 'lazy',
+        pv.appendChild(blobImg(new Blob([bytes as BlobPart], { type: 'image/png' }), {
+          alt: 'Fusion 360 model preview', loading: 'lazy',
           style: 'max-width:100%; height:auto; border:1px solid var(--rule); background:var(--surface);',
-        });
-        img.addEventListener('load', () => URL.revokeObjectURL(url), { once: true });
-        pv.appendChild(img);
+        }));
         resultsEl.insertBefore(pv, resultsEl.firstChild);
       }
     } catch (_) { /* no preview - the readout still stands */ }

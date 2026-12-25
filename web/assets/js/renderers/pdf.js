@@ -1,6 +1,6 @@
 /* Analyser - PDF module
-   Lazy-loads pdf.js from CDN, extracts metadata, text, and page thumbnails. */
-import { el, row, rowHelp, fmtBytes, errorCard, integrityCard, openOverlayBack, lightboxOpened, timeAnomalies, timeAnomalyCard, downloadBlob, crc32Hex } from '../core/util.js';
+   Lazy-loads the vendored pdf.js, extracts metadata, text, and page thumbnails. */
+import { el, row, rowHelp, fmtBytes, errorCard, integrityCard, openOverlayBack, lightboxOpened, timeAnomalies, timeAnomalyCard, downloadBlob, crc32Hex, asciiBar, copyText, loadScript } from '../core/util.js';
 import { renderPhoto, revealPhotoSection, pickOcrLanguage, ocrLangPath } from './photo.js';
 import { pagePreviewSkeleton } from './paged.js';
 import { SCAN_SMALL, PDF_RANGE_MIN, PDF_RANGE_HEAD, OCR_WORKERS, CANVAS_EDGE_MAX, PDF_LONG_MAX_PX, PDF_LONG_BAND_PX } from '../core/limits.js';
@@ -32,6 +32,14 @@ function pdfWorker(lib) {
     }
     return sharedWorker;
 }
+async function makeOcrWorker(lang) {
+    await loadScript(TESSERACT_URL);
+    return window.Tesseract.createWorker(lang, undefined, {
+        workerPath: 'assets/vendor/tesseract/worker.min.js',
+        langPath: ocrLangPath(lang),
+        corePath: 'assets/vendor/tesseract'
+    });
+}
 // Documents still open, with the results element each was drawn into. A new
 // render destroys the ones whose output is gone (or that drew into the same
 // element), so pdf.js frees their parsed data; /compare's two live columns are
@@ -57,10 +65,12 @@ function releaseStaleDocs(resultsEl) {
 let viewerSeq = 0;
 let viewerRenderTask = null;
 let viewerTextTask = null;
-// Resolve a PDF image XObject by name from a page's object store. pdf.js stores
-// these asynchronously; race against a timeout so a never-resolving name can't
-// hang the whole extraction.
-function getPdfImage(page, name) {
+// Resolve a font or image XObject by id. pdf.js keeps what several pages share
+// (fonts, repeated images) in commonObjs under a "g_" id and the rest in the page's
+// own store. Both fill asynchronously; race against a timeout so a never-resolving
+// id can't hang the whole extraction.
+function resolveObj(page, id) {
+    const store = id.startsWith('g_') ? page.commonObjs : page.objs;
     return new Promise((resolve) => {
         let done = false;
         const finish = (v) => { if (!done) {
@@ -68,11 +78,11 @@ function getPdfImage(page, name) {
             resolve(v);
         } };
         try {
-            if (page.objs.has && page.objs.has(name)) {
-                finish(page.objs.get(name));
+            if (store.has(id)) {
+                finish(store.get(id));
                 return;
             }
-            page.objs.get(name, finish);
+            store.get(id, finish);
         }
         catch (_) {
             finish(null);
@@ -201,11 +211,12 @@ async function scanRawPdf(file) {
 // ranges and this answers each with a File.slice, so a multi-GB scan opens
 // without being held in memory (twice - the old path also re-read it for the
 // raw scan). The base class is pdf.js's own; requestDataRange is the one hook.
-function fileRangeTransport(lib, file, head) {
+// A slice that cannot be read goes to onFail: pdf.js would wait for it for ever.
+function fileRangeTransport(lib, file, head, onFail) {
     const Base = lib.PDFDataRangeTransport;
     class FileRange extends Base {
         requestDataRange(begin, end) {
-            file.slice(begin, end).arrayBuffer().then((b) => { this.onDataRange(begin, new Uint8Array(b)); }, () => { });
+            file.slice(begin, end).arrayBuffer().then((b) => { this.onDataRange(begin, new Uint8Array(b)); }, onFail);
         }
     }
     return new FileRange(file.size, head);
@@ -392,9 +403,15 @@ export async function renderPdf(file, resultsEl, opts = {}) {
         // isEvalSupported: false - pdf.js would otherwise compile font glyph paths
         // into a Function; with it on, a crafted FontMatrix runs script in this page
         // (CVE-2024-4367). Every getDocument() call must pass it.
-        if (file.size > PDF_RANGE_MIN && lib.PDFDataRangeTransport) {
+        let readFailed = null;
+        if (file.size > PDF_RANGE_MIN) {
             const head = new Uint8Array(await file.slice(0, PDF_RANGE_HEAD).arrayBuffer());
-            docEntry.task = lib.getDocument({ range: fileRangeTransport(lib, file, head), length: file.size,
+            let onFail;
+            readFailed = new Promise((_, reject) => {
+                onFail = (e) => { reject(e); docEntry.task.destroy().catch(() => { }); };
+            });
+            readFailed.catch(() => { }); // a read can also fail after the document has opened
+            docEntry.task = lib.getDocument({ range: fileRangeTransport(lib, file, head, onFail), length: file.size,
                 disableAutoFetch: true, disableStream: true, isEvalSupported: false, worker: pdfWorker(lib) || undefined });
         }
         else {
@@ -402,7 +419,7 @@ export async function renderPdf(file, resultsEl, opts = {}) {
             docEntry.task = lib.getDocument({ data: buf, isEvalSupported: false, worker: pdfWorker(lib) || undefined });
         }
         openDocs.push(docEntry);
-        pdf = await docEntry.task.promise;
+        pdf = await (readFailed ? Promise.race([docEntry.task.promise, readFailed]) : docEntry.task.promise);
     }
     catch (e) {
         const idx = openDocs.indexOf(docEntry);
@@ -576,9 +593,12 @@ export async function renderPdf(file, resultsEl, opts = {}) {
                 { label: 'obfuscation', re: /\b(?:eval|unescape|String\.fromCharCode|util\.byteToChar)\s*\(?/i },
                 { label: 'crypto', re: /\b(?:encrypt|decrypt|Crypt)\b/i },
             ];
-            // Trigger names that fire automatically (no user choice) - the dangerous ones.
+            // Every document-level script runs by itself. pdf.js keys it by its event, or
+            // by its own name when it comes from the /JavaScript name tree, whose scripts
+            // all run as the document opens.
             const AUTO_TRIGGERS = { OpenAction: 'Document open', WillPrint: 'Before print', DidPrint: 'After print', WillSave: 'Before save', DidSave: 'After save', WillClose: 'Before close' };
-            const triggerLabel = (k) => AUTO_TRIGGERS[k] ? AUTO_TRIGGERS[k] + ' (auto-run)' : 'Named script: ' + k;
+            const triggerOf = (k) => Object.hasOwn(AUTO_TRIGGERS, k) ? AUTO_TRIGGERS[k] : 'Document open';
+            const triggerLabel = (k) => triggerOf(k) + ' (auto-run)' + (Object.hasOwn(AUTO_TRIGGERS, k) ? '' : ': ' + k);
             const actions = []; // { trigger, source, flags }
             const seen = new Set();
             const pushAction = (k, s) => {
@@ -601,19 +621,9 @@ export async function renderPdf(file, resultsEl, opts = {}) {
                     }
             }
             catch (_) { }
-            try {
-                if (typeof pdf.getOpenAction === 'function') {
-                    const oa = await pdf.getOpenAction().catch(() => null);
-                    if (oa && oa.action === 'JavaScript')
-                        pushAction('OpenAction', oa.jsCode || '(script present, source not exposed)');
-                }
-            }
-            catch (_) { }
             if (actions.length) {
                 addRow(rowHelp('Embedded JavaScript', '⚠ yes (' + actions.length + ' action' + (actions.length === 1 ? '' : 's') + ')', 'This PDF contains JavaScript - small programs a PDF viewer might run. They can be harmless (for example making a form work), but are also a common way to deliver malware, so treat unexpected ones with caution.'));
-                const autoRun = actions.filter((a) => AUTO_TRIGGERS[a.trigger]);
-                if (autoRun.length)
-                    addRow(rowHelp('Auto-run scripts', '⚠ ' + [...new Set(autoRun.map((a) => AUTO_TRIGGERS[a.trigger]))].join(', '), 'These scripts start on their own when the named thing happens (such as simply opening the file), without you doing anything - the riskiest kind.'));
+                addRow(rowHelp('Auto-run scripts', '⚠ ' + [...new Set(actions.map((a) => triggerOf(a.trigger)))].join(', '), 'These scripts start on their own when the named thing happens (such as simply opening the file), without you doing anything - the riskiest kind.'));
                 const allFlags = [...new Set(actions.flatMap((a) => a.flags))];
                 if (allFlags.length)
                     addRow(rowHelp('Suspicious patterns', '⚠ ' + allFlags.join(', '), 'An automated scan of the scripts spotted commands linked to: ' + allFlags.join(', ') + ' - higher-risk actions such as contacting the internet, reading or writing files, launching other programs, or deliberately scrambling the code to hide what it does.'));
@@ -632,15 +642,14 @@ export async function renderPdf(file, resultsEl, opts = {}) {
         catch (_) { }
         // -- Permissions / encryption --
         try {
-            const encrypted = !!(meta && (meta.IsEncrypted || meta.Encrypted));
             let perms = null;
             try {
                 perms = await pdf.getPermissions().catch(() => null);
             }
             catch (_) { }
-            // getPermissions() returns a non-null array only when usage is restricted.
-            if (encrypted || Array.isArray(perms)) {
-                addRow(rowHelp('Encrypted', encrypted ? 'yes' : 'no', 'Whether the PDF is encrypted (its contents scrambled for protection). An encrypted PDF may still open without asking for a password, yet block certain actions such as printing, copying text, or editing.'));
+            // Both exist only when the file has an Encrypt dictionary.
+            if ((meta && meta.EncryptFilterName) || Array.isArray(perms)) {
+                addRow(rowHelp('Encrypted', 'yes', 'Whether the PDF is encrypted (its contents scrambled for protection). An encrypted PDF may still open without asking for a password, yet block certain actions such as printing, copying text, or editing.'));
             }
             if (Array.isArray(perms) && lib.PermissionFlag) {
                 const PF = lib.PermissionFlag;
@@ -718,29 +727,9 @@ export async function renderPdf(file, resultsEl, opts = {}) {
         }
         catch (_) { }
         // -- Fonts (distinct fonts used across the first pages) --
-        // pdf.js loads each font into page.commonObjs keyed by the id seen in the
-        // setFont operator; resolve those (with a timeout, like image XObjects).
         try {
             const cap = Math.min(pdf.numPages, 15);
             const fonts = new Map(); // id -> { name, embedded, type }
-            const resolveFont = (page, id) => new Promise((resolve) => {
-                let done = false;
-                const finish = (v) => { if (!done) {
-                    done = true;
-                    resolve(v);
-                } };
-                try {
-                    if (page.commonObjs.has && page.commonObjs.has(id)) {
-                        finish(page.commonObjs.get(id));
-                        return;
-                    }
-                    page.commonObjs.get(id, finish);
-                }
-                catch (_) {
-                    finish(null);
-                }
-                setTimeout(() => finish(null), 3000);
-            });
             for (let i = 1; i <= cap; i++) {
                 try {
                     const page = await pdf.getPage(i);
@@ -756,7 +745,7 @@ export async function renderPdf(file, resultsEl, opts = {}) {
                     for (const id of ids) {
                         if (fonts.has(id))
                             continue;
-                        const fo = await resolveFont(page, id);
+                        const fo = await resolveObj(page, id);
                         if (!fo)
                             continue;
                         // Strip the 6-letter subset prefix (e.g. "ABCDEF+Arial").
@@ -859,13 +848,7 @@ export async function renderPdf(file, resultsEl, opts = {}) {
             if (pt.text && pt.text !== '(could not extract text)') {
                 const copyBtn = el('button', { type: 'button', class: 'anr-btn anr-btn-sm' }, 'Copy');
                 copyBtn.addEventListener('click', async () => {
-                    try {
-                        await navigator.clipboard.writeText(pt.text);
-                        copyBtn.textContent = 'Copied';
-                    }
-                    catch (_) {
-                        copyBtn.textContent = 'Failed';
-                    }
+                    copyBtn.textContent = await copyText(pt.text) ? 'Copied' : 'Failed';
                     setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
                 });
                 head.appendChild(copyBtn);
@@ -1184,27 +1167,19 @@ export async function renderPdf(file, resultsEl, opts = {}) {
                 if (seq !== viewerSeq)
                     return;
                 const vp = pg.getViewport({ scale: cssScale });
-                // pdf.js 4.1+ replaced renderTextLayer() with the TextLayer class.
-                if (lib.TextLayer) {
-                    const layer = new lib.TextLayer({ textContentSource: tc, container: textLayer, viewport: vp });
-                    viewerTextTask = layer;
-                    try {
-                        await layer.render();
-                    }
-                    finally {
-                        // TextLayer measures glyphs on a canvas it appends to <body>; pdf.js's
-                        // own stylesheet hides it, ours does not, so hide and release it here.
-                        document.querySelectorAll('body > canvas.hiddenCanvasElement').forEach((c) => { c.style.display = 'none'; });
-                        try {
-                            lib.TextLayer.cleanup && lib.TextLayer.cleanup();
-                        }
-                        catch (_) { /* ignore */ }
-                    }
+                const layer = new lib.TextLayer({ textContentSource: tc, container: textLayer, viewport: vp });
+                viewerTextTask = layer;
+                try {
+                    await layer.render();
                 }
-                else {
-                    const task = lib.renderTextLayer({ textContentSource: tc, container: textLayer, viewport: vp });
-                    viewerTextTask = task;
-                    await (task && task.promise ? task.promise : task);
+                finally {
+                    // TextLayer measures glyphs on a canvas it appends to <body>; pdf.js's
+                    // own stylesheet hides it, ours does not, so hide and release it here.
+                    document.querySelectorAll('body > canvas.hiddenCanvasElement').forEach((c) => { c.style.display = 'none'; });
+                    try {
+                        lib.TextLayer.cleanup();
+                    }
+                    catch (_) { /* ignore */ }
                 }
             }
             catch (_) { /* page just won't be selectable */ }
@@ -1711,12 +1686,8 @@ export async function renderPdf(file, resultsEl, opts = {}) {
                 try {
                     const cv = await renderPageHiRes(pageNum);
                     cv.toBlob((blob) => {
-                        const url = URL.createObjectURL(blob);
-                        const a = el('a', { href: url, download: file.name.replace(/\.pdf$/i, '') + '-page-' + pageNum + '.png' });
-                        document.body.appendChild(a);
-                        a.click();
-                        a.remove();
-                        setTimeout(() => URL.revokeObjectURL(url), 1000);
+                        if (blob)
+                            downloadBlob(file.name.replace(/\.pdf$/i, '') + '-page-' + pageNum + '.png', blob);
                         pngBtn.textContent = 'PNG';
                     }, 'image/png');
                 }
@@ -1749,17 +1720,8 @@ export async function renderPdf(file, resultsEl, opts = {}) {
                     return;
                 ocrBtn.textContent = '…';
                 try {
-                    if (!window.Tesseract) {
-                        const s = document.createElement('script');
-                        s.src = TESSERACT_URL;
-                        await new Promise((res, rej) => { s.onload = res; s.onerror = rej; document.head.appendChild(s); });
-                    }
                     const cv = await renderPageHiRes(pageNum);
-                    const worker = await window.Tesseract.createWorker(lang, undefined, {
-                        workerPath: 'assets/vendor/tesseract/worker.min.js',
-                        langPath: ocrLangPath(lang),
-                        corePath: 'assets/vendor/tesseract'
-                    });
+                    const worker = await makeOcrWorker(lang);
                     const result = await worker.recognize(cv);
                     await worker.terminate();
                     showOcrOverlay(pageNum, (result.data.text || '').trim());
@@ -1780,7 +1742,9 @@ export async function renderPdf(file, resultsEl, opts = {}) {
             }
             thumbContainer.appendChild(wrapper);
         }
-        catch (_) { }
+        catch (_) {
+            thumbContainer.appendChild(el('div', { class: 'anr-hint', style: 'font-size:12px;align-self:center;' }, 'Page ' + pageNum + ' could not be drawn'));
+        }
     }
     for (let i = 1; i <= initialPages; i++)
         await renderThumb(i);
@@ -1811,21 +1775,18 @@ export async function renderPdf(file, resultsEl, opts = {}) {
             thumbMoreBtn.textContent = `Show next 3 pages (${thumbsRendered}/${pdf.numPages})`;
         }
     }
-    thumbMoreBtn.addEventListener('click', async () => {
-        const end = Math.min(thumbsRendered + 3, pdf.numPages);
+    // Both buttons are off while pages draw, so a second click cannot start again
+    // from the same page.
+    async function showThumbs(end) {
+        thumbMoreBtn.disabled = thumbAllBtn.disabled = true;
         for (let i = thumbsRendered + 1; i <= end; i++)
             await renderThumb(i);
         thumbsRendered = end;
+        thumbMoreBtn.disabled = thumbAllBtn.disabled = false;
         updateThumbBtns();
-    });
-    thumbAllBtn.addEventListener('click', async () => {
-        thumbAllBtn.disabled = true;
-        thumbMoreBtn.disabled = true;
-        for (let i = thumbsRendered + 1; i <= pdf.numPages; i++)
-            await renderThumb(i);
-        thumbsRendered = pdf.numPages;
-        updateThumbBtns();
-    });
+    }
+    thumbMoreBtn.addEventListener('click', () => showThumbs(Math.min(thumbsRendered + 3, pdf.numPages)));
+    thumbAllBtn.addEventListener('click', () => showThumbs(pdf.numPages));
     thumbBtnRow.appendChild(thumbMoreBtn);
     thumbBtnRow.appendChild(thumbAllBtn);
     thumbBtnRow.appendChild(longBtn);
@@ -1866,7 +1827,7 @@ export async function renderPdf(file, resultsEl, opts = {}) {
                     if (typeof name !== 'string' || seen.has(name))
                         continue;
                     seen.add(name);
-                    const imgObj = await getPdfImage(page, name);
+                    const imgObj = await resolveObj(page, name);
                     const cv = imgObj && pdfImageToCanvas(imgObj);
                     if (!cv)
                         continue;
@@ -1880,14 +1841,8 @@ export async function renderPdf(file, resultsEl, opts = {}) {
                     link.appendChild(el('div', { style: 'margin-top:4px;' }, cv.width + '×' + cv.height));
                     link.addEventListener('click', (e) => {
                         e.preventDefault();
-                        cv.toBlob((b) => {
-                            const url = URL.createObjectURL(b);
-                            const a = el('a', { href: url, download: link.getAttribute('download') });
-                            document.body.appendChild(a);
-                            a.click();
-                            a.remove();
-                            setTimeout(() => URL.revokeObjectURL(url), 1000);
-                        }, 'image/png');
+                        cv.toBlob((b) => { if (b)
+                            downloadBlob(link.download, b); }, 'image/png');
                     });
                     const wrap = el('div', { style: 'text-align:center;' }, [link]);
                     const aBtn = el('button', { type: 'button', class: 'anr-btn anr-btn-sm', style: 'margin-top:4px;' }, 'Analyse');
@@ -1899,7 +1854,7 @@ export async function renderPdf(file, resultsEl, opts = {}) {
                             return;
                         if (window._anrPushNav) {
                             window._anrPushNav(file.name || 'PDF', () => { if (window._anrHandleFile)
-                                window._anrHandleFile(file, {}); });
+                                window._anrHandleFile(file, { nested: true, restore: true }); });
                         }
                         window._anrHandleFile(new File([b], 'pdf-image.png', { type: 'image/png' }), { nested: true });
                     }, 'image/png'));
@@ -1923,7 +1878,7 @@ export async function renderPdf(file, resultsEl, opts = {}) {
     const ocrDet = el('details');
     ocrDet.appendChild(el('summary', {}, 'OCR - Scan pages as images'));
     const ocrContent = el('div');
-    const ocrBarEl = el('div', { class: 'anr-progress-bar' });
+    const ocrBarEl = asciiBar({ fit: true });
     const ocrLabelEl = el('div', { class: 'anr-progress-label' }, 'Ready');
     const ocrProgress = el('div', { class: 'anr-progress', style: 'display:none;' }, [ocrBarEl, ocrLabelEl]);
     ocrContent.appendChild(ocrProgress);
@@ -1941,12 +1896,6 @@ export async function renderPdf(file, resultsEl, opts = {}) {
     ocrDet.appendChild(ocrContent);
     ocrCard.appendChild(ocrDet);
     resultsEl.appendChild(ocrCard);
-    function setOcrBar(frac) {
-        const ch = parseFloat(getComputedStyle(ocrBarEl).fontSize) * 0.6 || 8;
-        const total = Math.max(10, Math.floor((ocrBarEl.parentElement.clientWidth - ch * 2) / ch));
-        const filled = Math.round(Math.max(0, Math.min(1, frac)) * total);
-        ocrBarEl.innerHTML = '[<span class="anr-bar-fill">' + '/'.repeat(filled) + '</span>' + ' '.repeat(total - filled) + ']';
-    }
     let ocrPageTexts = [];
     let ocrVisible = 0;
     let ocrBusy = false;
@@ -1984,13 +1933,18 @@ export async function renderPdf(file, resultsEl, opts = {}) {
         ocrOutput.textContent = '';
         // Load Tesseract
         ocrLabelEl.textContent = 'Loading Tesseract.js…';
-        setOcrBar(0);
-        if (!window.Tesseract) {
-            const s = document.createElement('script');
-            s.src = TESSERACT_URL;
-            await new Promise((res, rej) => { s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+        ocrBarEl.set(0);
+        try {
+            await loadScript(TESSERACT_URL);
         }
-        const T = window.Tesseract;
+        catch (_) {
+            ocrLabelEl.textContent = 'Could not load the OCR engine. Check your connection and try again.';
+            ocrOutput.hidden = true;
+            ocrRunBtn.textContent = 'Scan all pages';
+            ocrRunBtn.disabled = false;
+            ocrBusy = false;
+            return;
+        }
         // A small pool of workers (OCR_WORKERS, from limits.ts) each takes the next
         // page until none are left. A worker is created once and kept for the run:
         // starting one loads the engine and the language data, which used to be
@@ -1998,11 +1952,6 @@ export async function renderPdf(file, resultsEl, opts = {}) {
         // broken worker cannot spoil the pages after it.
         const total = pdf.numPages;
         const texts = new Array(total);
-        const makeWorker = () => T.createWorker(ocrLang, undefined, {
-            workerPath: 'assets/vendor/tesseract/worker.min.js',
-            langPath: ocrLangPath(ocrLang),
-            corePath: 'assets/vendor/tesseract'
-        });
         let next = 1, done = 0;
         ocrLabelEl.textContent = 'Scanning page 1 / ' + total + '…';
         const lane = async () => {
@@ -2010,16 +1959,9 @@ export async function renderPdf(file, resultsEl, opts = {}) {
             while (next <= total) {
                 const i = next++;
                 try {
-                    const page = await pdf.getPage(i);
-                    const vp = page.getViewport({ scale: 1 });
-                    const scale = Math.min(3, 2000 / Math.max(vp.width, vp.height));
-                    const scaled = page.getViewport({ scale });
-                    const cv = document.createElement('canvas');
-                    cv.width = Math.floor(scaled.width);
-                    cv.height = Math.floor(scaled.height);
-                    await page.render({ canvasContext: cv.getContext('2d'), viewport: scaled }).promise;
+                    const cv = await renderPageHiRes(i);
                     if (!worker)
-                        worker = await makeWorker();
+                        worker = await makeOcrWorker(ocrLang);
                     const result = await worker.recognize(cv);
                     cv.width = cv.height = 0;
                     const text = (result.data.text || '').trim();
@@ -2037,7 +1979,7 @@ export async function renderPdf(file, resultsEl, opts = {}) {
                 }
                 done++;
                 ocrLabelEl.textContent = 'Scanning page ' + Math.min(done + 1, total) + ' / ' + total + '…';
-                setOcrBar(done / total);
+                ocrBarEl.set(done / total);
             }
             if (worker) {
                 try {
@@ -2048,7 +1990,7 @@ export async function renderPdf(file, resultsEl, opts = {}) {
         };
         await Promise.all(Array.from({ length: Math.min(OCR_WORKERS, total) }, lane));
         ocrPageTexts = texts;
-        setOcrBar(1);
+        ocrBarEl.set(1);
         ocrLabelEl.textContent = 'Done - ' + total + ' pages scanned';
         ocrVisible = Math.min(3, ocrPageTexts.length);
         renderOcrVisible();

@@ -50,7 +50,7 @@ export function update(dt: number) {
   for (let i = ripples.length - 1; i >= 0; i--) { ripples[i].p += dt / RIPPLE_DUR; if (ripples[i].p >= 1) ripples.splice(i, 1); }
 
   // Timed weapon power-ups revert to the normal cannon when they run out.
-  if (g.weaponTimer > 0 && !g.sbInfinite && !g.gunsOff) { g.weaponTimer -= dt; if (g.weaponTimer <= 0) { g.weapon = 'normal'; g.weaponTimer = 0; g.homingLeft = 0; } }
+  if (g.weaponTimer > 0 && !g.sbInfinite && !g.gunsOff) { g.weaponTimer -= dt; if (g.weaponTimer <= 0) { g.weapon = 'normal'; g.weaponTimer = 0; g.homingLeft = 0; g.fireCd = 0; } }
   if (g.shield > 0 && !g.sbInfinite) g.shield -= dt;
   if (g.timeWarp > 0 && !g.sbInfinite) g.timeWarp -= dt;   // bullet-time buff winds down
   if (g.ramHitCd > 0) g.ramHitCd -= dt;
@@ -291,7 +291,7 @@ export function update(dt: number) {
   updateUfos(wdt);      // move/fade the roaming UFOs and check their lethal contact (slowed under Time Warp)
   updateMissiles(dt);   // home + detonate any homing missiles in flight (player asset - real time)
   updateDrones(dt);     // move/fire the drone wingmen and check their contacts (player asset - real time)
-  updateBoss(wdt);      // move the boss, check its lethal contact, handle its death (slowed under Time Warp)
+  updateBoss(g.boss && g.boss.dying ? dt : wdt);   // move the boss, check its lethal contact, handle its death (slowed under Time Warp, except the death cinematic)
   updateSingularities(dt);   // black holes drag asteroids/UFOs into their core and crush them
 
   // Asteroid -> ship. With the ram up the ship is unharmed and smashes head-on hits;
@@ -320,7 +320,7 @@ export function update(dt: number) {
 
 // Singularity black holes: each drags nearby asteroids and reward UFOs toward its core and
 // crushes whatever reaches it, and lightly chips a boss's vulnerable nodes (floored at 1 hp,
-// like the nuke, so it can never land the killing blow). The ship is unaffected.
+// like the nuke, so it can never land the killing blow). It tugs at the ship but never harms it.
 function updateSingularities(dt: number) {
   const S = g.S, sings = g.singularities;
   if (!sings.length) return;

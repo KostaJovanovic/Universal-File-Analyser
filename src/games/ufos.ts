@@ -5,7 +5,7 @@
    are lethal on contact and never shoot. */
 
 import { TAU, rand, pick, UFO_PATTERNS, UFO_REWARD_COLOR, UFO_AMBIENT_COLOR } from './config.js';
-import { g, immortal, saveHi } from './state.js';
+import { g, immortal, addScore } from './state.js';
 import { burst, makePowerup, loseLife } from './world.js';
 
 export function ufoPathPos(u: { pattern: string; rot: number; t: number }) {
@@ -71,10 +71,7 @@ export function damageUfo(ui: number, dmg: number) {
   u.hp -= dmg;
   burst(u.x, u.y, u.color, { count: 4, speed: 70, life: 0.3 });
   if (u.hp <= 0) {
-    if (!g.sandbox) {
-      g.score += 200;
-      if (g.score > g.highScore) { g.highScore = g.score; g.newHigh = true; saveHi(); }
-    }
+    addScore(200);
     burst(u.x, u.y, u.color, { count: 16, speed: 150, life: 0.7, lines: true });
     burst(u.x, u.y, g.ACCENT, { count: 10, speed: 110, life: 0.5 });
     g.powerups.push(makePowerup(u.x, u.y));   // guaranteed reward drop

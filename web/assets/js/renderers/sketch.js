@@ -20,7 +20,7 @@
    system actually leans on. And the text is the copy: reviewing a design usually
    means reading it, and the strings are otherwise buried several levels down in
    attributedString objects. */
-import { el, row, rowHelp, h3help, errorCard, fmtBytes } from '../core/util.js';
+import { blobImg, el, row, rowHelp, h3help, errorCard, fmtBytes } from '../core/util.js';
 import { openZip } from './zip.js';
 import { buildEmbeddedImagesCard } from './embedded-images.js';
 import { SKETCH_LAYER_MAX, EMBEDDED_IMAGES_MAX } from '../core/limits.js';
@@ -137,17 +137,19 @@ export async function renderSketch(file, resultsEl) {
     }
     const doc = { pages: [], masters: [], instanceCounts: {}, texts: [], counts: {}, total: 0, truncated: false };
     const pageFiles = zip.match(/^pages\/.+\.json$/i);
+    let unread = 0;
     for (const e of pageFiles) {
         try {
             const json = JSON.parse((await zip.text(e.name)) || 'null');
-            if (!json)
-                continue;
-            const pageName = typeof json.name === 'string' ? json.name : e.name;
-            const n = walk(json, doc, pageName);
+            const n = walk(json, doc, json && typeof json.name === 'string' ? json.name : e.name);
             if (n)
                 doc.pages.push(n);
+            else if (!doc.truncated)
+                unread++;
         }
-        catch (_) { /* one unreadable page shouldn't lose the rest */ }
+        catch (_) {
+            unread++; /* one unreadable page shouldn't lose the rest */
+        }
     }
     if (!doc.pages.length && !pageFiles.length) {
         resultsEl.appendChild(errorCard('This does not look like a Sketch document - no pages/ entries inside.'));
@@ -167,7 +169,7 @@ export async function renderSketch(file, resultsEl) {
         tbl.appendChild(rowHelp('Document commit', String(meta.commit).slice(0, 12), 'Sketch versions its document format; this identifies the exact build of the file format, not the design.'));
     if (meta.variant)
         tbl.appendChild(row('Variant', String(meta.variant)));
-    tbl.appendChild(row('Pages', String(doc.pages.length)));
+    tbl.appendChild(row('Pages', doc.pages.length + (unread ? ' (' + unread + ' could not be read)' : '')));
     const artboards = doc.counts.artboard || 0;
     if (artboards)
         tbl.appendChild(row('Artboards', String(artboards)));
@@ -206,10 +208,7 @@ export async function renderSketch(file, resultsEl) {
                 const pv = el('div', { class: 'anr-card' });
                 pv.appendChild(el('h3', {}, 'Preview'));
                 pv.appendChild(el('p', { class: 'anr-hint' }, 'The picture Sketch saved into the file - the last page as it was left, not a render of the vector data.'));
-                const img = el('img', { alt: 'Sketch document preview' });
-                img.src = URL.createObjectURL(blob);
-                img.addEventListener('load', () => URL.revokeObjectURL(img.src), { once: true });
-                pv.appendChild(el('div', { class: 'anr-preview' }, [img]));
+                pv.appendChild(el('div', { class: 'anr-preview' }, [blobImg(blob, { alt: 'Sketch document preview' })]));
                 resultsEl.appendChild(pv);
             }
         }
@@ -266,9 +265,9 @@ export async function renderSketch(file, resultsEl) {
     }
     // ---- Placed bitmaps ----
     try {
-        const imgEntries = zip.match(/^images\/.+\.(png|jpe?g)$/i).slice(0, EMBEDDED_IMAGES_MAX);
+        const imgEntries = zip.match(/^images\/.+\.(png|jpe?g)$/i);
         const items = [];
-        for (const e of imgEntries) {
+        for (const e of imgEntries.slice(0, EMBEDDED_IMAGES_MAX)) {
             const bytes = await zip.bytes(e.name);
             if (!bytes)
                 continue;
@@ -282,7 +281,7 @@ export async function renderSketch(file, resultsEl) {
         }
         if (items.length) {
             resultsEl.appendChild(buildEmbeddedImagesCard({
-                title: 'Placed images (' + items.length + ')',
+                title: 'Placed images (' + items.length + (imgEntries.length > items.length ? ' of ' + imgEntries.length : '') + ')',
                 help: 'The bitmaps placed into the design, stored whole inside the package. They are named by content hash rather than by the file they came from, so an image used on five artboards is stored once.',
                 items, resultsEl, sourceFile: file,
             }));

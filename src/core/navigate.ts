@@ -9,9 +9,8 @@
     return;
   }
 
-  // The path we're currently showing. Hash-only history changes (the sticky
-  // #photo / #audio / #video nav strip, and back/forward across those) keep this
-  // value, so popstate can tell a same-page scroll from a real page change.
+  // The path we're currently showing. Hash-only history changes (an /about section
+  // link, a patch-note anchor, and back/forward across those) keep this value, so popstate can tell a same-page scroll from a real page change.
   var currentPath = location.pathname;
 
   function isHomePath(path: string) { return path === '/' || path === '/index.html'; }
@@ -87,11 +86,16 @@
     }
   }
 
+  // Bumped by every navigation, so a slow page that arrives late is dropped.
+  var navSeq = 0;
+
   function navigateTo(url: string, push: boolean) {
+    var seq = ++navSeq;
     var arrivingHome = isHomePath(new URL(url, location.href).pathname);
     fetch(url)
       .then(function (r) { return r.text(); })
       .then(function (html) {
+        if (seq !== navSeq) return;
         var doc = new DOMParser().parseFromString(html, 'text/html');
         document.startViewTransition(function () {
           swap(doc, arrivingHome);
@@ -113,6 +117,7 @@
         });
       })
       .catch(function () {
+        if (seq !== navSeq) return;
         if (push) location.href = url;
         else location.reload();
       });
@@ -161,8 +166,8 @@
   });
 
   window.addEventListener('popstate', function () {
-    // A hash-only move within the same document (the #photo/#audio/#video nav
-    // strip, or going back/forward across those jumps) must stay a native scroll.
+    // A hash-only move within the same document (an /about section or
+    // patch-note link, or back/forward across those jumps) must stay a native scroll.
     // Re-fetching and swapping the page here would tear down the live analysis
     // results, players and blob URLs. Only swap when the path itself changed.
     if (location.pathname === currentPath) return;

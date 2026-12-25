@@ -7,56 +7,23 @@ import { looksLikeGyroCsv, renderGyroCsv } from './gcsv.js';
 import { percentile, inferColumnTypes, columnValues, parseDateValue, looksMonthFirst } from '../lib/table-stats.js';
 import { CSV_FULL_MAX, CSV_STREAM_CHUNK, CSV_KEEP_CHARS } from '../core/limits.js';
 
-// Quote-aware CSV/TSV parser. Walks the whole text in a single pass so a
-// quoted field may contain the delimiter, CR/LF newlines, or escaped ""
-// quotes without breaking the row boundaries. (The previous version split the
-// text into lines BEFORE parsing quotes, which silently mangled any quoted
-// field that spanned a newline - a common case in exported spreadsheets.)
+// The whole text at once.
 function parseCsv(text: string, delim: string) {
   const rows: string[][] = [];
-  let row: string[] = [];
-  let cur = '';
-  let inQuote = false;
-  const endField = () => { row.push(cur); cur = ''; };
-  // A record made of a single blank field is an empty line - drop it, matching
-  // the old `.filter(l => l.trim())` behaviour.
-  const endRow = () => {
-    endField();
-    if (!(row.length === 1 && row[0].trim() === '')) rows.push(row);
-    row = [];
-  };
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inQuote) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') { cur += '"'; i++; }  // escaped quote
-        else inQuote = false;
-      } else {
-        cur += ch;
-      }
-    } else if (ch === '"') {
-      inQuote = true;
-    } else if (ch === delim) {
-      endField();
-    } else if (ch === '\r') {
-      if (text[i + 1] === '\n') i++;                   // swallow CRLF as one break
-      endRow();
-    } else if (ch === '\n') {
-      endRow();
-    } else {
-      cur += ch;
-    }
-  }
-  // Flush a trailing record that wasn't terminated by a newline.
-  if (cur !== '' || row.length > 0) endRow();
+  const parser = csvStreamParser(delim, (r) => { rows.push(r); });
+  parser.feed(text);
+  parser.end();
   return rows;
 }
 
-// The same parser as a state machine fed text a chunk at a time, for files too
-// large to hold as one string. Identical rules; the two things that can straddle
-// a chunk edge - a CR whose LF is in the next chunk, and a quote inside a quoted
-// field that may be the first half of an escaped "" - are carried as flags.
-// Plain runs are copied with slice rather than one character at a time.
+// Quote-aware CSV/TSV parser: a quoted field may contain the delimiter, CR/LF
+// newlines, or escaped "" quotes without breaking the row boundaries. A record
+// made of a single blank field is an empty line and is dropped. A state machine
+// fed text a chunk at a time, for files too large to hold as one string; the two
+// things that can straddle a chunk edge - a CR whose LF is in the next chunk, and
+// a quote inside a quoted field that may be the first half of an escaped "" - are
+// carried as flags. Plain runs are copied with slice rather than one character at
+// a time.
 function csvStreamParser(delim: string, onRow: (r: string[]) => void) {
   const D = delim.charCodeAt(0);
   let row: string[] = [];
@@ -140,7 +107,7 @@ function num(n: number) {
 // median, text cardinality + top values, date ranges, and a data-quality
 // section (ragged rows, duplicates, BOM/line-endings, delimiter confidence).
 function buildProfile(card: HTMLDivElement, ctx: any) {
-  const { headers, dataRows, colCount, colTypes, totalRows, hasHeader, delimiter, hasBom, lineEnding } = ctx;
+  const { headers, dataRows, colCount, colTypes, delimiter, hasBom, lineEnding } = ctx;
 
   // Cap the heavy passes so a giant file stays responsive.
   const SAMPLE_CAP = 50000;
@@ -280,11 +247,7 @@ function buildProfile(card: HTMLDivElement, ctx: any) {
   }
 
   // Delimiter confidence: share of data rows split into exactly `expected` cols.
-  let consistent = 0;
-  for (const r of dataRows) {
-    if (r.length === expected) consistent++;
-  }
-  const conf = dataRows.length ? Math.round((consistent / dataRows.length) * 100) : 100;
+  const conf = dataRows.length ? Math.round(((dataRows.length - ragged) / dataRows.length) * 100) : 100;
 
   const issues = [];
   if (ragged > 0) {
@@ -338,13 +301,13 @@ function fmtStep(ms: number) {
   return Math.round(ms / 1000) + ' seconds';
 }
 
-// Decode a CSV's bytes. Excel's "Unicode text" export is UTF-16 with a BOM,
+// Decode a CSV's bytes (subtitles.ts uses it too). Excel's "Unicode text" export is UTF-16 with a BOM,
 // and its plain "CSV" export is the Windows ANSI code page, so UTF-8 is only
 // the first guess: a UTF-16 BOM picks UTF-16, and bytes that are not valid
 // UTF-8 fall back to windows-1252 rather than turning every accented letter
 // into U+FFFD. A UTF-8 BOM is kept as U+FEFF, as File.text() always did, so
 // the BOM check below still sees it.
-function decodeCsvBytes(b: Uint8Array): { text: string; encoding: string } {
+export function decodeCsvBytes(b: Uint8Array): { text: string; encoding: string } {
   if (b.length >= 2 && b[0] === 0xff && b[1] === 0xfe) return { text: new TextDecoder('utf-16le').decode(b), encoding: 'UTF-16 LE' };
   if (b.length >= 2 && b[0] === 0xfe && b[1] === 0xff) return { text: new TextDecoder('utf-16be').decode(b), encoding: 'UTF-16 BE' };
   try {
@@ -393,8 +356,9 @@ export async function renderCsv(file: File, resultsEl: HTMLElement) {
   if (hasBom) text = text.slice(1);
 
   // A gyro / accelerometer CSV (e.g. exported from a video's gyro track) - draw
-  // the traces on a timeline instead of a generic column table.
-  if (looksLikeGyroCsv(text)) { await renderGyroCsv(file, resultsEl, text); return; }
+  // the traces on a timeline instead of a generic column table. One with no time
+  // column it knows stays a table.
+  if (looksLikeGyroCsv(text) && renderGyroCsv(file, resultsEl, text)) return;
   const crlfCount = (text.match(/\r\n/g) || []).length;
   const lfOnly = (text.match(/[^\r]\n/g) || []).length + (text[0] === '\n' ? 1 : 0);
   let lineEnding;
@@ -425,7 +389,7 @@ export async function renderCsv(file: File, resultsEl: HTMLElement) {
   const tkHost = el('div');
   resultsEl.appendChild(tkHost);
   import('./tablekit.js').then(({ mountTableKit }) => {
-    mountTableKit(tkHost, { headers: wbHeaders, rows: wbRows, totalRows: wbRows.length });
+    mountTableKit(tkHost, { headers: wbHeaders, rows: wbRows });
   }).catch(() => { /* workbench is additive - ignore load failure */ });
 
   // --- Stats card ---
@@ -495,7 +459,7 @@ export async function renderCsv(file: File, resultsEl: HTMLElement) {
     try {
       buildProfile(statsCard, {
         headers, dataRows, colCount, colTypes,
-        totalRows, hasHeader, delimiter, hasBom, lineEnding,
+        delimiter, hasBom, lineEnding,
       });
     } catch (e) {
       statsCard.appendChild(el('div', { class: 'anr-info' },
@@ -601,7 +565,7 @@ async function renderCsvStreamed(file: File, resultsEl: HTMLElement) {
   const tkHost = el('div');
   resultsEl.appendChild(tkHost);
   import('./tablekit.js').then(({ mountTableKit }) => {
-    mountTableKit(tkHost, { headers, rows: dataRows, totalRows: dataRows.length });
+    mountTableKit(tkHost, { headers, rows: dataRows });
   }).catch(() => { /* workbench is additive - ignore load failure */ });
 
   const statsCard = el('div', { class: 'anr-card' });
@@ -646,7 +610,7 @@ async function renderCsvStreamed(file: File, resultsEl: HTMLElement) {
     try {
       buildProfile(statsCard, {
         headers, dataRows, colCount, colTypes,
-        totalRows: dataRows.length + 1, hasHeader, delimiter, hasBom: st.hasBom, lineEnding,
+        delimiter, hasBom: st.hasBom, lineEnding,
       });
     } catch (e) {
       statsCard.appendChild(el('div', { class: 'anr-info' },

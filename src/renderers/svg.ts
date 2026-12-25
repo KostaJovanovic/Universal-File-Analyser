@@ -2,8 +2,8 @@
    Renders an SVG at actual size, then reports stats, element counts,
    colour palette, and text content. */
 
-import { el, row, rowHelp, fmtBytes, errorCard, integrityCard } from '../core/util.js';
-import { SVG_MAX_NODES } from '../core/limits.js';
+import { copyText, el, row, rowHelp, fmtBytes, errorCard, integrityCard } from '../core/util.js';
+import { CANVAS_EDGE_MAX, OCR_CANVAS_MAX_PX, SVG_MAX_NODES } from '../core/limits.js';
 import { sanitizeSvgDoc, emptySanitizeReport } from '../core/sanitize.js';
 import { renderPhoto } from './photo.js';
 
@@ -193,9 +193,10 @@ export async function renderSvg(file: File, resultsEl: HTMLElement) {
       w = parseFloat(svgRoot.getAttribute('width')!) || (vb.length === 4 ? vb[2] : 0);
       h = parseFloat(svgRoot.getAttribute('height')!) || (vb.length === 4 ? vb[3] : 0);
     }
-    // Scale up so small icons still produce a usable raster, cap the long edge.
+    // Scale up so small icons still produce a usable raster, and down when the
+    // drawing asks for a canvas no browser gives.
     const longest = Math.max(w, h) || 512;
-    const scale = Math.min(4, Math.max(1, 1024 / longest));
+    const scale = Math.min(4, Math.max(1, 1024 / longest), CANVAS_EDGE_MAX / longest, Math.sqrt(OCR_CANVAS_MAX_PX / ((w || 512) * (h || 512))));
     const cw = Math.max(1, Math.round((w || 512) * scale));
     const ch = Math.max(1, Math.round((h || 512) * scale));
     const canvas = document.createElement('canvas');
@@ -209,7 +210,7 @@ export async function renderSvg(file: File, resultsEl: HTMLElement) {
       ctx.drawImage(img, 0, 0, cw, ch);
       URL.revokeObjectURL(url);
       canvas.toBlob((pngBlob) => {
-        if (!pngBlob) { rasterBtn.textContent = 'Could not rasterise'; return; }
+        if (!pngBlob) { rasterBtn.textContent = 'Could not rasterise'; rasterBtn.disabled = false; return; }
         const pngFile = new File([pngBlob], file.name.replace(/\.svg$/i, '') + '.png', { type: 'image/png' });
         rasterTarget.hidden = false;
         renderPhoto(pngFile, rasterTarget);
@@ -231,21 +232,10 @@ export async function renderSvg(file: File, resultsEl: HTMLElement) {
   // --- Color palette card ---
   const colors = new Set<string>();
   for (const node of allElements) {
-    const fill = node.getAttribute('fill');
-    const stroke = node.getAttribute('stroke');
     const style = node.getAttribute('style') || '';
-    if (fill && fill !== 'none' && fill !== 'inherit' && !fill.startsWith('url')) colors.add(fill);
-    if (stroke && stroke !== 'none' && stroke !== 'inherit' && !stroke.startsWith('url')) colors.add(stroke);
-    // Extract from inline style
-    const fillMatch = style.match(/fill\s*:\s*([^;]+)/);
-    const strokeMatch = style.match(/stroke\s*:\s*([^;]+)/);
-    if (fillMatch) {
-      const v = fillMatch[1].trim();
-      if (v !== 'none' && v !== 'inherit' && !v.startsWith('url')) colors.add(v);
-    }
-    if (strokeMatch) {
-      const v = strokeMatch[1].trim();
-      if (v !== 'none' && v !== 'inherit' && !v.startsWith('url')) colors.add(v);
+    for (const v of [node.getAttribute('fill'), node.getAttribute('stroke'),
+      style.match(/fill\s*:\s*([^;]+)/)?.[1].trim(), style.match(/stroke\s*:\s*([^;]+)/)?.[1].trim()]) {
+      if (v && v !== 'none' && v !== 'inherit' && !v.startsWith('url')) colors.add(v);
     }
   }
 
@@ -259,8 +249,8 @@ export async function renderSvg(file: File, resultsEl: HTMLElement) {
         class: 'anr-svg-swatch',
         title: c + ' - click to copy',
         onclick: () => {
-          navigator.clipboard.writeText(c).then(() => {
-            label.textContent = 'copied';
+          copyText(c).then((ok) => {
+            label.textContent = ok ? 'copied' : 'copy failed';
             setTimeout(() => { label.textContent = c; }, 800);
           });
         }

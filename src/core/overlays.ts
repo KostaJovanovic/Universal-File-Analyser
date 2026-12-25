@@ -1,48 +1,12 @@
 /* Analyser - transient overlay UI shared by the drop pipeline.
-   Four self-contained bits of chrome that sit on top of the page and depend
+   Three self-contained bits of chrome that sit on top of the page and depend
    only on el() from util.js:
-     - anrConfirm   : Swiss-style yes/no modal (Promise<boolean>)
      - showDropLoader/hideDropLoader : bottom-of-window progress bar (also driven
        by renderers via window._anrLoader)
      - showTypeSuggestion/hideTypeSuggestion : "this looks like a X" re-analyse nudge
      - showLinkConfirm : cursor-anchored "leave the site?" confirm popup */
 
-import { el, type ElChild } from './util.js';
-
-// Swiss-style confirmation modal. Resolves true on confirm, false on
-// cancel/backdrop-dismiss. Used as the mobile "did you mean to upload?" guard
-// so a stray tap on a dropzone doesn't immediately pop the native file picker.
-// opts (all optional): { kicker } overrides the 'Upload' eyebrow, { cancelLabel }
-// the Cancel text, { hideCancel } drops the cancel button (a one-button notice,
-// e.g. the native updater's "up to date" message).
-export function anrConfirm(title: ElChild | ElChild[], okLabel?: string, opts?: any) {
-  opts = opts || {};
-  return new Promise((resolve) => {
-    const cancelBtn = el('button', { type: 'button', class: 'anr-modal-btn anr-modal-cancel' }, opts.cancelLabel || 'Cancel');
-    const okBtn = el('button', { type: 'button', class: 'anr-modal-btn anr-modal-ok' }, okLabel || 'Choose file');
-    const card = el('div', { class: 'anr-modal-card' }, [
-      el('p', { class: 'anr-modal-kicker' }, opts.kicker || 'Upload'),
-      el('p', { class: 'anr-modal-title' }, title),
-      el('div', { class: 'anr-modal-actions' }, opts.hideCancel ? [okBtn] : [cancelBtn, okBtn])
-    ]);
-    const overlay = el('div', { class: 'anr-modal' }, card);
-    document.body.appendChild(overlay);
-
-    let settled = false;
-    const close = (val: unknown) => {
-      if (settled) return;
-      settled = true;
-      overlay.classList.remove('is-open');
-      setTimeout(() => overlay.remove(), 180);
-      resolve(val);
-    };
-    cancelBtn.addEventListener('click', () => close(false));
-    okBtn.addEventListener('click', () => close(true));
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) close(false); });
-    // Defer the open class one frame so the CSS fade/slide transition runs.
-    requestAnimationFrame(() => overlay.classList.add('is-open'));
-  });
-}
+import { el } from './util.js';
 
 // ---------- drop loading bar (bottom-of-window popup) ----------
 // Big files take a moment to read/decode before their analysis renders. This
@@ -183,7 +147,6 @@ let _linkConfirmClose: (() => void) | null = null;
 export function showLinkConfirm(anchor: Element, opts?: any) {
   opts = opts || {};
   if (_linkConfirmClose) _linkConfirmClose();
-  document.querySelectorAll('.anr-link-confirm').forEach((n) => n.remove());
   const url = anchor.getAttribute('href');
   const message = opts.message || 'This link leads to link.valjdakosta.com, proceed?';
   const onProceed = opts.onProceed || function () { window.open(url!, '_blank', 'noopener'); };

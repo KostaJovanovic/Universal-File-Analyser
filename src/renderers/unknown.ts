@@ -8,22 +8,13 @@
    name no format, so the byte-level readout it already produces IS the analysis
    rather than a fallback. */
 
-import { SCAN_MED, SCAN_LARGE, JSON_STATS_NODES_MAX, TEXT_SNIFF_READ } from '../core/limits.js';
+import { SCAN_MED, SCAN_LARGE, JSON_STATS_NODES_MAX, TEXT_SNIFF_READ, TEXT_FULL_MAX, TEXT_STATS_MAX } from '../core/limits.js';
 import { EXT_VARIANTS, detectVariant } from '../core/formats.js';
-import { el, row, rowHelp, h3help, fmtBytes, fileExt, errorCard } from '../core/util.js';
+import { el, row, rowHelp, h3help, fmtBytes, fileExt, errorCard, escHtml as esc } from '../core/util.js';
 import { entropyProfile, hexBytes } from '../core/binutil.js';
 import { buildOsintCard } from '../core/osint.js';
-import { carveImages, repairJpeg, ensureJpegHuffman } from './photo-recover.js';
-import { createCarveGallery } from './carve-gallery.js';
-
-// Quotes are escaped too, so the result is safe in an attribute as well as in
-// text - one escaper for both, no trap for a future attribute use.
-function esc(s: string) {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-}
-function escAttr(s: string) {
-  return esc(s);
-}
+import { carveImages } from './photo-recover.js';
+import { carveGrid } from './carve-gallery.js';
 
 /**
  * Best-effort format identification from the first ~128 bytes of a file.
@@ -139,7 +130,7 @@ function highlightJson(val: string|any[]|null, indent: number) {
   if (typeof val === 'boolean') return '<span class="anr-syn-kw">' + val + '</span>';
   if (typeof val === 'number') return '<span class="anr-syn-num">' + val + '</span>';
   if (typeof val === 'string') {
-    return '<span class="anr-syn-str">"' + escAttr(val) + '"</span>';
+    return '<span class="anr-syn-str">"' + esc(val) + '"</span>';
   }
   if (Array.isArray(val)) {
     if (val.length === 0) return '[]';
@@ -157,7 +148,7 @@ function highlightJson(val: string|any[]|null, indent: number) {
     if (ks.length === 0) return '{}';
     let out = '{\n';
     for (let i = 0; i < ks.length; i++) {
-      out += sp + '  <span class="anr-syn-key">"' + escAttr(ks[i]) + '"</span>: ';
+      out += sp + '  <span class="anr-syn-key">"' + esc(ks[i]) + '"</span>: ';
       out += highlightJson(val[ks[i]], indent + 1);
       if (i < ks.length - 1) out += ',';
       out += '\n';
@@ -198,7 +189,7 @@ function formatXml(node: Node, indent: number) {
   const tagName = esc(node.nodeName);
   let attrs = '';
   for (const aNode of (node as Element).attributes) {
-    attrs += ' <span class="anr-syn-attr">' + esc(aNode.name) + '</span>=<span class="anr-syn-str">"' + escAttr(aNode.value) + '"</span>';
+    attrs += ' <span class="anr-syn-attr">' + esc(aNode.name) + '</span>=<span class="anr-syn-str">"' + esc(aNode.value) + '"</span>';
   }
   const children = Array.from<Node>(node.childNodes);
   const meaningful = children.filter(c =>
@@ -306,20 +297,10 @@ export async function renderUnknown(file: File, resultsEl: HTMLElement, opts?: a
 
   // If it looks like text, JSON, or XML, show enhanced previews
   let osintText = '';   // text fed to the network-indicator (OSINT) scan below
-  const ext = fileExt(file.name);
-  const isJsonExt = ext === 'json';
-  const isXmlExt = ext === 'xml' || ext === 'html' || ext === 'htm';
-  const isMarkdown = ext === 'md' || ext === 'markdown';
-
-  // Detect JSON by peeking at first non-whitespace character
-  let isJsonContent = false;
-  if (guess === 'plain text' && !isJsonExt) {
-    const peekText = await file.slice(0, 256).text().catch(() => '');
-    const trimmed = peekText.trimStart();
-    if (trimmed.length > 0 && (trimmed[0] === '{' || trimmed[0] === '[')) {
-      isJsonContent = true;
-    }
-  }
+  // Detect JSON by peeking at first non-whitespace character. (By content only:
+  // .json, .xml, .html and .md files have viewers of their own.)
+  const showJson = guess === 'plain text' && /^\s*[{[]/.test(await file.slice(0, 256).text().catch(() => ''));
+  const showXml = guess === 'XML document';
 
   // UTF-16 text decodes via TextDecoder (Blob.text() is always UTF-8, which would
   // mangle it). readSlice() returns the correctly-decoded text for either case.
@@ -330,11 +311,9 @@ export async function renderUnknown(file: File, resultsEl: HTMLElement, opts?: a
     return new TextDecoder(u16enc).decode(buf);
   };
 
-  const showJson = isJsonExt || isJsonContent;
-  const showXml = guess === 'XML document' || (isXmlExt && guess === 'plain text');
-  const showPlainText = ((guess === 'plain text' || u16enc) && !showJson && !showXml) || guess === 'XML document';
+  const showPlainText = (guess === 'plain text' || u16enc) && !showJson;
 
-  if (showPlainText && !showXml) {
+  if (showPlainText) {
     // --- Plain text preview + stats ---
     const previewLabel = el('div', { class: 'anr-readout-section' }, 'Text preview (first 2 kB)');
     card.appendChild(previewLabel);
@@ -347,15 +326,13 @@ export async function renderUnknown(file: File, resultsEl: HTMLElement, opts?: a
     // monospace block rather than the Word/PDF-style page lightbox. Only offered
     // when the file holds more than the 2 kB preview above; the read is capped.
     if (file.size > 2048) {
-      const FULL_CAP = 4 * 1024 * 1024;
       const fullBtn = el('button', { type: 'button', class: 'anr-btn' }, 'Show full text');
       fullBtn.addEventListener('click', async () => {
         fullBtn.disabled = true;
         fullBtn.textContent = 'Loading…';
         try {
-          const full = await readSlice(0, FULL_CAP);
-          previewOut.textContent = full;
-          previewLabel.textContent = full.length >= FULL_CAP ? 'Full text (first 4 MB)' : 'Full text';
+          previewOut.textContent = await readSlice(0, TEXT_FULL_MAX);
+          previewLabel.textContent = file.size > TEXT_FULL_MAX ? 'Text (first 4 MB)' : 'Full text';
           fullBtn.remove();
         } catch (_) { fullBtn.disabled = false; fullBtn.textContent = 'Show full text'; }
       });
@@ -364,7 +341,7 @@ export async function renderUnknown(file: File, resultsEl: HTMLElement, opts?: a
 
     // Text statistics
     try {
-      const fullText = await readSlice(0, 1024 * 1024);
+      const fullText = await readSlice(0, TEXT_STATS_MAX);
       osintText = fullText;
       const charCount = fullText.length;
       const words = fullText.trim().length === 0 ? [] : fullText.trim().split(/\s+/);
@@ -374,9 +351,9 @@ export async function renderUnknown(file: File, resultsEl: HTMLElement, opts?: a
       const paragraphs = fullText.split(/\n\s*\n/).filter(p => p.trim().length > 0);
       const paragraphCount = paragraphs.length;
       const readingTime = Math.ceil(wordCount / 200);
-      const detectedFormat = isMarkdown ? 'Markdown' : u16enc ? 'Plain text (UTF-16 ' + (u16enc === 'utf-16le' ? 'LE' : 'BE') + ')' : 'Plain text';
+      const detectedFormat = u16enc ? 'Plain text (UTF-16 ' + (u16enc === 'utf-16le' ? 'LE' : 'BE') + ')' : 'Plain text';
 
-      card.appendChild(el('div', { class: 'anr-readout-section' }, 'Text statistics'));
+      card.appendChild(el('div', { class: 'anr-readout-section' }, 'Text statistics' + (file.size > TEXT_STATS_MAX ? ' (first 1 MB)' : '')));
       const statsTbl = el('table', { class: 'anr-readout' });
       statsTbl.appendChild(row('Format', detectedFormat));
       statsTbl.appendChild(row('Characters', charCount.toLocaleString()));
@@ -388,6 +365,7 @@ export async function renderUnknown(file: File, resultsEl: HTMLElement, opts?: a
     } catch (_) {}
   }
 
+  const tooBig = 'This file is ' + fmtBytes(file.size) + ', too large to check and format here: only files up to ' + fmtBytes(TEXT_SNIFF_READ) + ' are.';
   if (showJson) {
     // --- JSON pretty printer ---
     try {
@@ -402,9 +380,11 @@ export async function renderUnknown(file: File, resultsEl: HTMLElement, opts?: a
       }
 
       if (parseError) {
-        card.appendChild(el('div', { class: 'anr-readout-section' }, 'JSON (parse error)'));
-        card.appendChild(el('p', { class: 'anr-hint anr-syn-error' },
-          'JSON parse error: ' + parseError.message));
+        // Only the start was read, so a parse error there says nothing about the file.
+        const cut = file.size > TEXT_SNIFF_READ;
+        card.appendChild(el('div', { class: 'anr-readout-section' }, cut ? 'JSON (start of the text)' : 'JSON (parse error)'));
+        card.appendChild(cut ? el('p', { class: 'anr-hint' }, tooBig)
+          : el('p', { class: 'anr-hint anr-syn-error' }, 'JSON parse error: ' + parseError.message));
         const rawPre = el('pre', { class: 'anr-ocr-text' }, '');
         rawPre.textContent = jsonText.slice(0, 4096);
         card.appendChild(rawPre);
@@ -432,29 +412,17 @@ export async function renderUnknown(file: File, resultsEl: HTMLElement, opts?: a
         details.appendChild(jsonPre);
         card.appendChild(details);
 
-        // If this JSON is actually a Lottie animation, offer to play it. (Re-reads
-        // the full file via the Lottie renderer, so large animations work even
-        // though the preview above only parsed the first slice.)
-        if (parsed && typeof parsed === 'object' && 'v' in parsed && typeof parsed.fr === 'number'
-          && typeof parsed.op === 'number' && Array.isArray(parsed.layers)) {
-          const btn = el('button', { type: 'button', class: 'anr-btn' }, '▶ Play as Lottie animation');
-          btn.addEventListener('click', async () => {
-            btn.disabled = true; btn.textContent = 'Loading…';
-            try {
-              const { renderLottie } = await import('./lottie.js');
-              const holder = el('div', {});
-              resultsEl.appendChild(holder);
-              await renderLottie(file, holder);
-              btn.remove();
-            } catch (_) { btn.disabled = false; btn.textContent = '▶ Play as Lottie animation'; }
-          });
-          card.appendChild(el('div', { class: 'anr-btn-row', style: 'margin-top:8px;' }, [btn]));
+        // If this JSON is actually a Lottie animation, offer to play it.
+        if (parsed && Array.isArray(parsed.layers)) {
+          const { lottieOffer } = await import('./lottie.js');
+          const offer = lottieOffer(parsed, file, resultsEl);
+          if (offer) card.appendChild(offer);
         }
       }
     } catch (_) {}
   }
 
-  if (showXml || (guess === 'XML document' && !showJson)) {
+  if (showXml) {
     // --- XML pretty printer ---
     try {
       const xmlText = await file.slice(0, TEXT_SNIFF_READ).text();
@@ -469,7 +437,9 @@ export async function renderUnknown(file: File, resultsEl: HTMLElement, opts?: a
       const doc = parser.parseFromString(xmlText, 'application/xml');
       const parseErr = doc.querySelector('parsererror');
 
-      if (parseErr) {
+      if (parseErr && file.size > TEXT_SNIFF_READ) {
+        card.appendChild(el('p', { class: 'anr-hint' }, tooBig));
+      } else if (parseErr) {
         card.appendChild(el('div', { class: 'anr-readout-section' }, 'XML (parse error)'));
         card.appendChild(el('p', { class: 'anr-hint anr-syn-error' },
           'XML parse error - showing raw text above'));
@@ -510,7 +480,7 @@ export async function renderUnknown(file: File, resultsEl: HTMLElement, opts?: a
   // Network indicators (URLs / IPs / domains / emails) found in the text, with
   // OSINT lookup links. Only when we actually read text out of the file.
   if (osintText) {
-    const oc = buildOsintCard(osintText, { limit: 100 });
+    const oc = buildOsintCard(osintText);
     if (oc) resultsEl.appendChild(oc);
   }
 
@@ -542,12 +512,16 @@ export async function renderUnknown(file: File, resultsEl: HTMLElement, opts?: a
   const scanBtn = el('button', { type: 'button', class: 'anr-btn anr-btn--cta' }, 'Scan for images');
   scanCard.appendChild(scanBtn);
   carveHost.appendChild(scanCard);
+  const scanUi = [...scanCard.childNodes];
   scanBtn.addEventListener('click', async () => {
-    scanCard.innerHTML = '';
-    scanCard.appendChild(el('p', { class: 'anr-hint', style: 'margin:0;' }, 'Scanning for embedded images…'));
+    scanCard.replaceChildren(el('p', { class: 'anr-hint', style: 'margin:0;' }, 'Scanning for embedded images…'));
     const resultHost = el('div', {});
     carveHost.appendChild(resultHost);
-    try { await appendEmbeddedImagesCard(file, resultsEl, resultHost); } catch (_) {}
+    try { await appendEmbeddedImagesCard(file, resultsEl, resultHost); } catch (e) {
+      resultHost.remove();
+      scanCard.replaceChildren(...scanUi, el('p', { class: 'anr-hint', style: 'margin:12px 0 0;' }, 'The scan could not finish: ' + (e && e.message || 'the file could not be read') + '.'));
+      return;
+    }
     if (resultHost.children.length) {
       scanCard.remove();                                // the real gallery card was added below
     } else {
@@ -663,7 +637,6 @@ async function appendEntropyCard(file: File, resultsEl: HTMLElement) {
 // recovered disk fragments / joined dumps / mis-typed files for whole JPEGs, PNGs,
 // GIFs, WebPs and BMPs. Reads up to a cap so a huge blob can't blow the heap.
 const CARVE_SCAN_CAP = SCAN_LARGE;
-const CARVE_MIME: Record<string, string> = { jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp' };
 
 // `host` is an empty div already sitting in the right place in the results, so
 // the card can be filled in late without the page reordering under the reader.
@@ -681,27 +654,11 @@ async function appendEmbeddedImagesCard(file: File, resultsEl: HTMLElement, host
   // Bare thumbnails with their Analyse / Download actions overlaid on hover, each
   // decoding lazily as it scrolls into view - so the cards below this one appear
   // straight away (carve-gallery.js).
-  const gallery = createCarveGallery();
-  gallery.grid.style.marginTop = '10px';
-
-  for (let k = 0; k < carved.length; k++) {
-    const c = carved[k];
-    let sub: Uint8Array = bytes.subarray(c.start, c.end);
-    if (c.format === 'jpeg') {
-      const r = repairJpeg(sub); if (r && r.data) sub = r.data;   // close off a cut-off carve
-      sub = ensureJpegHuffman(sub)!;                               // graft standard tables onto a tableless MJPEG frame
-    }
-    const cf = new File([sub as BlobPart], 'carved_' + (k + 1) + '.' + c.format, { type: CARVE_MIME[c.format] || 'application/octet-stream' });
-    gallery.add({
-      file: cf, format: c.format, width: c.width, height: c.height, complete: c.complete,
-      // photo.js is pulled in only on click: unknown.js is the fallback for files
-      // we can't identify and shouldn't load the photo module just to list carves.
-      onAnalyse: async () => {
-        const { renderPhoto } = await import('./photo.js');
-        renderPhoto(cf, resultsEl, { salvaged: true, sourceFile: file });
-      },
-    });
-  }
-  card.appendChild(gallery.grid);
+  // photo.js is pulled in only on click: unknown.js is the fallback for files we
+  // can't identify and shouldn't load the photo module just to list carves.
+  card.appendChild(carveGrid(bytes, carved, async (f) => {
+    const { renderPhoto } = await import('./photo.js');
+    renderPhoto(f, resultsEl, { salvaged: true, sourceFile: file });
+  }));
   host.appendChild(card);
 }

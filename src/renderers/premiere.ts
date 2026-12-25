@@ -28,8 +28,6 @@ import { TIMELINE_TICKS_MAX, PREMIERE_COMPRESSED_MAX, PREMIERE_XML_MAX } from '.
 import { gunzip } from '../core/binutil.js';
 
 const TPS = 254016000000;                  // Premiere ticks per second (fixed timebase)
-const MAX_COMPRESSED = PREMIERE_COMPRESSED_MAX;   // don't buffer absurdly large projects whole
-const MAX_XML = PREMIERE_XML_MAX;                 // cap the inflated XML we hold / parse
 const MAX_CLIP_S = 24 * 3600;              // ignore clips with runaway / sentinel out-points
 
 const num = (s: string) => { const n = Number(s); return isFinite(n) ? n : 0; };
@@ -46,18 +44,20 @@ async function inflate(file: File) {
   const head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
   const gzipped = head[0] === 0x1F && head[1] === 0x8B;
   if (!gzipped) {
-    const t = await file.slice(0, MAX_XML).text();
+    const t = await file.slice(0, PREMIERE_XML_MAX).text();
     return t.includes('<PremiereData') || t.includes('<Project') ? t : null;
   }
-  // partial: a project past MAX_XML (or cut short) still parses as far as it goes.
-  const bytes = await gunzip(file.slice(0, Math.min(file.size, MAX_COMPRESSED)), MAX_XML, { partial: true });
+  // partial: a project past PREMIERE_XML_MAX (or cut short) still parses as far as it goes.
+  const bytes = await gunzip(file.slice(0, PREMIERE_COMPRESSED_MAX), PREMIERE_XML_MAX, { partial: true });
   return bytes ? new TextDecoder().decode(bytes) : null;
 }
 
 // Walk the object graph into a flat model: sequences, each with tracks of clips.
 function parsePremiere(xml: string) {
   const doc = new DOMParser().parseFromString(xml, 'application/xml');
-  if (doc.getElementsByTagName('parsererror').length && !doc.querySelector('PremiereData, Project')) {
+  // A project cut short is not well formed: what came before the cut is still read.
+  const partial = doc.getElementsByTagName('parsererror').length > 0;
+  if (partial && !doc.querySelector('PremiereData, Project')) {
     throw new Error('not a readable PremiereData document');
   }
 
@@ -94,7 +94,7 @@ function parsePremiere(xml: string) {
   for (const seqEl of doc.getElementsByTagName('Sequence')) {
     if (!seqEl.getAttribute('ObjectUID')) continue;        // skip <Sequence ObjectRef> pointers
     // dur/clipCount are derived from the tracks once they have all been read.
-    const seq: Record<string, any> = { name: txt(seqEl, 'Name') || 'Sequence', id: txt(seqEl, 'ID'), w: 0, h: 0, fps: 0, tracks: [] };
+    const seq: Record<string, any> = { name: txt(seqEl, 'Name') || 'Sequence', w: 0, h: 0, fps: 0, tracks: [] };
 
     const groups = kids(kid(seqEl, 'TrackGroups'), 'TrackGroup')
       .map((g) => ref(g, 'Second'))
@@ -114,7 +114,7 @@ function parsePremiere(xml: string) {
         .map((uid) => byUid.get(uid))
         .filter(Boolean);
 
-      trackEls.forEach((ct, ti) => {
+      trackEls.forEach((ct) => {
         const clipTrack = kid(ct, 'ClipTrack');
         const idx = num(txt(kid(clipTrack, 'Track'), 'Index'));
         const itemEls = kids(kid(kid(clipTrack, 'ClipItems'), 'TrackItems'), 'TrackItem')
@@ -141,7 +141,7 @@ function parsePremiere(xml: string) {
           usedNames.add(file);
           clips.push({ file, path, inst: inst && inst !== file ? inst : '', start, end });
         }
-        if (clips.length) seq.tracks.push({ kind, idx: isFinite(idx) ? idx : ti, clips });
+        if (clips.length) seq.tracks.push({ kind, idx, clips });
       });
     }
 
@@ -151,14 +151,8 @@ function parsePremiere(xml: string) {
     seq.tracks.sort((a: any, b: any) => a.kind !== b.kind
       ? (a.kind === 'video' ? -1 : a.kind === 'data' ? 1 : b.kind === 'video' ? 1 : -1)
       : a.kind === 'video' ? b.idx - a.idx : a.idx - b.idx);
-    const vN: any = {}, aN: any = {}, dN: any = {};
-    seq.tracks.forEach((t: any) => {
-      const n = (t.kind === 'video' ? vN : t.kind === 'audio' ? aN : dN);
-      const c = (n.c = (n.c || 0) + 1);
-      t.label = (t.kind === 'video' ? 'V' : t.kind === 'audio' ? 'A' : 'C') + (t.idx + 1 || c);
-    });
-    seq.dur = Math.max(0.01, ...seq.tracks.flatMap((t: any) => t.clips.map((c: any) => c.end)));
-    if (!isFinite(seq.dur)) seq.dur = 0.01;   // a NaN / infinite clip end would poison the zoom maths
+    seq.tracks.forEach((t: any) => { t.label = (t.kind === 'video' ? 'V' : t.kind === 'audio' ? 'A' : 'C') + (t.idx + 1); });
+    seq.dur = seq.tracks.reduce((mx: number, t: any) => t.clips.reduce((m: number, c: any) => Math.max(m, c.end), mx), 0.01);
     seq.clipCount = seq.tracks.reduce((s: number, t: any) => s + t.clips.length, 0);
     sequences.push(seq);
   }
@@ -170,11 +164,12 @@ function parsePremiere(xml: string) {
   const dataVer = pd && pd.getAttribute('Version');
   const mediaItems = doc.getElementsByTagName('ClipProjectItem').length || doc.getElementsByTagName('MasterClip').length;
 
-  return { sequences, projVer, dataVer, mediaItems, clipNames: [...usedNames], mediaPaths: [...mediaPaths] };
+  return { partial, sequences, projVer, dataVer, mediaItems, clipNames: [...usedNames], mediaPaths: [...mediaPaths] };
 }
 
-const fmtTime = (s: number) => (s >= 60 ? Math.floor(s / 60) + ':' + String(Math.round(s % 60)).padStart(2, '0') : s.toFixed(s < 10 ? 2 : 1) + 's');
-const fmtTick = (t: number) => (t >= 60 ? Math.floor(t / 60) + ':' + String(Math.round(t % 60)).padStart(2, '0') : (Number.isInteger(t) ? t + 's' : t.toFixed(1) + 's'));
+const fmtMin = (s: number) => { s = Math.round(s); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+const fmtTime = (s: number) => (s >= 60 ? fmtMin(s) : s.toFixed(s < 10 ? 2 : 1) + 's');
+const fmtTick = (t: number) => (t >= 60 ? fmtMin(t) : (Number.isInteger(t) ? t + 's' : t.toFixed(1) + 's'));
 
 const LH = 26, TOP = 6, LABEL_W = 150;     // row height, top pad, frozen label column
 const COLOR: Record<string, string> = { video: '#3b82c4', audio: '#3ba776', data: '#7f8896' };
@@ -282,6 +277,8 @@ function buildSequenceTimeline(seq: Record<string,any>) {
   let dragging = false, startX = 0, startScroll = 0;
   scroller.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'touch') return;
+    // A press on the native scrollbar scrolls; panning would steal the drag.
+    if (scroller.offsetHeight > scroller.clientHeight && e.clientY - scroller.getBoundingClientRect().top >= scroller.clientHeight) return;
     dragging = true; startX = e.clientX; startScroll = scroller.scrollLeft;
     scroller.style.cursor = 'grabbing';
     try { scroller.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
@@ -292,12 +289,8 @@ function buildSequenceTimeline(seq: Record<string,any>) {
   scroller.addEventListener('pointercancel', endDrag);
 
   // Render once mounted (needs clientWidth) and keep it fitted on resize.
-  if (typeof ResizeObserver !== 'undefined') {
-    let lastW = -1;
-    new ResizeObserver(() => { if (scroller.clientWidth !== lastW) { lastW = scroller.clientWidth; render(); } }).observe(scroller);
-  } else {
-    requestAnimationFrame(render);
-  }
+  let lastW = -1;
+  new ResizeObserver(() => { if (scroller.clientWidth !== lastW) { lastW = scroller.clientWidth; render(); } }).observe(scroller);
   render();
   return card;
 }
@@ -340,6 +333,8 @@ export async function renderPremiere(file: File, resultsEl: HTMLElement) {
   if (data.dataVer) tbl.appendChild(row('Model version', data.dataVer));
   tbl.appendChild(rowHelp('Sequences', String(data.sequences.length), 'Premiere’s term for an edited timeline - the arrangement of clips you cut together. One project can hold several.'));
   if (data.mediaItems) tbl.appendChild(row('Media items', String(data.mediaItems)));
+  if (data.partial) tbl.appendChild(rowHelp('Partly read', 'the counts and timelines here may be incomplete',
+    'The project data stops before its end: either the file is damaged or cut short, or it unpacks to more than the ' + fmtBytes(PREMIERE_XML_MAX) + ' that is read here. What came before that point is shown.'));
   tbl.appendChild(row('Size', fmtBytes(file.size)));
   meta.appendChild(tbl);
   resultsEl.appendChild(meta);

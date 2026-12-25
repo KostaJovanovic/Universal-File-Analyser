@@ -11,20 +11,21 @@
    Dependency-free. Formats with a simple pixel layout (TGA, QOI, Netpbm, PCX,
    farbfeld, WBMP, XBM, XPM, Sun raster, SGI) are fully decoded to a <canvas> in
    pure JS, as is DDS - its first mip level, through the shared BC1-BC5 decoder
-   in lib/bcn.js (BC6H/BC7 excepted, which the readout says). Formats needing a
-   heavy codec (EXR, JPEG 2000, JPEG XR) are read header-only and noted as
-   decoder-gated. Anything rated rare AND hard (PICT, FLIF, JBIG/JBIG2, CGM,
-   CDR) is identification-only. No top-level side effects.
+   in lib/bcn.js (BC6H/BC7 excepted, which the readout says). JPEG 2000 and
+   PostScript previews go through lazy WASM codecs in lib/. EXR and JPEG XR are
+   read header-only and noted as decoder-gated. Anything rated rare AND hard
+   (PICT, FLIF, JBIG/JBIG2, CGM, CDR) is identification-only. No top-level side
+   effects.
 
    The decoded preview itself is built by canvasFromRGBA() in parser-util.js -
    shared, because parsers-gaming.js decodes Valve VTF the same way and the two
    chunks load independently. */
-import { el, row, fmtBytes, preBlock, loadScript, readSlice, readText } from '../core/util.js';
-import { Reader, ascii, findBytes, latin1, hexByte } from '../core/binutil.js';
+import { el, fmtBytes, preBlock, readSlice, readText } from '../core/util.js';
+import { Reader, ascii, cleanAscii, findBytes, fmtGuid, gunzip, latin1 } from '../core/binutil.js';
 import { buildEmbeddedImagesCard, rgbaToPngBlob } from '../renderers/embedded-images.js';
 import { SCAN_SMALL, PREVIEW_CARVE_MAX, PARSE_IMAGE_READ_MAX, PARSE_NETPBM_READ_MAX, PARSE_TEXTURE_READ_MAX, PARSE_TEXT_MAX, PARSE_JP2_READ_MAX } from '../core/limits.js';
 import { decodeBcn } from '../lib/bcn.js';
-import { canvasFromRGBA } from './parser-util.js';
+import { canvasFromRGBA, ident, tarStr } from './parser-util.js';
 // ---------- shared helpers ----------
 async function readAll(file, cap = PARSE_IMAGE_READ_MAX) {
     return await readSlice(file, 0, cap);
@@ -85,10 +86,9 @@ async function parseTga(file) {
             if (extOff && extOff + 495 <= b.length) {
                 // Extension area: size u16, author 41 bytes at +2, comments 4 x 81 at +43,
                 // software ID 41 bytes at +426.
-                const author = ascii(b, extOff + 2, 41).replace(/\0.*$/, '').trim();
-                const comment = [0, 1, 2, 3].map(l => ascii(b, extOff + 43 + l * 81, 81).replace(/\0.*$/, '').trim())
-                    .filter(Boolean).join(' ');
-                const software = ascii(b, extOff + 426, 41).replace(/\0.*$/, '').trim();
+                const author = tarStr(b, extOff + 2, 41);
+                const comment = [0, 1, 2, 3].map(l => tarStr(b, extOff + 43 + l * 81, 81)).filter(Boolean).join(' ');
+                const software = tarStr(b, extOff + 426, 41);
                 if (author)
                     out['Author'] = author;
                 if (software)
@@ -161,6 +161,7 @@ function decodeTga(b, h) {
     const rgba = new Uint8ClampedArray(px * 4);
     const putPixel = (dst, r, g, bl, a) => { rgba[dst] = r; rgba[dst + 1] = g; rgba[dst + 2] = bl; rgba[dst + 3] = a; };
     const cBpp = (h.cmapDepth + 7) >> 3;
+    const hasAlpha = !!(h.descriptor & 0x0f); // with 0 alpha bits declared, the 4th byte is padding
     for (let i = 0; i < px; i++) {
         let r, g, bl, a = 255;
         const s = i * bpp;
@@ -178,7 +179,7 @@ function decodeTga(b, h) {
                     bl = cmap[cs];
                     g = cmap[cs + 1];
                     r = cmap[cs + 2];
-                    if (cBpp === 4)
+                    if (cBpp === 4 && hasAlpha)
                         a = cmap[cs + 3];
                 }
             }
@@ -196,14 +197,14 @@ function decodeTga(b, h) {
             r = ((v >> 10) & 31) * 8;
             g = ((v >> 5) & 31) * 8;
             bl = (v & 31) * 8;
-            if (pixelDepth === 16 && (h.descriptor & 0x0f))
+            if (pixelDepth === 16 && hasAlpha)
                 a = (v & 0x8000) ? 255 : 0;
         }
         else { // BGR(A)
             bl = raw[s];
             g = raw[s + 1];
             r = raw[s + 2];
-            if (bpp === 4)
+            if (bpp === 4 && hasAlpha)
                 a = raw[s + 3];
         }
         // place respecting origin
@@ -449,8 +450,6 @@ function decodeNetpbm(b, pos, h) {
     }
     else { // P5/P6 binary; samples are 1 or 2 bytes
         const wide = maxval > 255;
-        const sampleBytes = wide ? 2 : 1;
-        const nch = isGray ? 1 : 3;
         let p = pos;
         const sample = () => {
             let v;
@@ -560,7 +559,6 @@ async function parsePcx(file) {
     r.seek(4);
     const xmin = r.u16(), ymin = r.u16(), xmax = r.u16(), ymax = r.u16();
     const hdpi = r.u16(), vdpi = r.u16();
-    r.seek(65);
     const planes = b[65];
     const bytesPerLine = b[66] | (b[67] << 8);
     const width = xmax - xmin + 1;
@@ -577,7 +575,7 @@ async function parsePcx(file) {
         'Resolution': hdpi + ' × ' + vdpi + ' DPI',
     };
     try {
-        const preview = decodePcx(b, { bpp, planes, bytesPerLine, width, height });
+        const preview = decodePcx(b, { encoding, bpp, planes, bytesPerLine, width, height });
         if (preview)
             out._previewNode = preview;
     }
@@ -585,8 +583,8 @@ async function parsePcx(file) {
     return out;
 }
 function decodePcx(b, h) {
-    const { bpp, planes, bytesPerLine, width, height } = h;
-    // Decode RLE scanlines: total bytes per row = bytesPerLine * planes.
+    const { encoding, bpp, planes, bytesPerLine, width, height } = h;
+    // Decode RLE scanlines (or copy them when encoding is 0): total bytes per row = bytesPerLine * planes.
     const totalPerRow = bytesPerLine * planes;
     // bytesPerLine/planes/height are file-controlled and independent of the
     // width*height pixel cap checked below, so a crafted header could size this
@@ -597,18 +595,21 @@ function decodePcx(b, h) {
     const rows = new Uint8Array(rowBytes);
     let si = 128, di = 0;
     const end = di + rows.length;
-    while (di < end && si < b.length) {
-        let byte = b[si++];
-        if ((byte & 0xc0) === 0xc0) {
-            const count = byte & 0x3f;
-            const val = b[si++];
-            for (let n = 0; n < count && di < end; n++)
-                rows[di++] = val;
+    if (encoding === 0)
+        rows.set(b.subarray(si, si + rows.length));
+    else
+        while (di < end && si < b.length) {
+            let byte = b[si++];
+            if ((byte & 0xc0) === 0xc0) {
+                const count = byte & 0x3f;
+                const val = b[si++];
+                for (let n = 0; n < count && di < end; n++)
+                    rows[di++] = val;
+            }
+            else {
+                rows[di++] = byte;
+            }
         }
-        else {
-            rows[di++] = byte;
-        }
-    }
     const px = width * height;
     if (px <= 0 || px > 64_000_000)
         return null;
@@ -789,6 +790,8 @@ async function parseXbm(file) {
     };
     if (hotXm && hotYm)
         out['Hotspot'] = hotXm[1] + ', ' + hotYm[1];
+    if (width * height > 64_000_000)
+        return out; // the same preview cap as WBMP and TGA
     try {
         const arr = text.slice(text.indexOf('{') + 1);
         const bytes = [];
@@ -909,7 +912,7 @@ async function parseSunRaster(file) {
     const width = r.u32();
     const height = r.u32();
     const depth = r.u32();
-    const length = r.u32();
+    r.skip(4); // image length
     const type = r.u32();
     const maptype = r.u32();
     const maplength = r.u32();
@@ -980,12 +983,11 @@ async function parseSgi(file) {
         return null; // 0x01DA
     const storage = r.u8(); // 0 = verbatim, 1 = RLE
     const bpc = r.u8(); // bytes per channel
-    const dimension = r.u16();
+    r.skip(2); // number of dimensions
     const xsize = r.u16();
     const ysize = r.u16();
     const zsize = r.u16(); // channels
-    r.seek(24);
-    const name = ascii(b, 24, 80).replace(/\0.*$/, '').trim();
+    const name = tarStr(b, 24, 80);
     if (!xsize || !ysize || xsize > 30000 || ysize > 30000)
         return null;
     const out = {
@@ -1099,17 +1101,12 @@ async function parseDds(file) {
     const depth = r.u32();
     const mipmaps = r.u32();
     // pixel format @ offset 76: size, flags, fourCC...
-    r.seek(76);
-    const pfSize = r.u32();
-    const pfFlags = r.u32();
+    const pfFlags = r.u32At(80);
     const fourCC = ascii(b, 84, 4);
-    const rgbBitCount = (() => { const rr = new Reader(b, true); rr.seek(88); return rr.u32(); })();
-    const rMask = (() => { const rr = new Reader(b, true); rr.seek(92); return rr.u32(); })();
-    const gMask = (() => { const rr = new Reader(b, true); rr.seek(96); return rr.u32(); })();
-    const bMask = (() => { const rr = new Reader(b, true); rr.seek(100); return rr.u32(); })();
-    const aMask = (() => { const rr = new Reader(b, true); rr.seek(104); return rr.u32(); })();
+    const rgbBitCount = r.u32At(88);
+    const rMask = r.u32At(92), gMask = r.u32At(96), bMask = r.u32At(100), aMask = r.u32At(104);
     // caps @ 108..
-    const caps2 = (() => { const rr = new Reader(b, true); rr.seek(112); return rr.u32(); })();
+    const caps2 = r.u32At(112);
     const out = {
         'Format': 'DDS (DirectDraw Surface)',
         'Dimensions': width + ' × ' + height,
@@ -1118,14 +1115,13 @@ async function parseDds(file) {
     if (depth > 1 && (caps2 & 0x200000))
         out['Volume depth'] = depth;
     // Resolve the surface kind into a small descriptor the decoder understands.
-    // kind: 'bc1' | 'bc2' | 'bc3' | 'bc4' | 'bc5' | 'rgba' | null (undecodable)
-    let kind = null;
+    let kind = null; // null = undecodable
     let dxgi = 0;
     let dataOff = 128; // standard DDS header is 128 bytes
     let compression;
     if (pfFlags & 0x4) { // DDPF_FOURCC
         if (fourCC === 'DX10') {
-            dxgi = (() => { const rr = new Reader(b, true); rr.seek(128); return rr.u32(); })();
+            dxgi = r.u32At(128);
             dataOff = 148; // 128 header + 20 DX10 extension
             out['Container'] = 'DX10 extended header';
             out['DXGI format'] = 'dxgiFormat ' + dxgi + dxgiName(dxgi);
@@ -1133,7 +1129,7 @@ async function parseDds(file) {
             kind = dxgiKind(dxgi);
         }
         else {
-            compression = fourCC.replace(/\0/g, '') || 'FourCC';
+            compression = fourCC || 'FourCC';
             kind = fourCCKind(fourCC);
         }
     }
@@ -1180,23 +1176,22 @@ async function parseDds(file) {
         let why;
         if (kind === null) {
             if (compression === 'DX10')
-                why = 'Preview: ' + (dxgiName(dxgi).replace(/^[\s(]+|[)\s]+$/g, '') || ('DXGI ' + dxgi)) + ' not decoded';
+                why = (dxgiName(dxgi).replace(/^[\s(]+|[)\s]+$/g, '') || ('DXGI ' + dxgi)) + ' not decoded';
             else if (pfFlags & 0x4)
-                why = 'Preview: ' + (fourCC.replace(/\0/g, '') || 'FourCC') + ' not decoded';
+                why = compression + ' not decoded';
             else
-                why = 'Preview: uncompressed ' + rgbBitCount + '-bit layout not decoded';
+                why = 'uncompressed ' + rgbBitCount + '-bit layout not decoded';
         }
         else {
-            why = 'Preview: decode unavailable (data truncated or invalid)';
+            why = 'decode unavailable (data truncated or invalid)';
         }
-        out['Preview'] = why.replace(/^Preview:\s*/, '');
-        out['Note'] = 'Block-compressed / GPU texture. ' + why + '.';
+        out['Preview'] = why;
+        out['Note'] = 'Block-compressed / GPU texture. Preview: ' + why + '.';
     }
     return out;
 }
 // Map a non-DX10 FourCC to an internal decoder kind.
-function fourCCKind(fourCC) {
-    const f = fourCC.replace(/\0/g, '');
+function fourCCKind(f) {
     if (f === 'DXT1')
         return 'bc1';
     if (f === 'DXT2' || f === 'DXT3')
@@ -1275,13 +1270,10 @@ async function parseExr(file) {
     const b = await readAll(file, 64 * 1024);
     if (!(b[0] === 0x76 && b[1] === 0x2f && b[2] === 0x31 && b[3] === 0x01))
         return null;
-    const r = new Reader(b, true);
-    r.seek(4);
-    const version = r.u8();
-    const flags = b[5] | (b[6] << 8) | (b[7] << 16);
+    const flags = new Reader(b, true).u32At(4); // the low byte is the version
     const out = {
         'Format': 'OpenEXR',
-        'Version': version,
+        'Version': flags & 0xff,
         'Type': (flags & 0x200) ? 'tiled' : 'scanline',
     };
     if (flags & 0x400)
@@ -1345,13 +1337,12 @@ async function parseExr(file) {
     return out;
 }
 // =====================================================================
-//                   JPEG 2000 family (metadata only)
+//                   JPEG 2000 family
 // =====================================================================
 async function parseJp2(file, ext) {
     const b = await readAll(file, 64 * 1024);
     const out = { 'Format': 'JPEG 2000' };
     // Raw codestream (.j2k/.j2c/.jpc) starts FF 4F FF 51 (SOC + SIZ)
-    const isCodestream = (b[0] === 0xff && b[1] === 0x4f) || ext === 'j2k' || ext === 'j2c' || ext === 'jpc';
     if (b[0] === 0xff && b[1] === 0x4f) {
         out['Container'] = 'raw codestream (J2K)';
         const siz = findBytes(b, [0xff, 0x51], 0, 64);
@@ -1361,10 +1352,8 @@ async function parseJp2(file, ext) {
         return out;
     }
     // JP2 box structure: [u32 length][4cc type]...
-    if (!(ascii(b, 4, 4) === 'jP  ' || ascii(b, 4, 4) === 'jP2 ')) {
-        if (!isCodestream)
-            return null;
-    }
+    if (!/^jP[ 2] $/.test(ascii(b, 4, 4)) && !/^(j2k|j2c|jpc)$/.test(ext))
+        return null;
     out['Container'] = ext === 'jpx' ? 'JPX (extended)' : ext === 'jpf' ? 'JPF (JPX)' : 'JP2';
     try {
         let p = 0;
@@ -1379,35 +1368,33 @@ async function parseJp2(file, ext) {
             }
             if (len === 0)
                 len = b.length - p;
-            if (type === 'jp2h' || type === 'ftyp') {
-                // descend into jp2h for ihdr/colr
-                if (type === 'jp2h') {
-                    let q = p + hdr;
-                    while (q + 8 <= p + len && q + 8 <= b.length) {
-                        const blen = dv.getUint32(q, false);
-                        const btype = ascii(b, q + 4, 4);
-                        if (btype === 'ihdr') {
-                            const h = dv.getUint32(q + 8, false);
-                            const w = dv.getUint32(q + 12, false);
-                            const nc = dv.getUint16(q + 16, false);
-                            const bpc = b[q + 18];
-                            out['Dimensions'] = w + ' × ' + h;
-                            out['Components'] = nc;
-                            out['Bit depth'] = ((bpc & 0x7f) + 1) + '-bit' + (bpc & 0x80 ? ' signed' : '');
-                        }
-                        else if (btype === 'colr') {
-                            const meth = b[q + 8];
-                            if (meth === 1) {
-                                const cs = dv.getUint32(q + 11, false);
-                                out['Color space'] = cs === 16 ? 'sRGB' : cs === 17 ? 'grayscale' : cs === 18 ? 'sYCC' : ('enum ' + cs);
-                            }
-                            else
-                                out['Color space'] = 'ICC profile';
-                        }
-                        if (blen <= 0)
-                            break;
-                        q += blen;
+            if (type === 'jp2h') {
+                // descend for ihdr/colr
+                let q = p + hdr;
+                while (q + 8 <= p + len && q + 8 <= b.length) {
+                    const blen = dv.getUint32(q, false);
+                    const btype = ascii(b, q + 4, 4);
+                    if (btype === 'ihdr') {
+                        const h = dv.getUint32(q + 8, false);
+                        const w = dv.getUint32(q + 12, false);
+                        const nc = dv.getUint16(q + 16, false);
+                        const bpc = b[q + 18];
+                        out['Dimensions'] = w + ' × ' + h;
+                        out['Components'] = nc;
+                        out['Bit depth'] = ((bpc & 0x7f) + 1) + '-bit' + (bpc & 0x80 ? ' signed' : '');
                     }
+                    else if (btype === 'colr') {
+                        const meth = b[q + 8];
+                        if (meth === 1) {
+                            const cs = dv.getUint32(q + 11, false);
+                            out['Color space'] = cs === 16 ? 'sRGB' : cs === 17 ? 'grayscale' : cs === 18 ? 'sYCC' : ('enum ' + cs);
+                        }
+                        else
+                            out['Color space'] = 'ICC profile';
+                    }
+                    if (blen <= 0)
+                        break;
+                    q += blen;
                 }
             }
             if (len <= 0)
@@ -1491,7 +1478,7 @@ async function parseJxr(file) {
                 else if (tag === 0xbc01) { // pixel format GUID (16 bytes, often inline via offset)
                     const po = (type === 1 && cnt === 16) ? (new Reader(b, true).seek(valOff).u32()) : valOff;
                     if (po + 16 <= b.length)
-                        pfGuid = guidStr(b, po);
+                        pfGuid = fmtGuid(b, po);
                 }
                 rr.seek(valOff + 4);
             }
@@ -1508,10 +1495,6 @@ async function parseJxr(file) {
     catch (_) { }
     out['Note'] = 'Microsoft JPEG XR / HD Photo; pixel decode needs a JXR codec (not bundled).';
     return out;
-}
-function guidStr(b, o) {
-    const h = (i) => hexByte(b[o + i]);
-    return (h(3) + h(2) + h(1) + h(0) + '-' + h(5) + h(4) + '-' + h(7) + h(6) + '-' + h(8) + h(9) + '-' + h(10) + h(11) + h(12) + h(13) + h(14) + h(15)).toUpperCase();
 }
 // WIC pixel-format GUIDs share the prefix 6FDDC324-4E03-4BFE-B185-3D77768DC9xx;
 // only the last byte differs.
@@ -1645,12 +1628,14 @@ async function parseEps(file, ext) {
     // Rendered preview: build a placeholder synchronously (renderProprietary
     // appends _previewNode before this async work continues), then lazy-load the
     // ~15 MB Ghostscript WASM and rasterize the first page to a PNG. Any failure
-    // (load, render, no output) leaves the metadata rows untouched.
+    // (load, render, no output) says so in the stage and leaves the rows untouched.
     try {
+        const stageLine = (msg) => el('div', { style: 'font-size:11px;opacity:.6;padding:12px;' }, msg);
         const stage = el('div', {
             class: 'anr-eps-stage',
             style: 'min-height:48px;display:flex;align-items:center;justify-content:center;background:repeating-conic-gradient(#0000 0% 25%, rgba(127,127,127,.12) 0% 50%) 0 0/16px 16px;overflow:hidden;',
-        }, el('div', { style: 'font-size:11px;opacity:.6;padding:12px;' }, 'Rendering with Ghostscript…'));
+        }, stageLine('Rendering with Ghostscript…'));
+        const failed = () => stage.replaceChildren(stageLine('The preview could not be rendered.'));
         const stored = el('div', {});
         const preview = el('div', { class: 'anr-img-preview' }, [stage, stored]);
         out._previewNode = preview;
@@ -1662,7 +1647,7 @@ async function parseEps(file, ext) {
                 const { renderPostScript } = await import('../lib/ghostscript-loader.js');
                 const blob = await renderPostScript(bytes, ext);
                 if (!blob) {
-                    stage.remove();
+                    failed();
                     return;
                 }
                 url = URL.createObjectURL(blob);
@@ -1678,7 +1663,7 @@ async function parseEps(file, ext) {
                 img.addEventListener('error', () => { if (url) {
                     URL.revokeObjectURL(url);
                     url = null;
-                } stage.remove(); }, { once: true });
+                } failed(); }, { once: true });
                 stage.replaceChildren(img);
                 stage.style.background = '';
             }
@@ -1689,10 +1674,7 @@ async function parseEps(file, ext) {
                     }
                     catch (e) { }
                 }
-                try {
-                    stage.remove();
-                }
-                catch (e) { }
+                failed();
             }
         })();
         // The preview the authoring program stored, under the one we render - also
@@ -1772,11 +1754,12 @@ async function addStoredEpsPreview(file, host, dos, epsi, txt) {
 // =====================================================================
 async function parseMetafile(file, ext) {
     let b = await readAll(file, 256 * 1024);
-    if (ext === 'emz') {
-        // gzip-wrapped EMF
-        if (b[0] === 0x1f && b[1] === 0x8b) {
-            return { 'Format': 'Compressed EMF (.emz)', 'Note': 'Gzip-compressed Enhanced Metafile; inflate to read EMR_HEADER bounds (decoder not bundled here).' };
-        }
+    if (ext === 'emz' && b[0] === 0x1f && b[1] === 0x8b) {
+        // Gzip-wrapped EMF: the header is all that is read, so the first part will do.
+        const inner = await gunzip(b, 256 * 1024, { partial: true });
+        if (!inner)
+            return { 'Format': 'Compressed EMF (.emz)', 'Note': 'Gzip-compressed Enhanced Metafile; it could not be decompressed.' };
+        b = inner;
     }
     const r = new Reader(b, true);
     // Placeable WMF: D7 CD C6 9A
@@ -1814,7 +1797,7 @@ async function parseMetafile(file, ext) {
         const descLen = r.u32();
         const descOff = r.u32();
         const out = {
-            'Format': 'Enhanced Metafile (EMF)',
+            'Format': ext === 'emz' ? 'Compressed EMF (.emz)' : 'Enhanced Metafile (EMF)',
             'Device bounds': boundsL + ',' + boundsT + ' – ' + boundsR + ',' + boundsB,
             'Dimensions': (boundsR - boundsL) + ' × ' + (boundsB - boundsT) + ' px',
             'Frame (0.01mm)': (frameR - frameL) + ' × ' + (frameB - frameT),
@@ -1867,15 +1850,16 @@ async function parseIcns(file) {
         let p = 8;
         while (p + 8 <= b.length && p < total) {
             const type = ascii(b, p, 4);
-            const dv = new DataView(b.buffer, b.byteOffset);
-            const len = dv.getUint32(p, false) === 0 ? 0 : (function () { const rr = new Reader(b); rr.seek(p + 4); return rr.u32(); })();
+            const len = r.u32At(p + 4);
             if (len < 8 || p + len > b.length)
                 break;
             if (type !== 'TOC ' && type !== 'icnV' && type !== 'info') {
                 entries.push(type + (ICNS_TYPES[type] ? '  (' + ICNS_TYPES[type] + ')' : ''));
-                // capture an embedded PNG sub-icon for preview
-                if (!pngEntry && b[p + 8] === 0x89 && b[p + 9] === 0x50 && b[p + 10] === 0x4e && b[p + 11] === 0x47) {
-                    pngEntry = { off: p + 8, len: len - 8 };
+                // keep the widest embedded PNG for the preview (IHDR width is 16 bytes in)
+                if (len >= 32 && b[p + 8] === 0x89 && b[p + 9] === 0x50 && b[p + 10] === 0x4e && b[p + 11] === 0x47) {
+                    const width = r.u32At(p + 24);
+                    if (!pngEntry || width > pngEntry.width)
+                        pngEntry = { off: p + 8, len: len - 8, width };
                 }
             }
             p += len;
@@ -1933,7 +1917,7 @@ async function parseAni(file) {
     const out = { 'Format': 'Windows Animated Cursor (.ani)' };
     try {
         let p = 12;
-        let frames = 0, steps = 0, rate = null, jifRate = null;
+        let frames = 0, steps = 0, jifRate = null;
         while (p + 8 <= b.length) {
             const id = ascii(b, p, 4);
             const dv = new DataView(b.buffer, b.byteOffset);
@@ -1950,11 +1934,8 @@ async function parseAni(file) {
                 frames = nFrames;
                 steps = nSteps;
             }
-            else if (id === 'rate') {
-                rate = sz / 4 + ' entries';
-            }
             else if (id === 'INAM' || id === 'IART') {
-                const s = ascii(b, p + 8, Math.min(sz, 128)).replace(/\0+$/, '');
+                const s = cleanAscii(b, p + 8, Math.min(sz, 128));
                 if (s)
                     out[id === 'INAM' ? 'Title' : 'Artist'] = s;
             }
@@ -1980,8 +1961,6 @@ async function parseMng(file) {
         return null; // \212 MNG
     // MHDR chunk follows the 8-byte signature.
     const r = new Reader(b); // big-endian
-    r.seek(8);
-    const len = r.u32();
     const type = ascii(b, 12, 4);
     if (type !== 'MHDR')
         return { 'Format': 'MNG (Multiple-image Network Graphics)' };
@@ -2004,103 +1983,6 @@ async function parseMng(file) {
     out['Note'] = 'PNG-based animation container; frame decode (embedded PNG/JNG datastreams) not bundled.';
     return out;
 }
-// =====================================================================
-//                   Lottie (.lottie / Bodymovin JSON)
-// =====================================================================
-async function parseLottie(file) {
-    // dotLottie = ZIP container (PK magic) -> identify only.
-    const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
-    if (head[0] === 0x50 && head[1] === 0x4b) {
-        return { 'Format': 'dotLottie (.lottie)', 'Container': 'ZIP', 'Note': 'Packaged Lottie (animation JSON + assets inside a ZIP). Identification only; open the archive to inspect.' };
-    }
-    let j;
-    try {
-        j = JSON.parse(await readText(file, 16 * 1024 * 1024));
-    }
-    catch (_) {
-        return null;
-    }
-    if (!j || (j.v == null && !Array.isArray(j.layers)))
-        return null; // not a Bodymovin doc
-    const out = { 'Format': 'Lottie (Bodymovin JSON)' };
-    if (j.v)
-        out['Bodymovin version'] = j.v;
-    if (j.nm)
-        out['Name'] = j.nm;
-    if (j.w && j.h)
-        out['Composition size'] = j.w + ' × ' + j.h;
-    const fr = j.fr || 0;
-    if (fr)
-        out['Frame rate'] = fr + ' fps';
-    if (j.ip != null && j.op != null) {
-        out['In / out point'] = j.ip + ' → ' + j.op;
-        if (fr)
-            out['Duration'] = ((j.op - j.ip) / fr).toFixed(2) + ' s';
-        out['Frames'] = (j.op - j.ip);
-    }
-    const layers = Array.isArray(j.layers) ? j.layers : [];
-    out['Layers'] = layers.length;
-    if (Array.isArray(j.assets))
-        out['Assets'] = j.assets.length;
-    if (Array.isArray(j.markers) && j.markers.length)
-        out['Markers'] = j.markers.length;
-    // Layer type breakdown
-    const LTYPE = { 0: 'precomp', 1: 'solid', 2: 'image', 3: 'null', 4: 'shape', 5: 'text', 6: 'audio' };
-    const byType = {};
-    for (const ly of layers) {
-        const t = LTYPE[ly.ty] || ('type ' + ly.ty);
-        byType[t] = (byType[t] || 0) + 1;
-    }
-    const sects = [];
-    if (Object.keys(byType).length)
-        out['Layer types'] = Object.entries(byType).map(([k, v]) => k + ' (' + v + ')').join(', ');
-    if (Array.isArray(j.markers) && j.markers.length) {
-        sects.push({ title: 'Markers (' + j.markers.length + ')', node: preBlock(j.markers.slice(0, 50).map((m) => (m.cm || '?') + ' @ ' + (m.tm != null ? m.tm : '?')).join('\n')) });
-    }
-    if (sects.length)
-        out._sections = sects;
-    // Live playback: build the container synchronously (renderProprietary appends
-    // _previewNode before this function's async work continues), then lazy-load
-    // lottie-web and play. Any failure leaves the metadata rows untouched.
-    try {
-        // Number()-coerce: w/h come from the untrusted JSON and land in a style string.
-        const cw = Number(j.w) > 0 ? Number(j.w) : 0, ch = Number(j.h) > 0 ? Number(j.h) : 0;
-        const aspect = (cw && ch) ? (ch / cw) : (9 / 16);
-        const stage = el('div', {
-            class: 'anr-lottie-stage',
-            style: 'width:100%;max-width:360px;aspect-ratio:' + (cw || 16) + ' / ' + (ch || 9) + ';margin:0 auto;background:repeating-conic-gradient(#0000 0% 25%, rgba(127,127,127,.12) 0% 50%) 0 0/16px 16px;overflow:hidden;',
-        });
-        // aspect-ratio fallback for older engines.
-        if (!('aspectRatio' in stage.style) || stage.style.aspectRatio === '') {
-            stage.style.height = Math.round(360 * aspect) + 'px';
-        }
-        const preview = el('div', { class: 'anr-img-preview' }, [
-            stage,
-            el('div', { style: 'font-size:11px;opacity:.6;margin-top:4px;text-align:center;' }, 'Live Lottie playback'),
-        ]);
-        out._previewNode = preview;
-        // Fire-and-forget; the div is already in the DOM by the time this resolves.
-        (async () => {
-            try {
-                if (!(window.lottie && window.lottie.loadAnimation))
-                    await loadScript('assets/vendor/lottie/lottie.min.js');
-                if (window.lottie && window.lottie.loadAnimation) {
-                    window.lottie.loadAnimation({ container: stage, renderer: 'svg', loop: true, autoplay: true, animationData: j });
-                }
-            }
-            catch (_) { /* leave the placeholder stage; metadata stays intact */ }
-        })();
-    }
-    catch (_) { /* no preview; metadata rows still returned */ }
-    return out;
-}
-// =====================================================================
-//                   identification-only (rare AND hard)
-// =====================================================================
-function ident(name, note) { return () => ({ 'Format': name, 'Note': note }); }
-// =====================================================================
-//                   dispatch
-// =====================================================================
 /* Figma (.fig) - container readout only, and deliberately so.
 
    A .fig is not a document format anyone can read: it is a Kiwi message, and
@@ -2214,7 +2096,6 @@ export const PARSERS = {
     cur: (c) => parseCur(c.file),
     ani: (c) => parseAni(c.file),
     mng: (c) => parseMng(c.file),
-    lottie: (c) => parseLottie(c.file),
     // --- identification only (rare AND hard) ---
     pict: ident('Apple PICT (QuickDraw)', 'Classic Mac PICT after a 512-byte preamble; QuickDraw opcode stream. Identification only (no decoder).'),
     pct: ident('Apple PICT (QuickDraw)', 'Classic Mac PICT; QuickDraw opcode stream. Identification only.'),

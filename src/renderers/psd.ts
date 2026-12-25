@@ -21,16 +21,15 @@
       are not unpacked there. When the flattened image can't be read, path 1's
       embedded thumbnail stands in. */
 
-import { el, row, rowHelp, h3help, fmtBytes, integrityCard, errorCard, blobImg, downloadBlob, type ElChild } from '../core/util.js';
-import { loadScript } from '../core/util.js';
+import { el, row, rowHelp, h3help, fmtBytes, integrityCard, errorCard, downloadBlob, loadScript, type ElChild } from '../core/util.js';
+import { previewCard } from './embedded-images.js';
+// Above DECODE_FULL_MAX bytes (or PSD_DECODE_MAX_PX canvas pixels - the declared
+// canvas, not the byte count, is what ag-psd allocates), or for colour modes ag-psd
+// can't handle, the full decode is skipped for the structural read (decoding every
+// layer of a huge PSD would exhaust the tab's memory).
 import { DECODE_FULL_MAX, PSD_DECODE_MAX_PX, PSD_STREAM_PREVIEW_SIDE } from '../core/limits.js';
 
 const AGPSD_URL = 'assets/vendor/ag-psd/bundle.js';
-// Above this size (or PSD_DECODE_MAX_PX canvas pixels - the declared canvas, not
-// the byte count, is what ag-psd allocates), or for colour modes ag-psd can't
-// handle, we skip the heavy full-decode and show the embedded thumbnail instead
-// (decoding every layer of a huge PSD would exhaust the tab's memory).
-const AGPSD_SIZE_LIMIT = DECODE_FULL_MAX;
 // Read enough of the start to cover the header + image-resources (the thumbnail
 // lives there, well before the giant layer/image-data sections).
 const HEADER_SLICE = 12 * 1024 * 1024;
@@ -386,10 +385,7 @@ async function decodePsdComposite(file: File, header: NonNullable<ReturnType<typ
 }
 
 function opacityPct(layer: any) {
-  let o = layer.opacity;
-  if (o == null) return 100;
-  if (o > 1) o = o / 255;
-  return Math.round(o * 100);
+  return layer.opacity == null ? 100 : Math.round(layer.opacity * 100);
 }
 
 // Append an HTMLCanvasElement (composite or layer) as a responsive preview, with
@@ -404,20 +400,6 @@ function canvasPreviewCard(canvas: HTMLCanvasElement, heading: ElChild | ElChild
     canvas.toBlob((blob: Blob|null) => {
       if (blob && window._anrHandleFile) window._anrHandleFile(new File([blob], (fileBase || 'composite') + '.png', { type: 'image/png' }), { nested: true });
     }, 'image/png');
-  });
-  card.appendChild(analyse);
-  return card;
-}
-
-// Append an embedded JPEG thumbnail (Uint8Array) as a preview image.
-function thumbPreviewCard(jpegBytes: BlobPart, heading: ElChild | ElChild[], fileBase: string) {
-  const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
-  const card = el('div', { class: 'anr-card' });
-  card.appendChild(el('h3', {}, heading));
-  card.appendChild(blobImg(blob, { alt: 'Embedded preview', class: 'anr-iwork-preview' }));
-  const analyse = el('button', { type: 'button', class: 'anr-btn' }, 'Analyse this image');
-  analyse.addEventListener('click', () => {
-    if (window._anrHandleFile) window._anrHandleFile(new File([jpegBytes], (fileBase || 'preview') + '.jpg', { type: 'image/jpeg' }), { nested: true });
   });
   card.appendChild(analyse);
   return card;
@@ -517,17 +499,14 @@ function metaCard(file: File, header: any, layerCount: number|null) {
   const [h, help] = h3help('Photoshop document', 'An Adobe Photoshop file. Analyser shows the preview image saved inside it and, where it can, the list of layers it is built from.');
   card.appendChild(h); card.appendChild(help);
   const tbl = el('table', { class: 'anr-readout' });
-  const isPsb = header && header.version === 2;
-  tbl.appendChild(row('Format', isPsb ? 'Photoshop Large Document (PSB)' : 'Photoshop document (PSD)'));
+  tbl.appendChild(row('Format', header.version === 2 ? 'Photoshop Large Document (PSB)' : 'Photoshop document (PSD)'));
   tbl.appendChild(row('File', file.name));
   tbl.appendChild(row('Size', fmtBytes(file.size)));
-  if (header) {
-    if (header.width && header.height) tbl.appendChild(row('Dimensions', header.width + ' × ' + header.height + ' px'));
-    const mode = COLOR_MODES[header.mode];
-    if (mode) tbl.appendChild(rowHelp('Colour mode', mode, 'How the file stores colour. RGB is normal screen colour and CMYK is for print; Indexed, Lab, Duotone and Multichannel are specialist modes for particular workflows.'));
-    if (header.depth) tbl.appendChild(row('Bit depth', header.depth + '-bit'));
-    if (header.channels) tbl.appendChild(row('Channels', String(header.channels)));
-  }
+  if (header.width && header.height) tbl.appendChild(row('Dimensions', header.width + ' × ' + header.height + ' px'));
+  const mode = COLOR_MODES[header.mode];
+  if (mode) tbl.appendChild(rowHelp('Colour mode', mode, 'How the file stores colour. RGB is normal screen colour and CMYK is for print; Indexed, Lab, Duotone and Multichannel are specialist modes for particular workflows.'));
+  if (header.depth) tbl.appendChild(row('Bit depth', header.depth + '-bit'));
+  if (header.channels) tbl.appendChild(row('Channels', String(header.channels)));
   if (layerCount != null) tbl.appendChild(rowHelp('Layers', String(layerCount), 'A Photoshop image is built from stacked layers, like sheets of transparent film. Layers that are hidden or switched off can still hold content you will not see in the flattened picture.'));
   card.appendChild(tbl);
   return card;
@@ -548,7 +527,7 @@ export async function renderPsd(file: File, resultsEl: HTMLElement) {
   const base = file.name.replace(/\.[^.]+$/, '');
   // ag-psd only handles RGB(3)/Grayscale(1), 8-bit, PSD (not PSB), under the size limit.
   const agPsdViable = !!header && header.version === 1 && header.depth === 8 &&
-    (header.mode === 3 || header.mode === 1) && file.size <= AGPSD_SIZE_LIMIT &&
+    (header.mode === 3 || header.mode === 1) && file.size <= DECODE_FULL_MAX &&
     header.width * header.height <= PSD_DECODE_MAX_PX;
 
   // ---- Path 2: full composite + layer tree via ag-psd (only when viable). ----
@@ -564,8 +543,8 @@ export async function renderPsd(file: File, resultsEl: HTMLElement) {
           resultsEl.appendChild(metaCard(file, header, layerCount));
           if (psd.canvas && psd.canvas.width) {
             resultsEl.insertBefore(canvasPreviewCard(psd.canvas, 'Composite image', base), resultsEl.firstChild);
-          } else if (header && header.thumb) {
-            resultsEl.insertBefore(thumbPreviewCard(header.thumb as BlobPart, 'Embedded preview', base), resultsEl.firstChild);
+          } else if (header!.thumb) {
+            resultsEl.prepend(previewCard(header!.thumb as BlobPart, 'image/jpeg', 'Embedded preview', (base || 'preview') + '.jpg'));
           } else {
             resultsEl.appendChild(el('div', { class: 'anr-info' },
               'This file does not include a ready-made flattened preview (it was saved with Photoshop’s "Maximize Compatibility" option turned off), so the individual layers are shown below instead.'));
@@ -605,7 +584,7 @@ export async function renderPsd(file: File, resultsEl: HTMLElement) {
   if (header.mode !== 3 && header.mode !== 1) why.push((COLOR_MODES[header.mode] || 'this colour mode'));
   if (header.depth !== 8) why.push(header.depth + '-bit');
   if (header.version === 2) why.push('PSB');
-  if (file.size > AGPSD_SIZE_LIMIT) why.push('very large file');
+  if (file.size > DECODE_FULL_MAX) why.push('very large file');
   else if (header.width * header.height > PSD_DECODE_MAX_PX) why.push('very large canvas');
   const layerTree = struct && struct.layerCount ? layerTreeCard(struct.tree) : null;
   if (composite) {
@@ -617,7 +596,7 @@ export async function renderPsd(file: File, resultsEl: HTMLElement) {
       (layerTree ? ', but every layer is listed below.' : '.')));
     if (layerTree) resultsEl.appendChild(layerTree);
   } else if (header.thumb) {
-    resultsEl.insertBefore(thumbPreviewCard(header.thumb as BlobPart, 'Embedded preview', base), resultsEl.firstChild);
+    resultsEl.prepend(previewCard(header.thumb as BlobPart, 'image/jpeg', 'Embedded preview', (base || 'preview') + '.jpg'));
     resultsEl.appendChild(el('div', { class: 'anr-info' },
       'Showing the preview image Photoshop saved inside the file. Its layers are not being unpacked here' +
       (why.length ? ' (' + why.join(', ') + ')' : '') + ' - the built-in PSD reader can only unpack standard RGB or Grayscale 8-bit documents' +

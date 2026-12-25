@@ -132,7 +132,7 @@
 </section>
 <section class="docs-card">
 <h2 id="the-stats-api">The stats API<a class="h-anchor" href="#the-stats-api" aria-label="Link to this section">#</a></h2>
-<p><code>API_ORIGIN</code> in <code>src/core/util.ts</code> is <code>''</code> (same origin) and the Worker sets no CORS headers, so a fetch from <code>analyser://app</code> straight to the live site would fail. The main process forwards <code>/api/*</code> to <code>https://analyser.valjdakosta.com</code> with <code>net.fetch()</code>, where CORS does not apply.</p>
+<p>The app calls <code>/api/*</code> on its own origin and the Worker sets no CORS headers, so a fetch from <code>analyser://app</code> straight to the live site would fail. The main process forwards <code>/api/*</code> to <code>https://analyser.valjdakosta.com</code> with <code>net.fetch()</code>, where CORS does not apply.</p>
 <p>The result: the visitor badge, the anonymous analysed-count ping, <code>/stats</code> and the Asteroids leaderboard all work exactly as on the website, and neither <code>util.ts</code> nor the Worker needed changing. Desktop analyses count into the same site totals, and still send only a lowercase extension string - see <a href="/docs/worker"><code>worker.md</code></a> and the privacy page.</p>
 </section>
 <section class="docs-card">

@@ -16,10 +16,9 @@ import { fft } from './spectrogram.js';
 // One high-resolution averaged power spectrum spread across the whole file. A
 // large window keeps low-frequency resolution fine enough for mains hum while
 // still reaching the Nyquist ceiling for the transcode/ultrasonic reads.
-export async function longAverageSpectrum(mono, sampleRate, opts = {}) {
-    const N = opts.fftSize || 32768;
-    const maxWindows = opts.maxWindows || 160;
-    const tick = opts.tick;
+export async function longAverageSpectrum(mono, sampleRate, tick) {
+    const N = 32768;
+    const maxWindows = 160;
     const half = N >> 1;
     const power = new Float64Array(half);
     const win = new Float64Array(N);
@@ -66,7 +65,7 @@ export async function longAverageSpectrum(mono, sampleRate, opts = {}) {
             peak = power[b];
     for (let b = 0; b < half; b++)
         db[b] = 10 * Math.log10(power[b] / peak + 1e-30);
-    return { power, db, fftSize: N, bins: half, sampleRate, binHz: sampleRate / N, windows };
+    return { power, db, fftSize: N, bins: half, sampleRate, binHz: sampleRate / N };
 }
 const binOfHz = (spec, hz) => Math.round(hz / spec.binHz);
 const hzOfBin = (spec, bin) => bin * spec.binHz;
@@ -95,12 +94,17 @@ export function analyzeTranscode(spec, opts = {}) {
             ref = sm[b];
     // Highest frequency whose energy is still within 40 dB of the passband.
     const FLOOR = -40;
-    let cutoffBin = db.length - 1;
+    let cutoffBin = -1;
     for (let b = db.length - 1; b > refTop; b--) {
         if (sm[b] - ref > FLOOR) {
             cutoffBin = b;
             break;
         }
+    }
+    // A phone call or a pure low tone: there is no top end for a codec to have cut.
+    if (cutoffBin < 0) {
+        return { cutoffHz: null, fillFrac: 0, steepDbPerKHz: 0, sourceGuess: null, level: 'info',
+            verdict: 'Almost no sound above 4 kHz, so a lossy source cannot be judged' };
     }
     const cutoffHz = hzOfBin(spec, cutoffBin);
     // Rolloff steepness across the ~1 kHz above the edge: a brick wall (codec) vs a
@@ -144,13 +148,13 @@ export function analyzeTranscode(spec, opts = {}) {
         verdict = 'Full-band up to ' + Math.round(cutoffHz).toLocaleString() + ' Hz';
         level = 'info';
     }
-    return { cutoffHz, nyquist, fillFrac, steepDbPerKHz, brickwall, sourceGuess, verdict, level, declaredLossless };
+    return { cutoffHz, fillFrac, steepDbPerKHz, sourceGuess, verdict, level };
 }
 // ---------- ultrasonic / near-ultrasonic content ----------
 // Energy above ~18 kHz relative to the whole band, plus any narrowband tones up
 // there (tracking beacons, pairing tones, watermarks).
-export function analyzeUltrasonic(spec, opts = {}) {
-    const startHz = opts.startHz || 18000;
+export function analyzeUltrasonic(spec) {
+    const startHz = 18000;
     const nyquist = spec.sampleRate / 2;
     if (nyquist <= startHz + 500)
         return { supported: false, nyquist };
@@ -230,7 +234,6 @@ export function analyzeMainsHum(spec) {
     const harmonics = best.parts.filter((p) => p.db > 8).map((p) => ({ hz: p.hz, exactHz: p.exactHz, db: p.db }));
     return {
         present,
-        baseHz: best.base,
         region: best.base === 50 ? '50 Hz (Europe / Asia / Africa / most of the world)' : '60 Hz (North America / parts of South America / Japan)',
         fundamentalDb: best.parts[0].db,
         exactHz: best.parts[0].exactHz,
@@ -288,8 +291,7 @@ export function detectKey(spec) {
     const best = cands[0], alt = cands[1];
     // Confidence: gap between the top two, scaled - a clear winner separates well.
     const confidence = Math.max(0, Math.min(1, (best.score - alt.score) * 3 + best.score * 0.3));
-    const normChroma = Array.from(chroma, (v) => v / any);
-    return { key: best.name, score: best.score, alt: alt.name, altScore: alt.score, confidence, chroma: normChroma };
+    return { key: best.name, alt: alt.name, confidence };
 }
 // ---------- EBU R128 loudness (momentary / short-term / integrated + LRA) ----------
 async function kWeight(samples, sampleRate, tick) {
@@ -319,7 +321,6 @@ async function kWeight(samples, sampleRate, tick) {
     const a0h = 1 + al2;
     return applyBiquad(st1, ((1 + c2) / 2) / a0h, (-(1 + c2)) / a0h, ((1 + c2) / 2) / a0h, (-2 * c2) / a0h, (1 - al2) / a0h);
 }
-// (kWeight returns the promise from its final applyBiquad; loudnessR128 awaits it.)
 const msToLufs = (ms) => -0.691 + 10 * Math.log10(ms + 1e-30);
 // BS.1770: each channel is K-weighted on its own and the channel POWERS are
 // summed (weighted 1.41 for the surrounds, 0 for the LFE of a 5.1 layout). The
@@ -409,7 +410,7 @@ export async function loudnessR128(channels, sampleRate, tick) {
     return { integrated, momentaryMax, shortTermMax, lra, series, duration: len / sampleRate };
 }
 // ---------- true peak (4x oversampled inter-sample peak, dBTP) ----------
-export async function truePeakDb(channels, sampleRate, tick) {
+export async function truePeakDb(channels, tick) {
     const OS = 4, half = 8; // 4x oversampling, 16 taps per phase
     // Polyphase sub-filters of a Hann-windowed sinc whose centre sits ON a sample
     // (the odd-length, integer-centred kernel), so phase p evaluates the signal at
@@ -504,7 +505,7 @@ export async function signalHealth(channels, tick) {
             tz++;
         effectiveBits = 24 - tz;
     }
-    return { crestDb, peakDb, rmsDb, dcOffset: maxDc, dcDb, effectiveBits, dcPerCh };
+    return { crestDb, dcOffset: maxDc, dcDb, effectiveBits };
 }
 // ---------- DTMF touch-tone decoder (Goertzel) ----------
 const DTMF_LOW = [697, 770, 852, 941];
@@ -559,8 +560,10 @@ export async function detectDtmf(mono, sampleRate, tick) {
         }
         // Twist + presence + purity checks.
         const rowColSum = low + high;
-        if (rowColSum < total * 0.30)
-            return null; // tones must dominate the frame
+        // Tones must dominate the frame. Goertzel power is W/2 times the tone's own sum of
+        // squares; one that falls between two bins reads as low as 0.4 of that.
+        if (rowColSum < total * (W / 2) * 0.30)
+            return null;
         if (low < secLow * 4 || high < secHigh * 4)
             return null; // one clear tone per group
         const twist = 10 * Math.log10((low + 1e-30) / (high + 1e-30));

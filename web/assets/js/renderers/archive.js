@@ -3,8 +3,8 @@
    their local-header offset (inflation shared with zip.js, capped per entry),
    so the archive is never unpacked whole.
    Uses the shared folder/archive modules for treemap, breakdown, and tree. */
-import { el, row, rowHelp, h3help, fmtBytes, buildFileTree, isUnreadableError, cloudFileWarning, errorCard, integrityCard, loadScript, asciiBar } from '../core/util.js';
-import { normalizeArchive, renderBreakdownCards, renderViewToggle, categorizeExt } from './folder-archive-shared.js';
+import { el, row, rowHelp, h3help, fmtBytes, isUnreadableError, cloudFileWarning, errorCard, integrityCard, loadScript, asciiBar, crc32Hex } from '../core/util.js';
+import { normalizeArchive, renderBreakdownCards, renderViewToggle, categorizeExt, extOf, isZipBlob, edaProjectItems, showEdaProject } from './folder-archive-shared.js';
 import { ARCHIVE_EXTS } from '../core/formats.js';
 import { WALL_INDEX, DECOMP_ENTRY_MAX, DECOMP_OUTPUT_MAX, LIST_ENTRIES_MAX } from '../core/limits.js';
 import { readZipDirectory, readZipEntryAt, inflateZipData } from './zip.js';
@@ -21,19 +21,15 @@ import { lzmaDecompress } from '../lib/lzma-loader.js';
 // decodeZipName(); entries are extracted by their local-header offset, never by
 // name, so the display choice cannot make an entry unopenable, and duplicate or
 // oddly encoded names still open the right bytes.
-function readZipEntry(file, e, maxOut) {
-    return readZipEntryAt(file, e, maxOut);
-}
-// True when a blob starts with a ZIP signature (local header or an empty
-// archive's EOCD) - the only thing renderArchive can read.
-async function isZipBlob(f) {
-    try {
-        const h = new Uint8Array(await f.slice(0, 4).arrayBuffer());
-        return h[0] === 0x50 && h[1] === 0x4B && ((h[2] === 0x03 && h[3] === 0x04) || (h[2] === 0x05 && h[3] === 0x06));
-    }
-    catch (_) {
-        return false;
-    }
+// Say why an entry could not be opened, at the top of the view it was clicked in.
+function showEntryError(resultsEl, name, reason) {
+    const old = resultsEl.querySelector('.anr-entry-error');
+    if (old)
+        old.remove();
+    const card = errorCard(`Could not open "${name}": ${reason}`);
+    card.classList.add('anr-entry-error');
+    resultsEl.insertBefore(card, resultsEl.firstChild);
+    card.scrollIntoView({ block: 'nearest' });
 }
 // Build the nested object buildFileTree() walks from a flat entry list. Entry
 // paths are attacker-chosen text, so every directory node is prototype-free
@@ -91,35 +87,7 @@ const MIME_MAP = {
 function guessMime(ext) {
     return MIME_MAP[ext] || 'application/octet-stream';
 }
-function extOf(name) {
-    const m = name.match(/\.([^./\\]+)$/);
-    return m ? m[1].toLowerCase() : '';
-}
 // ---------- safety / metadata helpers ----------
-// Decode a DOS date+time pair (as stored in the ZIP central directory) into a
-// readable local timestamp. Returns '' when the fields are zero/invalid.
-function dosDateTime(modDate, modTime) {
-    try {
-        if (!modDate)
-            return '';
-        const day = modDate & 0x1f;
-        const month = (modDate >> 5) & 0x0f;
-        const year = ((modDate >> 9) & 0x7f) + 1980;
-        const sec = (modTime & 0x1f) * 2;
-        const min = (modTime >> 5) & 0x3f;
-        const hour = (modTime >> 11) & 0x1f;
-        if (month < 1 || month > 12 || day < 1 || day > 31)
-            return '';
-        const d = new Date(year, month - 1, day, hour, min, sec);
-        if (isNaN(d.getTime()))
-            return '';
-        const pad = (n) => String(n).padStart(2, '0');
-        return `${year}-${pad(month)}-${pad(day)} ${pad(hour)}:${pad(min)}:${pad(sec)}`;
-    }
-    catch {
-        return '';
-    }
-}
 // The high byte of "version made by" identifies the host OS that created the entry.
 const HOST_OS = {
     0: 'MS-DOS / FAT', 1: 'Amiga', 2: 'OpenVMS', 3: 'Unix', 4: 'VM/CMS', 5: 'Atari ST',
@@ -132,8 +100,8 @@ function isEncrypted(e) {
     return ((e.flags || 0) & 0x0001) !== 0;
 }
 // ---------- timing & CRC forensics ----------
-// DOS date+time -> epoch milliseconds (local), or null when zero/invalid. Parses
-// the same fields as dosDateTime() but returns a number for span/histogram maths.
+// DOS date+time (as stored in the ZIP central directory) -> epoch milliseconds
+// (local), or null when zero/invalid.
 function dosToMs(modDate, modTime) {
     if (!modDate)
         return null;
@@ -147,6 +115,10 @@ function dosToMs(modDate, modTime) {
         return null;
     const d = new Date(year, month - 1, day, hour, min, sec);
     return isNaN(d.getTime()) ? null : d.getTime();
+}
+function fmtStamp(ms) {
+    const d = new Date(ms), p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 function fmtDuration(ms) {
     if (ms <= 0)
@@ -165,23 +137,8 @@ function fmtDuration(ms) {
         return d.toFixed(d < 10 ? 1 : 0) + ' days';
     return (d / 365).toFixed(1) + ' years';
 }
-// Standard table-based CRC-32 (the polynomial ZIP uses) for entry verification.
-let CRC_TABLE = null;
-function crc32(bytes) {
-    if (!CRC_TABLE) {
-        CRC_TABLE = new Uint32Array(256);
-        for (let n = 0; n < 256; n++) {
-            let c = n;
-            for (let k = 0; k < 8; k++)
-                c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-            CRC_TABLE[n] = c >>> 0;
-        }
-    }
-    let crc = 0xFFFFFFFF;
-    for (let i = 0; i < bytes.length; i++)
-        crc = CRC_TABLE[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
-    return (crc ^ 0xFFFFFFFF) >>> 0;
-}
+// An entry's stored CRC-32, written the way crc32Hex() writes a computed one.
+const storedCrc = (e) => (e.crc >>> 0).toString(16).padStart(8, '0');
 // A small bar histogram of entry timestamps across [min, max] (left = earliest).
 function buildTimeHistogram(stamps, min, max) {
     const N = 24;
@@ -220,7 +177,7 @@ async function verifyArchiveCrcs(buf, verifiable) {
         }
         let content = null;
         try {
-            content = await readZipEntry(buf, e, Math.max(DECOMP_ENTRY_MAX, e.compMethod === 0 ? e.compSize : 0));
+            content = await readZipEntryAt(buf, e, Math.max(DECOMP_ENTRY_MAX, e.compMethod === 0 ? e.compSize : 0));
         }
         catch (_) {
             content = null;
@@ -229,7 +186,7 @@ async function verifyArchiveCrcs(buf, verifiable) {
             skipped++;
             continue;
         }
-        if (crc32(content) === (e.crc >>> 0))
+        if (crc32Hex(content) === storedCrc(e))
             pass++;
         else {
             fail++;
@@ -255,17 +212,16 @@ function buildArchiveForensics(buf, fileEntries) {
     card.appendChild(tiHelp);
     if (dated.length) {
         const min = dated[0], max = dated[dated.length - 1], span = max - min;
-        const fmtT = (ms) => { const d = new Date(ms), p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
         const tbl = el('table', { class: 'anr-readout' });
         tbl.appendChild(row('Entries dated', `${dated.length} of ${fileEntries.length}`));
-        tbl.appendChild(row('Earliest', fmtT(min)));
-        tbl.appendChild(row('Latest', fmtT(max)));
+        tbl.appendChild(row('Earliest', fmtStamp(min)));
+        tbl.appendChild(row('Latest', fmtStamp(max)));
         tbl.appendChild(rowHelp('Time span', fmtDuration(span), 'How far apart the oldest and newest file dates inside the archive are. A span of just seconds across many files suggests they were all packed in one go, rather than added over time.'));
         const uniq = new Set(dated).size;
         const now = Date.now();
         const placeholder = dated.filter((s) => s === new Date(1980, 0, 1, 0, 0, 0).getTime()).length;
         const future = dated.filter((s) => s > now + 86400000).length;
-        if (fileEntries.length >= 3 && span <= 2000) {
+        if (dated.length >= 3 && span <= 2000) {
             tbl.appendChild(rowHelp('⚠ Bulk-added', `all ${dated.length} dated entries within ${fmtDuration(span)}`, 'Every file inside carries almost the same date and time - a sign a program built or repacked the whole archive in one go, rather than files being added one at a time.'));
         }
         else if (uniq === 1 && dated.length > 1) {
@@ -365,7 +321,7 @@ export async function renderArchive(file, resultsEl, opts = {}) {
         resultsEl.appendChild(errorCard('No entries found in this ZIP file, or the archive is corrupt.'));
         return;
     }
-    // Entries are read straight off the File from here on (readZipEntry).
+    // Entries are read straight off the File from here on (readZipEntryAt).
     const buf = file;
     resultsEl.innerHTML = '';
     // --- ZIP summary card ---
@@ -402,7 +358,7 @@ export async function renderArchive(file, resultsEl, opts = {}) {
     resultsEl.appendChild(infoCard);
     // --- Category breakdown (Overview + contents-slot + File types) ---
     // Rendered before the integrity/safety/forensics cards. renderViewToggle
-    // (below, with treemapFirst) hoists the treemap to the very top of the result
+    // (below) hoists the treemap to the very top of the result
     // so the visual render leads; the file tree stays in the slot this leaves
     // between Overview and File types. All of it sits above the Integrity section.
     const items = normalizeArchive(entries);
@@ -481,12 +437,12 @@ export async function renderArchive(file, resultsEl, opts = {}) {
     // DECOMP_OUTPUT_MAX.
     async function extractFile(entry) {
         const cap = Math.max(DECOMP_OUTPUT_MAX, entry.compMethod === 0 ? entry.compSize : 0);
-        const content = await readZipEntry(buf, entry, cap);
+        const content = await readZipEntryAt(buf, entry, cap);
         if (!content) {
-            if (!isEncrypted(entry) && entry.uncompSize > cap) {
-                resultsEl.insertBefore(errorCard(`"${entry.name}" unpacks to ${fmtBytes(entry.uncompSize)}, past the ${fmtBytes(cap)} the browser can safely unpack. It was not opened.`), resultsEl.firstChild);
-            }
-            return null;
+            throw new Error(isEncrypted(entry) ? 'it is locked with a password.'
+                : entry.uncompSize > cap ? `it unpacks to ${fmtBytes(entry.uncompSize)}, past the ${fmtBytes(cap)} the browser can safely unpack.`
+                    : ![0, 8, 93].includes(entry.compMethod) ? `it is compressed with ${METHODS[entry.compMethod] || 'method ' + entry.compMethod}, which cannot be unpacked here.`
+                        : 'its data is damaged or cut off.');
         }
         const ext = extOf(entry.name);
         const fileName = entry.name.split('/').pop() || entry.name;
@@ -497,7 +453,7 @@ export async function renderArchive(file, resultsEl, opts = {}) {
     async function extractFiles(list) {
         const out = [];
         for (const e of list) {
-            const content = await readZipEntry(buf, e, DECOMP_ENTRY_MAX);
+            const content = await readZipEntryAt(buf, e, DECOMP_ENTRY_MAX);
             if (content)
                 out.push({ path: e.name, file: new File([content], e.name.split('/').pop() || e.name, { type: 'application/octet-stream' }) });
         }
@@ -505,30 +461,13 @@ export async function renderArchive(file, resultsEl, opts = {}) {
     }
     // --- EDA project detection: if the archive holds an Altium or KiCad project,
     // stitch its documents into one combined cross-probing view at the top, exactly
-    // as a dropped project FOLDER does (folder.js). The renderer module is loaded
-    // lazily, only when a project is actually present. ---
-    if (!embedded)
-        detectEdaProject();
-    function detectEdaProject() {
-        const ALT_RE = /\.(prjpcb|prjpcbstructure|schdoc|schlib|pcbdoc|pcblib|epw|schdocpreview|pcbdocpreview)$/i;
-        const ALT_DOC_RE = /\.(schdoc|schlib|pcbdoc|pcblib|prjpcb)$/i;
-        const KI_RE = /(\.kicad_(pcb|sch|sym|mod|pro|prl)$|\.wbk$|(^|\/)(fp-lib-table|sym-lib-table|fp-info-cache)$)/i;
-        const KI_DOC_RE = /\.kicad_(pcb|sch|pro)$/i;
-        const altEntries = fileEntries.filter((e) => ALT_RE.test(e.name));
-        const kiEntries = fileEntries.filter((e) => KI_RE.test(e.name));
-        const folderLabel = (file.name || 'archive').replace(/\.[^.]+$/, '');
-        if (altEntries.some((e) => ALT_DOC_RE.test(e.name)) && altEntries.length >= 2)
-            loadProjectView('./altium.js', 'buildAltiumProjectCard', altEntries, folderLabel, 'Altium');
-        if (kiEntries.some((e) => KI_DOC_RE.test(e.name)) && kiEntries.length >= 2)
-            loadProjectView('./kicad.js', 'buildKicadProjectCard', kiEntries, folderLabel, 'KiCad');
-    }
-    function loadProjectView(mod, fn, list, label, kind) {
-        const slot = el('div', { class: 'anr-card' }, el('div', { class: 'anr-info' }, `Building combined ${kind} project view…`));
-        resultsEl.insertBefore(slot, resultsEl.firstChild);
-        Promise.all([import(mod), extractFiles(list)])
-            .then(([m, fileList]) => m[fn](fileList, label))
-            .then((cardEl) => { slot.replaceWith(cardEl); })
-            .catch(() => { slot.remove(); });
+    // as a dropped project FOLDER does (folder.js). ---
+    if (!embedded) {
+        for (const kind of ['Altium', 'KiCad']) {
+            const list = edaProjectItems(kind, fileEntries, (e) => e.name);
+            if (list)
+                showEdaProject(kind, resultsEl, extractFiles(list), (file.name || 'archive').replace(/\.[^.]+$/, ''));
+        }
     }
     // Register a Back-bar restore that re-renders THIS archive before opening a
     // child, so the breadcrumb can step back to it one level at a time. Skipped in
@@ -550,14 +489,12 @@ export async function renderArchive(file, resultsEl, opts = {}) {
             return;
         const ext = extOf(entry.name);
         extractFile(entry).then(async (f) => {
-            if (!f)
-                return;
             pushBack();
             if (ARCHIVE_EXTS.has(ext) && await isZipBlob(f))
                 renderArchive(f, resultsEl);
             else if (window._anrHandleFile)
                 window._anrHandleFile(f, { nested: true });
-        });
+        }, (e) => showEntryError(resultsEl, entry.name, (e && e.message) || 'it could not be read.'));
     }
     function onFileClick(item) {
         if (item && item.entry)
@@ -573,7 +510,7 @@ export async function renderArchive(file, resultsEl, opts = {}) {
         fileSize: (v) => (v && v.uncompSize) || 0,
         copyPath: (_key, entry) => entry && entry.name,
         onFileClick: onTreeFileClick
-    }, onFileClick, { treemapFirst: true });
+    }, onFileClick);
     // --- Text file previews ---
     const textExts = new Set(['txt', 'md', 'json', 'xml', 'csv', 'tsv', 'html', 'htm',
         'css', 'js', 'ts', 'py', 'rb', 'java', 'c', 'h', 'cpp', 'rs', 'go',
@@ -581,8 +518,7 @@ export async function renderArchive(file, resultsEl, opts = {}) {
     const previewable = fileEntries.filter((e) => {
         if (e.uncompSize > 10240)
             return false;
-        const ext = (e.name.match(/\.([^.]+)$/) || [])[1];
-        return ext && textExts.has(ext.toLowerCase());
+        return textExts.has(extOf(e.name));
     });
     if (previewable.length > 0) {
         // Collapsed by default (.is-collapsed): the previews are a secondary detail
@@ -598,21 +534,18 @@ export async function renderArchive(file, resultsEl, opts = {}) {
         for (const entry of previewable.slice(0, 20)) {
             const details = el('details', {});
             let summaryMeta = '';
-            try {
-                const r = entryRatio(entry);
-                const mt = dosDateTime(entry.modDate, entry.modTime);
-                if (r > 1)
-                    summaryMeta += ' · ' + r.toFixed(1) + ':1';
-                if (mt)
-                    summaryMeta += ' · ' + mt;
-            }
-            catch { /* metadata is optional */ }
+            const r = entryRatio(entry);
+            const mt = dosToMs(entry.modDate, entry.modTime);
+            if (r > 1)
+                summaryMeta += ' · ' + r.toFixed(1) + ':1';
+            if (mt != null)
+                summaryMeta += ' · ' + fmtStamp(mt);
             const summary = el('summary', {
                 // overflow-wrap/word-break so long entry paths and the metadata tail wrap
                 // instead of overflowing the card on narrow (mobile) viewports.
                 style: 'cursor: pointer; font-weight: bold; margin: 4px 0; font-size: 13px;' +
                     ' overflow-wrap: anywhere; word-break: break-word;'
-            }, entry.name + '  (' + fmtBytes(entry.uncompSize) + ' · CRC ' + (entry.crc >>> 0).toString(16).padStart(8, '0') + summaryMeta + ')');
+            }, entry.name + '  (' + fmtBytes(entry.uncompSize) + ' · CRC ' + storedCrc(entry) + summaryMeta + ')');
             details.appendChild(summary);
             const pre = el('pre', { class: 'anr-ocr-text' }, '');
             pre.style.maxHeight = '300px';
@@ -627,7 +560,7 @@ export async function renderArchive(file, resultsEl, opts = {}) {
                 try {
                     // Declared small (filtered above), but the header can lie - the read
                     // still stops at DECOMP_ENTRY_MAX.
-                    const content = await readZipEntry(buf, entry, DECOMP_ENTRY_MAX);
+                    const content = await readZipEntryAt(buf, entry, DECOMP_ENTRY_MAX);
                     if (content) {
                         pre.textContent = new TextDecoder().decode(content);
                     }
@@ -648,10 +581,6 @@ export async function renderArchive(file, resultsEl, opts = {}) {
 // renderArchive handles ZIP in pure JS; non-ZIP containers are listed and
 // extracted lazily through the vendored libarchive WASM worker. Same tree +
 // treemap + click-to-analyse UX as the ZIP path, fed from the entry list.
-function extLower(name) {
-    const m = name.match(/\.([^./\\]+)$/);
-    return m ? m[1].toLowerCase() : '';
-}
 async function renderLibarchive(file, resultsEl, opts) {
     const label = (opts && opts.label) || 'Archive';
     resultsEl.hidden = false;
@@ -676,16 +605,17 @@ async function renderLibarchive(file, resultsEl, opts) {
         resultsEl.appendChild(errorCard('No files found inside this archive.'));
         return;
     }
-    renderHandleTree(handle, fileEntries, file, resultsEl, opts);
+    renderHandleTree(fileEntries, file, resultsEl, opts);
 }
-// Render an already-opened libarchive handle as the tree + treemap + breakdown,
-// with click-to-analyse. Shared by renderLibarchive and the compressed-tarball
-// path so neither has to re-open the archive. Also reused by the disk-image
-// browser (diskimage.js), which passes its own entry list + opts.summaryRows.
-export function renderHandleTree(handle, fileEntries, file, resultsEl, opts) {
+// Render an already-opened archive's entries (each carrying its own getBytes or
+// getBlob) as the tree + treemap + breakdown, with click-to-analyse. Shared by
+// renderLibarchive and the compressed-tarball path so neither has to re-open the
+// archive. Also reused by the disk-image browser (diskimage.js), which passes
+// its own entry list + opts.summaryRows.
+export function renderHandleTree(fileEntries, file, resultsEl, opts) {
     const label = (opts && opts.label) || 'Archive';
     const items = fileEntries.map((e) => {
-        const ext = extLower(e.name);
+        const ext = extOf(e.name);
         return { path: e.name, size: e.size || 0, file: null, entry: e, category: categorizeExt(ext), ext };
     });
     // Callers (e.g. the disk-image browser) can supply their own Overview rows.
@@ -704,14 +634,17 @@ export function renderHandleTree(handle, fileEntries, file, resultsEl, opts) {
             // the archive, so even a multi-GB file inside opens without being read.
             const part = entry.getBlob ? entry.getBlob() : await entry.getBytes();
             const f = new File([part], entry.name.split('/').pop() || entry.name, { type: 'application/octet-stream' });
-            // Register a Back-bar restore that re-renders this archive (one level up).
+            // This view is only part of the file's page (cards above or below it), and
+            // Back clears the page, so the restore analyses the whole file again.
             if (window._anrPushNav) {
-                window._anrPushNav(file.name || 'archive', () => { resultsEl.hidden = false; resultsEl.innerHTML = ''; renderHandleTree(handle, fileEntries, file, resultsEl, opts); });
+                window._anrPushNav(file.name || 'archive', () => window._anrHandleFile(file, { nested: true, restore: true }));
             }
             if (window._anrHandleFile)
                 window._anrHandleFile(f, { nested: true });
         }
-        catch (_) { /* extraction failed - ignore */ }
+        catch (e) {
+            showEntryError(resultsEl, entry.name, (e && e.message) || 'it may be encrypted, damaged or use an unsupported codec.');
+        }
     }
     const onFileClick = (item) => { if (item && item.entry)
         openEntry(item.entry); };
@@ -722,14 +655,14 @@ export function renderHandleTree(handle, fileEntries, file, resultsEl, opts) {
         fileSize: (v) => (v && v.size) || 0,
         copyPath: (_key, entry) => entry && entry.name,
         onFileClick: onTreeFileClick,
-    }, onFileClick, { treemapFirst: true });
+    }, onFileClick);
 }
 // ---------- ar / static & import library (.a / .lib) ----------
 // A Unix ar archive and a Microsoft COFF library (.lib) are the same !<arch>
 // container. The vendored libarchive build may not include the ar reader, and the
-// layout is trivial, so we walk the members ourselves and hand renderHandleTree a
-// libarchive-shaped handle (flat entries + lazy getBytes) to reuse its tree,
-// treemap and click-to-analyse UI. Members are COFF .obj objects (and, in an
+// layout is trivial, so we walk the members ourselves and hand renderHandleTree
+// the flat entries (with lazy getBytes) to reuse its tree, treemap and
+// click-to-analyse UI. Members are COFF .obj objects (and, in an
 // import library, short-import stubs), so opening one lands on identification.
 async function extractAr(file) {
     if (file.size > WALL_INDEX)
@@ -753,7 +686,12 @@ async function extractAr(file) {
         const size = Math.min(parseInt(sizeStr, 10) || 0, b.length - (pos + 60));
         if (raw.length >= LIST_ENTRIES_MAX)
             break;
-        raw.push({ name16: field(pos, 16), size, dataStart: pos + 60 });
+        // BSD / macOS long name: "#1/<len>", with the name itself in the first <len>
+        // bytes of the data (NUL-padded) and counted in the size.
+        const name16 = field(pos, 16);
+        const bsd = name16.match(/^#1\/(\d+)/);
+        const nameLen = bsd ? Math.min(parseInt(bsd[1], 10), size) : 0;
+        raw.push({ name16, bsdName: bsd ? field(pos + 60, nameLen).replace(/\0+$/, '') : '', size: size - nameLen, dataStart: pos + 60 + nameLen });
         pos = pos + 60 + size + (size & 1); // members are 2-byte aligned
     }
     // GNU/MS long-name string table (member named "//"); names point in as "/<off>".
@@ -790,40 +728,38 @@ async function extractAr(file) {
         const dot = name.lastIndexOf('.');
         return dot > 0 ? `${name.slice(0, dot)} (${seen + 1})${name.slice(dot)}` : `${name} (${seen + 1})`;
     };
-    const entries = raw
-        .map((r, i) => ({ r, name: resolveName(r.name16), i }))
+    return raw
+        .map((r, i) => ({ r, name: r.bsdName || resolveName(r.name16), i }))
         .filter(({ name }) => name !== '' && name !== '/')
         .map(({ r, name, i }) => ({
         name: uniq(name || ('member-' + i)),
         size: r.size,
         getBytes: async () => b.subarray(r.dataStart, r.dataStart + r.size),
     }));
-    return { names: entries.map((e) => e.name), entries, close() { } };
 }
 async function renderArEmbedded(file, resultsEl, opts) {
     const label = (opts && opts.label) || 'Library';
     resultsEl.hidden = false;
     resultsEl.innerHTML = '';
     resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading ${label} "${file.name}"…`));
-    let handle;
+    let entries;
     try {
-        handle = await extractAr(file);
+        entries = await extractAr(file);
     }
     catch (e) {
         resultsEl.innerHTML = '';
         if (isUnreadableError(e))
             resultsEl.appendChild(cloudFileWarning(file));
         else
-            resultsEl.appendChild(errorCard('Could not read this library in the browser.'));
+            resultsEl.appendChild(errorCard('Could not read this library in the browser. ' + ((e && e.message) || '')));
         return;
     }
-    const fileEntries = (handle.entries || []).filter((e) => e && e.name);
     resultsEl.innerHTML = '';
-    if (!fileEntries.length) {
+    if (!entries.length) {
         resultsEl.appendChild(errorCard('No members found inside this library.'));
         return;
     }
-    renderHandleTree(handle, fileEntries, file, resultsEl, opts);
+    renderHandleTree(entries, file, resultsEl, opts);
 }
 // Decompress a single-stream compressor (gzip / xz / zstd) by magic. Returns
 // { data, codec, drop } where `drop` strips the compression extension from the
@@ -884,7 +820,7 @@ async function renderCompressedEmbedded(file, container, label) {
     const fileEntries = handle ? (handle.entries || []).filter((e) => e && e.name && !e.name.endsWith('/')) : [];
     if (fileEntries.length) {
         wrap.remove();
-        renderHandleTree(handle, fileEntries, file, container, { label });
+        renderHandleTree(fileEntries, file, container, { label });
         return;
     }
     if (handle)
@@ -913,7 +849,7 @@ async function renderCompressedEmbedded(file, container, label) {
     btn.addEventListener('click', () => {
         if (window._anrPushNav)
             window._anrPushNav(file.name || 'archive', () => { if (window._anrHandleFile)
-                window._anrHandleFile(file, {}); });
+                window._anrHandleFile(file, { nested: true, restore: true }); });
         if (window._anrHandleFile)
             window._anrHandleFile(inner, { nested: true });
     });

@@ -1,18 +1,22 @@
-/* Analyser - 3D model viewer for 3MF / STEP / IGES
+/* Analyser - 3D model viewer for 3MF, AMF, OBJ (+ MTL), PLY, OFF, glTF / GLB, FBX,
+   STEP, IGES and BREP
    - 3MF: a ZIP of 3D-manufacturing XML. Parsed natively (fflate + regex/DOM) so
      every object/assembly on the build can be viewed individually. Handles the
      production extension (one .model file per part, referenced by the root model).
-   - STEP / IGES: B-rep CAD. Tessellated to a mesh by the OpenCASCADE WASM kernel
-     (lazy-loaded), with the ISO-10303 header metadata shown alongside.
-   All three feed the shared WebGL viewer from stl.js. */
+   - STEP / IGES / BREP: B-rep CAD. Tessellated to a mesh by the OpenCASCADE WASM
+     kernel (lazy-loaded), with the ISO-10303 header metadata of a STEP alongside.
+   - The rest are read by the parsers below.
+   All of them feed the shared WebGL viewer from stl.js, except .mtl, which holds
+   materials only and is listed as text. */
 
-import { el, row, rowHelp, h3help, fmtBytes, sha256Row, errorCard, type ElChild } from '../core/util.js';
+import { el, row, rowHelp, h3help, linesPreview, fmtBytes, sha256Row, errorCard, type ElChild } from '../core/util.js';
 import { inflate, ascii, latin1 } from '../core/binutil.js';
 import {
-  buildViewerCard, startViewer, makeResult,
+  buildViewerCard, startViewer, makeResult, fixNormals,
   buildGeoFromIndexed, geoStatsCard, meshIntegrityCard, renderPartsViewer,
   splitBodiesIndexed, subTris, geoSpan, bodyParts, BODY_SPLIT_CAP, alignToKept, renderStreamedMesh,
 } from './stl.js';
+import { parsePlyHeader, plyGet, PLY_SIZE } from './mesh-stream.js';
 import { parseStepHeader } from './proprietary.js';
 import { EMBEDDED_IMAGES_MAX, DECOMP_ENTRY_MAX, DECOMP_OUTPUT_MAX, WALL_PARSE, GLTF_VISIT_MAX, MESH_FACE_VERTS_MAX } from '../core/limits.js';
 import { buildEmbeddedImagesCard, type EmbeddedImageItem } from './embedded-images.js';
@@ -50,6 +54,34 @@ export async function renderModel3d(file: File, resultsEl: HTMLElement) {
 
 /* ===================== OBJ material library (.mtl) ========================== */
 
+const MAP_LABEL: Record<string, string> = { map_kd: 'Diffuse', map_ka: 'Ambient', map_ks: 'Specular', map_ke: 'Emissive', map_ns: 'Shininess', map_d: 'Opacity', map_bump: 'Bump', bump: 'Bump', disp: 'Displacement', decal: 'Decal', norm: 'Normal', refl: 'Reflection' };
+
+// A texture line is `[-option value...] file name`, and the name may hold spaces. An
+// option this list does not know leaves the last word, as the best guess.
+const MTL_OPTION = /^-(?:(?:blendu|blendv|cc|clamp|boost|texres|bm|imfchan|type|colorspace)\s+\S+|mm\s+\S+\s+\S+|[ost](?:\s+[-+]?[\d.]+(?:e[-+]?\d+)?){1,3})\s+/i;
+function mtlTexture(val: string) {
+  while (MTL_OPTION.test(val)) val = val.replace(MTL_OPTION, '');
+  return val[0] === '-' ? val.split(/\s+/).pop()! : val;
+}
+
+// Every newmtl block, with lower-cased keys: plain settings in props, textures in maps.
+function parseMtl(text: string) {
+  const mats: { name: string; props: Record<string, string>; maps: Record<string, string> }[] = [];
+  for (const raw of text.split(/\r\n?|\n/)) {
+    const line = raw.trim();
+    if (!line || line[0] === '#') continue;
+    const sp = line.search(/\s/);
+    const key = (sp < 0 ? line : line.slice(0, sp)).toLowerCase();
+    const val = sp < 0 ? '' : line.slice(sp + 1).trim();
+    if (key === 'newmtl') { mats.push({ name: val || ('material ' + (mats.length + 1)), props: {}, maps: {} }); continue; }
+    const cur = mats[mats.length - 1];
+    if (!cur) continue;
+    if (Object.hasOwn(MAP_LABEL, key)) { const fn = mtlTexture(val); if (fn) cur.maps[key] = fn; }
+    else cur.props[key] = val;
+  }
+  return mats;
+}
+
 // Wavefront .mtl - the plain-text material library an .obj references. Parsed into
 // per-material colour/shininess/opacity and the texture maps it points at. No
 // geometry, so there's nothing to view in 3D - we list the materials (with colour
@@ -60,22 +92,8 @@ export async function renderMtl(file: File, resultsEl: HTMLElement) {
   try { text = await file.text(); }
   catch (e) { resultsEl.appendChild(errorCard('Could not read file: ' + (e && e.message))); return; }
 
-  const MAP_KEYS = ['map_kd', 'map_ka', 'map_ks', 'map_ke', 'map_ns', 'map_d', 'map_bump', 'bump', 'disp', 'decal', 'norm', 'refl'];
-  const MAP_LABEL: Record<string, string> = { map_kd: 'Diffuse', map_ka: 'Ambient', map_ks: 'Specular', map_ke: 'Emissive', map_ns: 'Shininess', map_d: 'Opacity', map_bump: 'Bump', bump: 'Bump', disp: 'Displacement', decal: 'Decal', norm: 'Normal', refl: 'Reflection' };
-  const mats: { name: string; props: Record<string, string>; maps: Record<string, string> }[] = [];
-  let cur: { name: string; props: Record<string, string>; maps: Record<string, string> }|null = null;
-  const textures = new Set();
-  for (const raw of text.split(/\r\n?|\n/)) {
-    const line = raw.trim();
-    if (!line || line[0] === '#') continue;
-    const sp = line.search(/\s/);
-    const key = (sp < 0 ? line : line.slice(0, sp)).toLowerCase();
-    const val = sp < 0 ? '' : line.slice(sp + 1).trim();
-    if (key === 'newmtl') { cur = { name: val || ('material ' + (mats.length + 1)), props: {}, maps: {} }; mats.push(cur); continue; }
-    if (!cur) continue;
-    if (MAP_KEYS.includes(key)) { const fn = val.split(/\s+/).pop(); if (fn) { cur.maps[key] = fn; textures.add(fn); } }
-    else cur.props[key] = val;
-  }
+  const mats = parseMtl(text);
+  const textures = new Set(mats.flatMap((m) => Object.values(m.maps)));
 
   const rgb = (v: string) => { const n = (v || '').split(/\s+/).map(Number); if (n.length < 3 || n.some((x: number) => !isFinite(x))) return null; return n.slice(0, 3).map((x: number) => Math.max(0, Math.min(255, Math.round(x * 255)))); };
   const swatch = (c: any[]) => el('span', { style: `display:inline-block;width:13px;height:13px;border:1px solid var(--hairline);background:rgb(${c[0]},${c[1]},${c[2]});vertical-align:-2px;margin-right:6px;` });
@@ -137,21 +155,7 @@ export async function renderMtl(file: File, resultsEl: HTMLElement) {
   if (mats.length > CAP) resultsEl.appendChild(el('div', { class: 'anr-card' }, [el('p', { class: 'anr-hint' }, `Showing the first ${CAP} of ${mats.length.toLocaleString()} materials.`)]));
 
   // Raw source with a 200-line preview that opens fully, like the other text views.
-  const lines = text.split(/\r\n?|\n/), PRE = 200;
-  const det = el('details', { style: 'margin-top:4px;' });
-  det.appendChild(el('summary', {}, `Source (${lines.length.toLocaleString()} lines)`));
-  const pre = el('pre', { class: 'anr-code', style: 'max-height:360px;overflow:auto;font-size:12px;' });
-  pre.textContent = lines.slice(0, PRE).join('\n');
-  det.appendChild(pre);
-  if (lines.length > PRE) {
-    const btnRow = el('div', { class: 'anr-btn-row', style: 'margin-top:8px;align-items:center;' });
-    const moreBtn = el('button', { type: 'button', class: 'anr-btn' }, `Show all ${lines.length.toLocaleString()} lines`);
-    const hint = el('span', { class: 'anr-hint', style: 'font-size:12px;' }, `Showing the first ${PRE} lines`);
-    moreBtn.addEventListener('click', () => { pre.textContent = lines.join('\n'); moreBtn.remove(); hint.remove(); });
-    btnRow.appendChild(moreBtn); btnRow.appendChild(hint);
-    det.appendChild(btnRow);
-  }
-  resultsEl.appendChild(el('div', { class: 'anr-card' }, [det]));
+  resultsEl.appendChild(el('div', { class: 'anr-card' }, [linesPreview('Source', text.split(/\r\n?|\n/))]));
 }
 
 /* ================================== 3MF ===================================== */
@@ -181,7 +185,7 @@ function compose(A: number[], B: number[]) {
 
 const attr = (s: string, name: string) => (s.match(new RegExp('\\b(?:[\\w]+:)?' + name + '="([^"]*)"')) || [])[1];
 
-// Parse the root 3dmodel.model: metadata, the object table, and the build items.
+// Parse a .model file, the root one first of all: metadata, the object table, and the build items.
 // Done with regex rather than DOMParser - the 3MF default XML namespace makes CSS
 // selector / tag matching unreliable across browsers, and this is testable.
 function parseMainModel(text: string) {
@@ -207,7 +211,8 @@ function parseMainModel(text: string) {
   const build = [];
   let im; const itemRe = /<item\b([^>]*?)\/?>/gi;
   while ((im = itemRe.exec(buildBlock))) build.push({ objectid: attr(im[1], 'objectid'), transform: attr(im[1], 'transform') || '' });
-  return { meta, unit, objects, build };
+  // others: the .model files its components point at, parsed on first use (gatherObject).
+  return { meta, unit, objects, build, others: new Map() };
 }
 
 // "#RRGGBB" / "#RRGGBBAA" / "#RGB" -> [r,g,b] in 0..1, or null.
@@ -232,7 +237,7 @@ const NEUTRAL_3MF = [0.82, 0.82, 0.86];
 //     files, selected by an object's pid/pindex.
 // Returns { comp, obj }: component-objectid -> rgb, and object-id -> rgb (ids kept as
 // the raw strings used elsewhere in this module). Empty maps mean "no colour info".
-function build3mfColors(files: any[]|Map<any,any>, modelSettings: string, projectSettings: string) {
+function build3mfColors(files: Map<string, string>, modelSettings: string, projectSettings: string) {
   const comp = new Map(), obj = new Map();
 
   // --- Bambu/Orca: filament palette + extruder index ---
@@ -351,23 +356,31 @@ function addMesh(acc: any, mesh: any, M: number[], rgb?: number[]) {
   if (acc.cols) { const c = rgb || NEUTRAL_3MF; for (let k = mesh.tris.length / 3; k > 0; k--) acc.cols.push(c); }
 }
 
-// Accumulate the meshes of a main-file object: its own mesh (rare) plus each
-// component's referenced part, with transforms composed onto the base matrix.
-function gatherObject(model: any, files: Map<any,any>, mainText: string, objectid: string, baseM: number[], acc: any, colors: any) {
+// Accumulate the meshes of an object: its own mesh plus each component's, with
+// transforms composed onto the base matrix. A component names an object in the same
+// .model file, or in another one through its path, and that object may be an
+// assembly too. `rgb` is the build object's default colour, handed down. An object
+// already on the current path is skipped and the instances are held to
+// GLTF_VISIT_MAX: nothing stops a file nesting objects in themselves.
+function gatherObject(model: any, files: Map<any,any>, text: string, objectid: string, baseM: number[], acc: any, colors: any, rgb: any = colors && colors.obj.get(objectid), onPath = new Set()) {
   const obj = model.objects.get(objectid);
-  if (!obj) return;
-  const objRgb = colors ? (colors.obj.get(objectid) || null) : null;   // the object's default colour
+  if (!obj || onPath.has(obj) || (acc.visits = (acc.visits || 0) + 1) > GLTF_VISIT_MAX) return;
+  onPath.add(obj);
   if (obj.hasMesh) {
-    const t = extractObjectText(mainText, objectid);
-    if (t) addMesh(acc, parseMeshText(t), baseM, colors ? (colors.comp.get(objectid) || objRgb) : undefined);
+    const t = extractObjectText(text, objectid);
+    if (t) addMesh(acc, parseMeshText(t), baseM, colors ? (colors.comp.get(objectid) || rgb) : undefined);
   }
   for (const c of obj.comps) {
-    const m = compose(parseTransform(c.transform), baseM);
-    const text = findFile(files, c.path);
-    if (!text) continue;
-    const t = extractObjectText(text, c.objectid);
-    if (t) addMesh(acc, parseMeshText(t), m, colors ? (colors.comp.get(c.objectid) || objRgb) : undefined);
+    let from = model, fromText = text;
+    if (c.path) {
+      fromText = findFile(files, c.path);
+      if (!fromText) continue;
+      from = model.others.get(c.path);
+      if (!from) { from = { ...parseMainModel(fromText), others: model.others }; model.others.set(c.path, from); }
+    }
+    gatherObject(from, files, fromText, c.objectid, compose(parseTransform(c.transform), baseM), acc, colors, rgb || null, onPath);
   }
+  onPath.delete(obj);
 }
 
 // Resolve one part's mesh. The build <item>'s transform is the authored "how this
@@ -476,7 +489,7 @@ async function render3mf(file: File, resultsEl: HTMLElement) {
   resultsEl.innerHTML = '';
   resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading 3MF "${file.name}"…`));
 
-  let files, mainText, model, ffl, data;
+  let files, mainText: string, model, ffl, data, tooBig = false;
   try {
     ffl = await fflate();
     data = new Uint8Array(await file.arrayBuffer());
@@ -485,12 +498,13 @@ async function render3mf(file: File, resultsEl: HTMLElement) {
     // index in model_settings.config.
     // A .model is the mesh as XML, so a detailed part legitimately runs past the
     // single-entry ceiling; it is held to the whole-pass one instead.
-    const unzipped = ffl.unzipSync(data, { filter: cappedFilter((n) => /\.model$/i.test(n) || /(?:model_settings|project_settings)\.config$/i.test(n), DECOMP_OUTPUT_MAX) });
+    const pick = cappedFilter((n) => /\.model$/i.test(n) || /(?:model_settings|project_settings)\.config$/i.test(n), DECOMP_OUTPUT_MAX);
+    const unzipped = ffl.unzipSync(data, { filter: (f: any) => { const ok = pick(f); if (!ok && /\.model$/i.test(f.name)) tooBig = true; return ok; } });
     files = new Map();
     const dec = new TextDecoder('utf-8');
     for (const [name, bytes] of Object.entries<Uint8Array>(unzipped)) files.set(name, dec.decode(bytes));
     const mainKey = [...files.keys()].find((k) => /(^|\/)3dmodel\.model$/i.test(k)) || [...files.keys()].find((k) => /\.model$/i.test(k));
-    mainText = files.get(mainKey);
+    mainText = files.get(mainKey) || '';   // none: an empty model, which ends in render3mfNoModel
     model = parseMainModel(mainText);
   } catch (e) {
     resultsEl.innerHTML = '';
@@ -541,7 +555,7 @@ async function render3mf(file: File, resultsEl: HTMLElement) {
   // sliced G-code and settings) has nothing to show in the mesh viewer. Rather than a
   // bare "no models" error, offer to open any embedded G-code and still let the user
   // browse the archive.
-  if (!parts.length) { await render3mfNoModel(file, resultsEl, ffl, data, metaCard); return; }
+  if (!parts.length) { await render3mfNoModel(file, resultsEl, ffl, data, metaCard, tooBig); return; }
 
   renderPartsViewer(file, resultsEl, {
     metaCard, parts, format: '3MF mesh', zUp: true,
@@ -556,9 +570,11 @@ async function render3mf(file: File, resultsEl: HTMLElement) {
 // No-mesh 3MF: red warning, then (if the archive carries a sliced G-code file, as
 // Bambu/Prusa project 3MFs do) a button to reconstruct it in the G-code viewer, then
 // the document metadata and a full archive browser below.
-async function render3mfNoModel(file: File, resultsEl: HTMLElement, ffl: any, data: Uint8Array, metaCard: HTMLDivElement) {
+async function render3mfNoModel(file: File, resultsEl: HTMLElement, ffl: any, data: Uint8Array, metaCard: HTMLDivElement, tooBig: boolean) {
   resultsEl.innerHTML = '';
-  resultsEl.appendChild(errorCard('No 3D models found in this 3MF file.'));
+  resultsEl.appendChild(errorCard(tooBig
+    ? 'The 3D model in this 3MF unpacks to more than ' + fmtBytes(DECOMP_OUTPUT_MAX) + ' and was not opened.'
+    : 'No 3D models found in this 3MF file.'));
 
   // Scan the archive for embedded G-code and offer to open each one. A multi-plate
   // 3MF (e.g. Bambu Studio projects) carries one sliced toolpath per plate
@@ -621,7 +637,17 @@ async function renderAmf(file: File, resultsEl: HTMLElement) {
   resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading AMF "${file.name}"…`));
 
   let text;
-  try { text = await file.text(); }
+  try {
+    text = await file.text();
+    // The format allows the XML to come zipped, under the same .amf name.
+    if (text.startsWith('PK\x03\x04')) {
+      const ffl = await fflate();
+      const un: Record<string, Uint8Array> = ffl.unzipSync(new Uint8Array(await file.arrayBuffer()), { filter: cappedFilter((n) => /\.(amf|xml)$/i.test(n), DECOMP_OUTPUT_MAX) });
+      const inside = Object.values(un)[0];
+      if (!inside) throw new Error('the archive holds no readable .amf file');
+      text = new TextDecoder().decode(inside);
+    }
+  }
   catch (e) { resultsEl.innerHTML = ''; resultsEl.appendChild(errorCard('Could not read AMF: ' + (e && e.message))); return; }
 
   const unitMatch = text.match(/<amf\b[^>]*\bunit="([^"]+)"/i);
@@ -728,19 +754,17 @@ function parseObjFull(text: string) {
   return { verts, vts, tris, triVT, triMat, vertColors: hasVC ? vertColors : null, mtllib, hasVT: vts.length > 0 };
 }
 
-// Parse a .mtl into name -> { kd:[r,g,b]|null, mapKd:filename|null }.
-function parseMtlMaterials(text: string) {
-  const mats = new Map(); let cur = null;
-  for (const raw of text.split('\n')) {
-    const line = raw.trim();
-    if (/^newmtl\b/.test(line)) { cur = line.slice(6).trim(); mats.set(cur, { kd: null, mapKd: null }); }
-    else if (cur && /^Kd\b/.test(line)) { const p = line.split(/\s+/); mats.get(cur)!.kd = [+p[1], +p[2], +p[3]]; }
-    else if (cur && /^map_Kd\b/i.test(line)) {
-      // The filename is the last whitespace-separated token (skip -options).
-      mats.get(cur)!.mapKd = line.replace(/^map_Kd\b/i, '').trim().split(/\s+/).pop()!.replace(/\\/g, '/').split('/').pop();
-    }
-  }
-  return mats;
+type ObjMaterials = Map<string, { kd: number[] | null; mapKd: string | null }>;
+
+// What colouring an OBJ needs from its .mtl: the diffuse colour and the texture's file name.
+function parseMtlMaterials(text: string): ObjMaterials {
+  return new Map(parseMtl(text).map((m) => {
+    const kd = (m.props.kd || '').split(/\s+/).slice(0, 3).map(Number);
+    return [m.name, {
+      kd: kd.length === 3 && kd.every(isFinite) ? kd : null,
+      mapKd: m.maps.map_kd ? m.maps.map_kd.split(/[\\/]/).pop()! : null,
+    }];
+  }));
 }
 
 // Expand embedded per-vertex colours into the non-indexed triangle vertex order
@@ -760,7 +784,7 @@ function objVertexColors(parsed: any) {
 
 // Bake each triangle's material diffuse colour (Kd) into a per-vertex colour
 // buffer. Returns null if no triangle resolved to a material with a Kd.
-function objMaterialColors(parsed: any, materials: any) {
+function objMaterialColors(parsed: any, materials: ObjMaterials) {
   const triCount = parsed.tris.length / 3;
   const colors = new Float32Array(triCount * 9);
   let any = false;
@@ -818,68 +842,35 @@ function clampCount(n: number, max: number) {
   return Math.min(Math.floor(n), Math.max(0, Math.floor(max)));
 }
 
+// One vertex or face a line. Vertices may carry normals or colours after x y z (NOFF,
+// COFF) and a face a colour after its indices; neither is read.
 function parseOffMesh(text: string) {
-  const toks = text.replace(/#[^\n]*/g, ' ').split(/\s+/).filter(Boolean);
+  const lines = text.replace(/#.*/g, '').split(/[\r\n]+/).map((l) => l.trim()).filter(Boolean);
   let i = 0;
-  if (toks[0] && /OFF$/i.test(toks[0]) && !/^[-\d.]/.test(toks[0])) i++;   // 'OFF', 'COFF', 'NOFF'…
-  const nvRaw = +toks[i++], nfRaw = +toks[i++]; i++; /* ne */
-  const nv = clampCount(nvRaw, (toks.length - i) / 3);
-  const verts = [], tris = [];
-  for (let v = 0; v < nv; v++) verts.push(+toks[i++], +toks[i++], +toks[i++]);
-  // Each face needs at least its count token.
-  const nf = clampCount(nfRaw, toks.length - i);
-  for (let f = 0; f < nf && i < toks.length; f++) {
-    const n = clampCount(+toks[i++], Math.min(MESH_FACE_VERTS_MAX, toks.length - i)); const idx = [];
-    for (let k = 0; k < n; k++) idx.push(+toks[i++]);
-    for (let k = 1; k + 1 < idx.length; k++) tris.push(idx[0], idx[k], idx[k + 1]);
+  // 'OFF', 'COFF', 'NOFF'..., with the counts on the next line or on the same one.
+  const head = /^[a-z\d]*OFF\b/i.exec(lines[0] || '');
+  if (head) { lines[0] = lines[0].slice(head[0].length).trim(); if (!lines[0]) i++; }
+  const [nvRaw, nfRaw] = (lines[i++] || '').split(/\s+/).map(Number);
+  const nv = clampCount(nvRaw, lines.length - i), verts = [], tris = [];
+  for (let v = 0; v < nv; v++) { const p = lines[i++].split(/\s+/); verts.push(+p[0], +p[1], +p[2]); }
+  const nf = clampCount(nfRaw, lines.length - i);
+  for (let f = 0; f < nf; f++) {
+    const p = lines[i++].split(/\s+/).map(Number);
+    const n = clampCount(p[0], Math.min(MESH_FACE_VERTS_MAX, p.length - 1));
+    for (let k = 2; k < n; k++) tris.push(p[1], p[k], p[k + 1]);
   }
   return { verts, tris };
 }
 
-const PLY_SIZE: Record<string, number> = { char: 1, uchar: 1, int8: 1, uint8: 1, short: 2, ushort: 2, int16: 2, uint16: 2, int: 4, uint: 4, int32: 4, uint32: 4, float: 4, float32: 4, double: 8, float64: 8 };
-function plyRead(dv: DataView<any>, off: number, t: string, le: boolean) {
-  switch (t) {
-    case 'char': case 'int8': return dv.getInt8(off);
-    case 'uchar': case 'uint8': return dv.getUint8(off);
-    case 'short': case 'int16': return dv.getInt16(off, le);
-    case 'ushort': case 'uint16': return dv.getUint16(off, le);
-    case 'int': case 'int32': return dv.getInt32(off, le);
-    case 'uint': case 'uint32': return dv.getUint32(off, le);
-    case 'double': case 'float64': return dv.getFloat64(off, le);
-    default: return dv.getFloat32(off, le);
-  }
-}
-
 function parsePlyMesh(buf: ArrayBuffer) {
   const bytes = new Uint8Array(buf);
-  const headStr = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.length, 1 << 16)));
-  const eh = headStr.indexOf('end_header');
-  if (eh < 0) return null;
-  let dataStart = eh + 'end_header'.length;
-  while (dataStart < bytes.length && bytes[dataStart] !== 0x0a) dataStart++;
-  dataStart++;
-  let format = 'ascii';
-  const elements: { name: string; count: number; props: any[] }[] = []; let cur: { name: string; count: number; props: any[] }|null = null;
-  for (const ln of headStr.slice(0, eh).split(/\r?\n/)) {
-    const t = ln.trim().split(/\s+/);
-    if (t[0] === 'format') format = t[1];
-    else if (t[0] === 'element') { cur = { name: t[1], count: +t[2], props: [] }; elements.push(cur); }
-    else if (t[0] === 'property' && cur) {
-      if (t[1] === 'list') cur.props.push({ name: t[4], isList: true, countType: t[2], valType: t[3] });
-      else cur.props.push({ name: t[2], isList: false, type: t[1] });
-    }
-  }
-  const vEl = elements.find((e) => e.name === 'vertex');
-  const fEl = elements.find((e) => e.name === 'face');
-  if (!vEl) return null;
-  const xi = vEl.props.findIndex((p) => p.name === 'x');
-  const yi = vEl.props.findIndex((p) => p.name === 'y');
-  const zi = vEl.props.findIndex((p) => p.name === 'z');
+  const header = parsePlyHeader(bytes.subarray(0, 1 << 16));
+  if (!header) return null;
+  const { dataStart, format, vEl, fEl, xi, yi, zi } = header;
   const verts = [], tris = [];
 
   if (format === 'ascii') {
-    const full = new TextDecoder('latin1').decode(bytes);
-    const toks = full.slice(full.indexOf('\n', full.indexOf('end_header')) + 1).split(/\s+/).filter(Boolean);
+    const toks = new TextDecoder('latin1').decode(bytes.subarray(dataStart)).split(/\s+/).filter(Boolean);
     let ti = 0;
     const nv = clampCount(vEl.count, toks.length / Math.max(1, vEl.props.length));
     for (let v = 0; v < nv; v++) {
@@ -889,21 +880,26 @@ function parsePlyMesh(buf: ArrayBuffer) {
     }
     const nf = fEl ? clampCount(fEl.count, toks.length - ti) : 0;
     for (let f = 0; f < nf && ti < toks.length; f++) {
-      const n = clampCount(+toks[ti++], Math.min(MESH_FACE_VERTS_MAX, toks.length - ti)); const idx = [];
-      for (let k = 0; k < n; k++) idx.push(+toks[ti++]);
-      for (let k = 1; k + 1 < idx.length; k++) tris.push(idx[0], idx[k], idx[k + 1]);
+      let first = true;   // the first list is the vertex indices; colours, UVs and the rest are stepped over
+      for (const p of fEl!.props) {
+        if (!p.isList) { ti++; continue; }
+        const n = clampCount(+toks[ti++], Math.min(MESH_FACE_VERTS_MAX, toks.length - ti));
+        if (first) for (let k = 1; k + 1 < n; k++) tris.push(+toks[ti], +toks[ti + k], +toks[ti + k + 1]);
+        first = false;
+        ti += n;
+      }
     }
   } else {
     const le = format !== 'binary_big_endian';
     const dv = new DataView(buf);
     let off = dataStart;
-    const vRec = vEl.props.reduce((s: number, p: any) => s + (PLY_SIZE[p.type] || 4), 0);
+    const vRec = vEl.props.reduce((s, p) => s + (PLY_SIZE[p.type!] || 4), 0);
     const nv = clampCount(vEl.count, (buf.byteLength - off) / Math.max(1, vRec));
     for (let v = 0; v < nv; v++) {
       let x = 0, y = 0, z = 0;
       for (let pi = 0; pi < vEl.props.length; pi++) {
         const p = vEl.props[pi];
-        const val = plyRead(dv, off, p.type, le); off += PLY_SIZE[p.type] || 4;
+        const val = plyGet(dv, off, p.type!, le); off += PLY_SIZE[p.type!] || 4;
         if (pi === xi) x = val; else if (pi === yi) y = val; else if (pi === zi) z = val;
       }
       verts.push(x, y, z);
@@ -912,22 +908,51 @@ function parsePlyMesh(buf: ArrayBuffer) {
     // bound the face count; a list length is held to what can still be read.
     const nf = fEl ? clampCount(fEl.count, buf.byteLength - off) : 0;
     for (let f = 0; f < nf && off < buf.byteLength; f++) {
+      let first = true;   // as above
       for (const p of fEl!.props) {
         if (p.isList) {
-          const vSize = PLY_SIZE[p.valType] || 4;
-          if (off + (PLY_SIZE[p.countType] || 1) > buf.byteLength) { off = buf.byteLength; break; }
-          const n = plyRead(dv, off, p.countType, le); off += PLY_SIZE[p.countType] || 1;
+          const vSize = PLY_SIZE[p.valType!] || 4, cSize = PLY_SIZE[p.countType!] || 1;
+          if (off + cSize > buf.byteLength) { off = buf.byteLength; break; }
+          const n = plyGet(dv, off, p.countType!, le); off += cSize;
           // A list longer than any real polygon, or one running off the end, means
           // the stream has lost its place: stop with the faces read so far.
           if (!(n >= 0) || n > MESH_FACE_VERTS_MAX || off + n * vSize > buf.byteLength) { off = buf.byteLength; break; }
-          const idx = [];
-          for (let k = 0; k < n; k++) { idx.push(plyRead(dv, off, p.valType, le)); off += PLY_SIZE[p.valType] || 4; }
-          for (let k = 1; k + 1 < idx.length; k++) tris.push(idx[0], idx[k], idx[k + 1]);
-        } else { off += PLY_SIZE[p.type] || 4; }
+          const idx = (k: number) => plyGet(dv, off + k * vSize, p.valType!, le);
+          if (first) for (let k = 1; k + 1 < n; k++) tris.push(idx(0), idx(k), idx(k + 1));
+          first = false;
+          off += n * vSize;
+        } else { off += PLY_SIZE[p.type!] || 4; }
       }
     }
   }
   return { verts, tris };
+}
+
+// Show an indexed mesh: split into connected components and, when there is more than
+// one, a per-body viewer (like 3MF parts); otherwise the viewer and its stats.
+// metaCard leads a single mesh and closes the parts view.
+function showMesh(file: File, resultsEl: HTMLElement, mesh: { verts: ArrayLike<number>; tris: ArrayLike<number> }, label: string, noun: 'bodies' | 'objects' = 'bodies', metaCard?: HTMLElement) {
+  const geo = buildGeoFromIndexed(mesh.verts, mesh.tris, label);
+  if (!geo.count) {
+    if (metaCard) resultsEl.appendChild(metaCard);
+    resultsEl.appendChild(errorCard('No triangles found in this ' + label + '.'));
+    return;
+  }
+  const bodies = geo.count <= BODY_SPLIT_CAP ? splitBodiesIndexed(mesh.verts, mesh.tris, geoSpan(geo) * 1e-6) : [];
+  if (bodies.length > 1) {
+    renderPartsViewer(file, resultsEl, {
+      metaCard, format: label, unitLabel: 'units', partsTitle: noun === 'bodies' ? 'Bodies' : 'Objects',
+      parts: bodyParts(geo, bodies, (g) => buildGeoFromIndexed(mesh.verts, subTris(mesh.tris, g), label)),
+      partsHint: `This model contains ${bodies.length} separate ${noun}. Pick one to view on its own, or see them all together.`,
+    });
+    return;
+  }
+  if (metaCard) resultsEl.appendChild(metaCard);
+  const { viewCard, viewer } = buildViewerCard(geo, '3D model');
+  resultsEl.appendChild(viewCard);
+  startViewer(viewer);
+  resultsEl.appendChild(geoStatsCard(geo, file, label, 'units'));
+  resultsEl.appendChild(meshIntegrityCard(geo));
 }
 
 // Single-mesh formats: parse to a geometry and show the viewer + stats (like STL).
@@ -960,34 +985,15 @@ async function renderMeshFile(file: File, resultsEl: HTMLElement, ext: string) {
   // textures a lone drop can't read). Plain OBJ/PLY/OFF keep the body-split path.
   if (ext === 'obj' && (parsed!.mtllib || parsed!.vertColors)) return renderObjColoured(file, resultsEl, parsed);
 
-  const geo = buildGeoFromIndexed(mesh.verts, mesh.tris, ext.toUpperCase());
-  if (!geo || !geo.count) { resultsEl.appendChild(errorCard('No triangles found in this ' + ext.toUpperCase() + '.')); return; }
-
-  // Multi-body: split into connected components and, when there's more than one,
-  // offer a per-body viewer (like 3MF parts) instead of one merged mesh.
-  const bodies = geo.count <= BODY_SPLIT_CAP ? splitBodiesIndexed(mesh.verts, mesh.tris, geoSpan(geo) * 1e-6) : [];
-  if (bodies.length > 1) {
-    const parts = bodyParts(geo, bodies, (g) => buildGeoFromIndexed(mesh.verts, subTris(mesh.tris, g), ext.toUpperCase()));
-    renderPartsViewer(file, resultsEl, {
-      parts, format: ext.toUpperCase(), unitLabel: 'units', partsTitle: 'Bodies',
-      partsHint: `This model contains ${bodies.length} separate bodies. Pick one to view on its own, or see them all together.`,
-    });
-    return;
-  }
-
-  const { viewCard, viewer } = buildViewerCard(geo, '3D model');
-  resultsEl.appendChild(viewCard);
-  startViewer(viewer);
-  resultsEl.appendChild(geoStatsCard(geo, file, ext.toUpperCase(), 'units'));
-  resultsEl.appendChild(meshIntegrityCard(geo));
+  showMesh(file, resultsEl, mesh, ext.toUpperCase());
 }
 
 // OBJ viewer that honours colour. `materials` (parsed .mtl) and `texImage` (a
 // decoded map_Kd image) are supplied on the second pass, once the user picks the
 // sibling files; the first pass shows the model and a picker to add them.
-async function renderObjColoured(file: File, resultsEl: HTMLElement, parsed: any, materials: any = null, texImage: any = null) {
+async function renderObjColoured(file: File, resultsEl: HTMLElement, parsed: any, materials: ObjMaterials | null = null, texImage: any = null) {
   const geo = buildGeoFromIndexed(parsed.verts, parsed.tris, 'OBJ');
-  if (!geo || !geo.count) { resultsEl.innerHTML = ''; resultsEl.appendChild(errorCard('No triangles found in this OBJ.')); return; }
+  if (!geo.count) { resultsEl.innerHTML = ''; resultsEl.appendChild(errorCard('No triangles found in this OBJ.')); return; }
 
   if (parsed.vertColors) {
     geo.colors = alignToKept(geo, objVertexColors(parsed));   // embedded vertex colours win
@@ -1082,7 +1088,7 @@ function objMaterialsPrompt(file: File, resultsEl: HTMLElement, parsed: any) {
 
 // Small readout of the applied materials: a colour swatch + name, and the
 // texture filename when one was mapped.
-function materialsSummaryCard(materials: any[], textured: boolean) {
+function materialsSummaryCard(materials: ObjMaterials, textured: boolean) {
   const card = el('div', { class: 'anr-card' });
   card.appendChild(el('h3', {}, 'Materials'));
   const list = el('div', { style: 'display:flex;flex-direction:column;gap:6px;margin-top:6px;' });
@@ -1253,7 +1259,7 @@ function gltfToMesh(json: any, glbBin: Uint8Array|null|undefined) {
   return { verts: new Float32Array(verts), tris: new Uint32Array(tris), unresolved, nonTri };
 }
 
-function gltfInfoCard(json: any, file: File, ext: string, mesh: any) {
+function gltfInfoCard(json: any, file: File, ext: string) {
   const a = json.asset || {};
   const [h, help] = h3help(ext === 'glb' ? 'glTF (binary)' : 'glTF', 'glTF ("GL Transmission Format") is a compact 3D scene format built for fast loading on the web, in augmented reality and in game engines. Analyser reads the model’s shape data and scene details from it.');
   const card = el('div', { class: 'anr-card' });
@@ -1286,13 +1292,12 @@ async function renderGltf(file: File, resultsEl: HTMLElement, ext: string) {
   }
   resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading 3D model "${file.name}"…`));
 
-  let json, glbBin, mesh, geo;
+  let json, glbBin, mesh;
   try {
     const buf = await file.arrayBuffer();
     if (ext === 'glb') ({ json, bin: glbBin } = parseGlb(buf));
     else json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf)));
     mesh = gltfToMesh(json, glbBin);
-    geo = mesh.verts.length ? buildGeoFromIndexed(mesh.verts, mesh.tris, ext.toUpperCase()) : null;
   } catch (e) {
     resultsEl.innerHTML = '';
     resultsEl.appendChild(errorCard('Could not read ' + ext.toUpperCase() + ': ' + (e && e.message)));
@@ -1300,28 +1305,16 @@ async function renderGltf(file: File, resultsEl: HTMLElement, ext: string) {
   }
 
   resultsEl.innerHTML = '';
-  resultsEl.appendChild(gltfInfoCard(json, file, ext, mesh));
+  const info = gltfInfoCard(json, file, ext);
+  if (mesh.tris.length) { showMesh(file, resultsEl, mesh, ext.toUpperCase(), 'objects', info); return; }
 
-  if (geo && geo.count) {
-    const bodies = geo.count <= BODY_SPLIT_CAP ? splitBodiesIndexed(mesh.verts, mesh.tris, geoSpan(geo) * 1e-6) : [];
-    if (bodies.length > 1) {
-      const parts = bodyParts(geo, bodies, (g) => buildGeoFromIndexed(mesh.verts, subTris(mesh.tris, g), ext.toUpperCase()));
-      renderPartsViewer(file, resultsEl, {
-        parts, format: ext.toUpperCase(), unitLabel: 'units', partsTitle: 'Objects',
-        partsHint: `This model contains ${bodies.length} separate objects. Pick one to view on its own, or see them all together.`,
-      });
-    } else {
-      const { viewCard, viewer } = buildViewerCard(geo, '3D model');
-      resultsEl.appendChild(viewCard);
-      startViewer(viewer);
-      resultsEl.appendChild(geoStatsCard(geo, file, ext.toUpperCase(), 'units'));
-      resultsEl.appendChild(meshIntegrityCard(geo));
-    }
-  } else {
-    resultsEl.appendChild(el('div', { class: 'anr-info' }, mesh && mesh.unresolved
-      ? 'This glTF references external geometry (.bin) files that are not part of the drop, so the mesh itself cannot be shown. A self-contained .glb previews fully.'
-      : 'No triangle geometry was found to display in this file.'));
-  }
+  resultsEl.appendChild(info);
+  const packed = /draco|meshopt/i.exec((json.extensionsRequired || []).join(' '));
+  const external = (json.buffers || []).some((b: any) => b.uri && !b.uri.startsWith('data:'));
+  resultsEl.appendChild(el('div', { class: 'anr-info' }, !mesh.unresolved ? 'No triangle geometry was found to display in this file.'
+    : packed ? `The geometry in this glTF is compressed (${packed[0].toLowerCase() === 'draco' ? 'Draco' : 'meshopt'}), which Analyser cannot unpack, so the mesh itself cannot be shown.`
+    : external ? 'This glTF references external geometry (.bin) files that are not part of the drop, so the mesh itself cannot be shown. A self-contained .glb previews fully.'
+    : 'The geometry data in this glTF could not be read, so the mesh itself cannot be shown.'));
 }
 
 /* =============================== STEP / IGES ================================ */
@@ -1336,11 +1329,10 @@ function occtMeshesToGeo(meshes: any[]) {
   }
   const positions = new Float32Array(triTotal * 9);
   const normals = new Float32Array(triTotal * 9);
-  let hasNormals = false, o = 0;
+  let o = 0;
   for (const m of meshes) {
     const pos = m.attributes.position.array;
     const nor = m.attributes.normal && m.attributes.normal.array;
-    if (nor) hasNormals = true;
     const idx = m.index && m.index.array;
     const count = idx ? idx.length : pos.length / 3;
     for (let i = 0; i < count; i++) {
@@ -1350,17 +1342,8 @@ function occtMeshesToGeo(meshes: any[]) {
       o += 3;   // advance one vertex (3 floats)
     }
   }
-  // OpenCASCADE supplies smooth normals; if a mesh somehow lacked them, fall back
-  // to flat per-triangle normals so the model is still shaded.
-  if (!hasNormals) {
-    for (let i = 0; i < positions.length; i += 9) {
-      const e1x = positions[i + 3] - positions[i], e1y = positions[i + 4] - positions[i + 1], e1z = positions[i + 5] - positions[i + 2];
-      const e2x = positions[i + 6] - positions[i], e2y = positions[i + 7] - positions[i + 1], e2z = positions[i + 8] - positions[i + 2];
-      let nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
-      const len = Math.hypot(nx, ny, nz) || 1; nx /= len; ny /= len; nz /= len;
-      for (let k = 0; k < 9; k += 3) { normals[i + k] = nx; normals[i + k + 1] = ny; normals[i + k + 2] = nz; }
-    }
-  }
+  // OpenCASCADE supplies smooth normals; a body that lacks them is shaded flat.
+  fixNormals(positions, normals);
   return makeResult('STEP', positions, normals);
 }
 
@@ -1400,27 +1383,34 @@ async function renderStepIges(file: File, resultsEl: HTMLElement, ext: string) {
   } catch (e) {
     status.remove();
     resultsEl.appendChild(metaCard);
-    resultsEl.appendChild(el('p', { class: 'anr-hint' }, 'Could not load the 3D engine (it’s fetched from the network the first time). Showing header metadata only.'));
+    resultsEl.appendChild(el('p', { class: 'anr-hint' }, 'Could not load the 3D engine (it’s fetched from the network the first time).' + (headerFields ? ' Showing header metadata only.' : '')));
     return;
   }
 
-  let result = null;
+  let buf;
+  try { buf = new Uint8Array(await file.arrayBuffer()); }
+  catch (e) {
+    status.remove();
+    resultsEl.appendChild(metaCard);
+    resultsEl.appendChild(errorCard('Could not read ' + fmtLabel + ': ' + (e && e.message)));
+    return;
+  }
+  let result = null, why = '';
   try {
-    const buf = new Uint8Array(await file.arrayBuffer());
     result = isIges ? occt.ReadIgesFile(buf, null)
       : isBrep ? occt.ReadBrepFile(buf, null)
       : occt.ReadStepFile(buf, null);
-  } catch (e) { result = null; }
+  } catch (e) { why = ' (' + ((e && e.message) || e) + ')'; }
 
   status.remove();
   if (!result || !result.success || !result.meshes || !result.meshes.length) {
     resultsEl.appendChild(metaCard);
-    resultsEl.appendChild(el('p', { class: 'anr-hint' }, 'The geometry could not be tessellated for display, but the header metadata was read from the file.'));
+    resultsEl.appendChild(el('p', { class: 'anr-hint' }, 'The geometry could not be tessellated for display' + why + (headerFields ? ', but the header metadata was read from the file.' : '.')));
     return;
   }
 
   const geo = occtMeshesToGeo(result.meshes);
-  if (!geo || !geo.count) {
+  if (!geo.count) {
     resultsEl.appendChild(metaCard);
     resultsEl.appendChild(el('p', { class: 'anr-hint' }, 'No displayable geometry was produced.'));
     return;
@@ -1464,8 +1454,9 @@ async function renderStepIges(file: File, resultsEl: HTMLElement, ext: string) {
                  may be zlib-deflated (Encoding == 1).
      - ASCII   : Vertices: *N { a: ... } / PolygonVertexIndex: *M { a: ... }.
    We pull every geometry's vertices + polygon indices, fan-triangulate, and feed
-   the shared mesh viewer. Materials, skinning and animation are not interpreted -
-   this is a geometry viewer, like the OBJ/PLY path. ========================== */
+   the shared mesh viewer. Materials, skinning, animation and the Model nodes'
+   placement (Lcl Translation / Rotation / Scaling) are not interpreted, and the
+   page says so - this is a geometry viewer, like the OBJ/PLY path. ============ */
 
 const FBX_BIN_MAGIC = 'Kaydara FBX Binary';
 
@@ -1639,22 +1630,6 @@ async function renderFbx(file: File, resultsEl: HTMLElement) {
     return;
   }
 
-  const geo = buildGeoFromIndexed(mesh.verts, mesh.tris, 'FBX');
-  if (!geo || !geo.count) { resultsEl.appendChild(errorCard('No triangles found in this FBX.')); return; }
-
-  const bodies = geo.count <= BODY_SPLIT_CAP ? splitBodiesIndexed(mesh.verts, mesh.tris, geoSpan(geo) * 1e-6) : [];
-  if (bodies.length > 1) {
-    const parts = bodyParts(geo, bodies, (g) => buildGeoFromIndexed(mesh.verts, subTris(mesh.tris, g), 'FBX'));
-    renderPartsViewer(file, resultsEl, {
-      parts, format: 'FBX', unitLabel: 'units', partsTitle: 'Bodies',
-      partsHint: `This model contains ${bodies.length} separate bodies. Pick one to view on its own, or see them all together.`,
-    });
-    return;
-  }
-
-  const { viewCard, viewer } = buildViewerCard(geo, '3D model');
-  resultsEl.appendChild(viewCard);
-  startViewer(viewer);
-  resultsEl.appendChild(geoStatsCard(geo, file, 'FBX', 'units'));
-  resultsEl.appendChild(meshIntegrityCard(geo));
+  showMesh(file, resultsEl, mesh, 'FBX', 'bodies', el('div', { class: 'anr-info' },
+    'The position, rotation and scale the FBX gives each object are not applied: every object is drawn around its own origin, so parts can overlap and the bounding box can differ from the real scene.'));
 }

@@ -440,8 +440,7 @@ no canonical-URL reason to redirect inside an app), and `/api/*` is not mocked.
 
 ### `/api/*`
 
-`API_ORIGIN` in `src/core/util.ts` is `''` (same origin) and the Worker sets no
-CORS headers, so a renderer fetch from `analyser://app` to the live site would
+The app calls `/api/*` on its own origin and the Worker sets no CORS headers, so a renderer fetch from `analyser://app` to the live site would
 fail. `main.mjs` forwards `/api/*` to `https://analyser.valjdakosta.com` with
 `net.fetch()` from the main process, where CORS does not apply. The visitor
 badge, the analysed-count ping, `/stats` and the Asteroids leaderboard all work

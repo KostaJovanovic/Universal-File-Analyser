@@ -41,7 +41,7 @@ const SIGS = [
         note: 'Rewrites the protected functions into bytecode for a virtual machine it ships with the binary, so there is no original machine code left to read.' },
     { name: 'Enigma Protector', kind: 'Protector', sections: ['.enigma1', '.enigma2'] },
     { name: 'Obsidium', kind: 'Protector', marker: /Obsidium/ },
-    { name: 'Armadillo', kind: 'Protector', marker: /Armadillo|SecuROM/ },
+    { name: 'Armadillo', kind: 'Protector', marker: /Armadillo/ },
     { name: 'MoleBox', kind: 'Protector', marker: /MoleBox/ },
     { name: 'ConfuserEx', kind: 'Protector', marker: /ConfuserEx|Confused by/, note: 'A .NET obfuscator.' },
     { name: '.NET Reactor', kind: 'Protector', marker: /NETReactor|\.NET Reactor/ },
@@ -174,7 +174,8 @@ export async function analysePePacking(file, sections, meta) {
         signals.push('The section holding the entry point measures ' + entrySec.entropy.toFixed(2) +
             ' bits per byte. Ordinary compiled code sits near 6.0 to 6.5; above about 7.2 the bytes are compressed or encrypted rather than executable as they stand.');
     }
-    const hollow = reports.filter((r) => r.rawSize === 0 && r.vsize > 4096);
+    // By name, not by the uninitialised-data flag: UPX0 carries that flag too.
+    const hollow = reports.filter((r) => r.rawSize === 0 && r.vsize > 4096 && !/^(\.?bss|\.textbss|\.ndata)$/i.test(r.name));
     if (hollow.length) {
         signals.push('Section ' + hollow.map((r) => r.name).join(', ') + ' takes up space in memory but holds no data on disk - the shape of a section a packer unpacks itself into at start-up.');
     }

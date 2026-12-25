@@ -3,15 +3,16 @@
    and magic bytes. Extracts whatever metadata is accessible without
    full format parsers. */
 
-import { el, row, rowHelp, fmtBytes, preBlock, type ElChild } from '../core/util.js';
-import { findBytes, utf16, utf8, ascii, inflate } from '../core/binutil.js';
+import { el, row, rowHelp, fmtBytes, preBlock, readSlice, readText, type ElChild } from '../core/util.js';
+import { findBytes, utf16, utf8, ascii, cleanAscii, hexU32, hexBytes, fmtGuid, filetimeToDate } from '../core/binutil.js';
+import { sniffFileType } from '../core/file-sniff.js';
 import { openZip } from './zip.js';
 import { FORMATS } from './proprietary-formats.js';
 import { EXT_VARIANTS, detectVariant } from '../core/formats.js';
 import { parseNrbf } from '../lib/nrbf.js';
 import { safe } from '../parsers/parser-util.js';
 import { buildEmbeddedImagesCard, rgbaToPngBlob, type EmbeddedImageItem } from './embedded-images.js';
-import { PREVIEW_CARVE_MAX, DECOMP_ENTRY_MAX, READABLE_TEXT_MAX, READABLE_DEPTH_MAX, SQLITE_ENGINE_MAX, CAPCUT_DRAFT_MAX } from '../core/limits.js';
+import { PREVIEW_CARVE_MAX, READABLE_TEXT_MAX, READABLE_DEPTH_MAX, SQLITE_ENGINE_MAX, CAPCUT_DRAFT_MAX, DECOMP_ENTRY_MAX } from '../core/limits.js';
 import type { PeSection } from '../lib/pe-packer.js';
 import type { sqliteAnalysis } from '../lib/sqlite.js';
 type SqliteAnalysisResult = NonNullable<Awaited<ReturnType<typeof sqliteAnalysis>>>;
@@ -30,6 +31,8 @@ interface GlifContour { start: number[]; ops: GlifOp[]; closed: boolean }
 
 // ---------- helpers ----------
 function extFromName(name: string) {
+  // OpenSSH's own files have no extension; FORMATS lists them by their full name.
+  if (/^(known_hosts|authorized_keys)$/.test(name)) return name;
   const dot = name.lastIndexOf('.');
   return dot > 0 ? name.slice(dot + 1).toLowerCase().replace(/^\./, '') : '';
 }
@@ -93,19 +96,6 @@ function parsePsd(buf: Uint8Array) {
   };
 }
 
-// ---------- DWG version ----------
-function parseDwg(buf: Uint8Array) {
-  const ver = ascii(buf, 0, 6);
-  const versions: Record<string, string> = {
-    'AC1032': '2018–2024', 'AC1027': '2013–2017', 'AC1024': '2010–2012',
-    'AC1021': '2007–2009', 'AC1018': '2004–2006', 'AC1015': '2000–2003',
-    'AC1014': 'R14', 'AC1012': 'R13', 'AC1009': 'R11/R12'
-  };
-  const mapped = versions[ver];
-  if (!mapped) return null;
-  return { 'DWG version': ver, 'AutoCAD version': mapped };
-}
-
 // ---------- Blender ----------
 
 /* A .blend is a 12-byte header followed by a chain of blocks, each one a small
@@ -131,13 +121,16 @@ interface BlendThumbAt { off: number; w: number; h: number }
 // `ptr64` come from the file header, which is the only place they are recorded.
 // Every BHead is a fixed size, so this reads only the first few hundred bytes in
 // practice and gives up rather than following a chain into the scene proper.
-function blendThumbAt(buf: Uint8Array, little: boolean, ptr64: boolean): BlendThumbAt | null {
+// Blender 5 (`v5`) has a 17-byte file header and wider blocks: code, DNA index,
+// 8-byte address, then a 64-bit length and count.
+function blendThumbAt(buf: Uint8Array, little: boolean, ptr64: boolean, v5: boolean): BlendThumbAt | null {
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const headLen = 4 + 4 + (ptr64 ? 8 : 4) + 4 + 4;
-  let p = 12;
+  const headLen = v5 ? 32 : 4 + 4 + (ptr64 ? 8 : 4) + 4 + 4;
+  let p = v5 ? 17 : 12;
   for (let i = 0; i < BLEND_SCAN_BLOCKS && p + headLen <= buf.length; i++) {
     const code = ascii(buf, p, 4);
-    const len = dv.getUint32(p + 4, little);
+    const len = v5 ? Number(dv.getBigInt64(p + 16, little)) : dv.getUint32(p + 4, little);
+    if (len < 0) break;
     const data = p + headLen;
     if (code === 'ENDB') break;
     if (code === 'TEST') {
@@ -178,13 +171,14 @@ async function parseBlender(head: Uint8Array, file: File) {
     }
     return null;
   }
+  // Up to 4.x: BLENDER, pointer size (_ or -), byte order (v or V), "405".
+  // From 5.0: BLENDER, header size "17", "-", format version "01", "v", "0500".
+  const v5 = head[7] >= 0x30 && head[7] <= 0x39;
   const ptr64 = head[7] !== 0x5F;
-  const little = head[8] !== 0x56;
-  const version = ascii(head, 9, 3);
-  const major = version[0];
-  const minor = version.slice(1);
+  const little = v5 || head[8] !== 0x56;
+  const version = v5 ? parseInt(ascii(head, 13, 4), 10) : parseInt(ascii(head, 9, 3), 10);
   const out: Row = {
-    'Blender version': major + '.' + minor,
+    'Blender version': Math.floor(version / 100) + '.' + String(version % 100).padStart(2, '0'),
     'Pointer size': ptr64 ? '64-bit' : '32-bit',
     'Endianness': little ? 'Little-endian' : 'Big-endian',
   };
@@ -192,7 +186,7 @@ async function parseBlender(head: Uint8Array, file: File) {
   // The saved preview. The block headers are all inside `head` already; only the
   // pixels need going back to the file for, and then only exactly those bytes.
   try {
-    const at = blendThumbAt(head, little, ptr64);
+    const at = blendThumbAt(head, little, ptr64, v5);
     if (at && at.off + at.w * at.h * 4 <= file.size) {
       const raw = new Uint8Array(await file.slice(at.off, at.off + at.w * at.h * 4).arrayBuffer());
       const thumb = { w: at.w, h: at.h, rgba: flipRows(raw, at.w, at.h) };
@@ -223,54 +217,9 @@ async function parseBlender(head: Uint8Array, file: File) {
   return out;
 }
 
-// ---------- FBX ----------
-function parseFbx(buf: Uint8Array) {
-  const sig = ascii(buf, 0, 20);
-  if (!sig.startsWith('Kaydara FBX Binary')) return null;
-  if (buf.length < 27) return { 'Format': 'FBX Binary' };
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const version = view.getUint32(23, true);
-  return {
-    'Format': 'FBX Binary',
-    'FBX version': (version / 1000).toFixed(1)
-  };
-}
-
-// ---------- glTF / GLB ----------
-function parseGlb(buf: Uint8Array) {
-  if (buf.length < 12) return null;
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const magic = view.getUint32(0, true);
-  if (magic !== 0x46546C67) return null;
-  const version = view.getUint32(4, true);
-  const totalLen = view.getUint32(8, true);
-  return {
-    'Format': 'glTF Binary (GLB)',
-    'glTF version': version + '.0',
-    'Total size': fmtBytes(totalLen)
-  };
-}
-
-// ---------- STL ----------
-function parseStl(buf: Uint8Array) {
-  const head = ascii(buf, 0, 5);
-  if (head === 'solid') {
-    const headerLine = ascii(buf, 0, Math.min(80, buf.length)).trim();
-    const name = headerLine.slice(5).trim();
-    return { 'Format': 'STL ASCII', 'Name': name || '(unnamed)' };
-  }
-  if (buf.length >= 84) {
-    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    const triangles = view.getUint32(80, true);
-    return { 'Format': 'STL Binary', 'Triangles': triangles.toLocaleString() };
-  }
-  return null;
-}
-
 // ---------- SWF ----------
 function parseSwf(buf: Uint8Array) {
   if (buf.length < 8) return null;
-  const sig = String.fromCharCode(buf[0]) + 'WS';
   if (buf[1] !== 0x57 || buf[2] !== 0x53) return null;
   const compressed = buf[0] === 0x43 ? 'zlib' : buf[0] === 0x5A ? 'LZMA' : 'none';
   const version = buf[3];
@@ -423,6 +372,11 @@ function parsePe(buf: Uint8Array): Row | null {
   }
   if (secNames.length) result['Section names'] = secNames.join(', ');
   if (secTable.length) result._peSections = secTable;
+  // Where a virtual address sits in the file, or 0 when no section holds it.
+  const rvaToOffset = (rva: number) => {
+    const s = secTable.find((x) => rva >= x.vaddr && rva < x.vaddr + x.vsize);
+    return s ? s.rawOff + (rva - s.vaddr) : 0;
+  };
 
   // Installer-stub detection. Explains the common "win64 installer reads as
   // 32-bit" surprise: NSIS / Inno stubs are 32-bit even when the bundled
@@ -484,7 +438,7 @@ function parsePe(buf: Uint8Array): Row | null {
       if (ep) result['Entry point'] = '0x' + ep.toString(16).toUpperCase();
     }
     const ddBase = optBase + (is64 ? 112 : 96);
-    const ddCount = ddBase >= 4 ? view.getUint32(ddBase - 4, true) : 0;
+    const ddCount = view.getUint32(ddBase - 4, true);
     if (ddCount > 14 && ddBase + 14 * 8 + 4 <= buf.length) {
       const clrRva = view.getUint32(ddBase + 14 * 8, true);
       if (clrRva) result['.NET'] = 'Yes (CLR)';
@@ -493,37 +447,17 @@ function parsePe(buf: Uint8Array): Row | null {
     if (ddCount > 2 && ddBase + 2 * 8 + 4 <= buf.length) {
       const rsrcRva = view.getUint32(ddBase + 2 * 8, true);
       const rsrcSize = view.getUint32(ddBase + 2 * 8 + 4, true);
-      if (rsrcRva && rsrcSize) {
-        for (let s = 0; s < numSections && secTableOff + s * 40 + 40 <= buf.length; s++) {
-          const secVa = view.getUint32(secTableOff + s * 40 + 12, true);
-          const secVSize = view.getUint32(secTableOff + s * 40 + 8, true);
-          const secRaw = view.getUint32(secTableOff + s * 40 + 20, true);
-          if (rsrcRva >= secVa && rsrcRva < secVa + secVSize) {
-            // `rva` is the resource section's virtual address; resource data
-            // entries store their payload as an RVA, so file-offset-within-rsrc =
-            // dataRVA - rva. Kept so the icon extractor can resolve RT_ICON bytes.
-            result._rsrc = { off: secRaw + (rsrcRva - secVa), size: rsrcSize, rva: rsrcRva };
-            break;
-          }
-        }
-      }
+      const off = rsrcRva && rsrcSize ? rvaToOffset(rsrcRva) : 0;
+      // `rva` is the resource section's virtual address; resource data entries
+      // store their payload as an RVA, so file-offset-within-rsrc = dataRVA - rva.
+      // Kept so the icon extractor can resolve RT_ICON bytes.
+      if (off) result._rsrc = { off, size: rsrcSize, rva: rsrcRva };
     }
     if (ddCount > 1 && ddBase + 1 * 8 + 4 <= buf.length) {
       const importRva = view.getUint32(ddBase + 1 * 8, true);
       const importSize = view.getUint32(ddBase + 1 * 8 + 4, true);
       if (importRva && importSize) {
-        const sizeOfOptHdr = view.getUint16(peOffset + 20, true);
-        const secTableOff = peOffset + 24 + sizeOfOptHdr;
-        let importFileOff = 0;
-        for (let s = 0; s < numSections && secTableOff + s * 40 + 40 <= buf.length; s++) {
-          const secVa = view.getUint32(secTableOff + s * 40 + 12, true);
-          const secVSize = view.getUint32(secTableOff + s * 40 + 8, true);
-          const secRaw = view.getUint32(secTableOff + s * 40 + 20, true);
-          if (importRva >= secVa && importRva < secVa + secVSize) {
-            importFileOff = secRaw + (importRva - secVa);
-            break;
-          }
-        }
+        const importFileOff = rvaToOffset(importRva);
         if (importFileOff && importFileOff + 20 <= buf.length) {
           let dllCount = 0;
           for (let off = importFileOff; off + 20 <= buf.length; off += 20) {
@@ -891,7 +825,7 @@ async function parseGlif(file: File) {
   else if (components.length) fields._previewNode = el('p', { class: 'anr-hint', style: 'margin-top:12px;' }, 'Composed of ' + components.length + ' component' + (components.length > 1 ? 's' : '') + ' - the outline needs the rest of the UFO to draw.');
   else fields._previewNode = el('p', { class: 'anr-hint', style: 'margin-top:12px;' }, 'No outline (e.g. a space or an empty glyph).');
 
-  return Object.keys(fields).length ? fields : null;
+  return fields;
 }
 
 // Turn one .glif <contour>'s points into draw ops. GLIF point types: a point with
@@ -1001,171 +935,7 @@ function parseOle(buf: Uint8Array) {
   return { 'OLE version': major + '.' + minor };
 }
 
-// ---------- Font (TTF / OTF) ----------
-// Friendly names for the common OpenType variation axes (registered + popular
-// custom ones); unknown tags fall back to the raw 4-char tag.
-const AXIS_NAMES: Record<string, string> = {
-  wght: 'Weight', wdth: 'Width', slnt: 'Slant', ital: 'Italic', opsz: 'Optical size',
-  GRAD: 'Grade', XOPQ: 'Thick stroke', YOPQ: 'Thin stroke', XTRA: 'Counter width',
-  YTAS: 'Ascender height', YTDE: 'Descender depth', YTLC: 'Lowercase height',
-  YTUC: 'Uppercase height', CASL: 'Casual', MONO: 'Monospace', CRSV: 'Cursive',
-  SOFT: 'Softness', WONK: 'Wonky', FILL: 'Fill', ROND: 'Roundness',
-};
-
-// Read the OpenType `name` table at `nameOff` within `buf` into our label map.
-function readNameTable(buf: Uint8Array, nameOff: number) {
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const names: any = {};
-  if (nameOff + 6 > buf.length) return names;
-  const count = view.getUint16(nameOff + 2);
-  const strOff = nameOff + view.getUint16(nameOff + 4);
-  const wanted: Record<number, string> = { 1: 'Family', 2: 'Style', 4: 'Full name', 5: 'Version', 8: 'Manufacturer', 9: 'Designer' };
-  for (let i = 0; i < count && nameOff + 6 + i * 12 + 12 <= buf.length; i++) {
-    const base = nameOff + 6 + i * 12;
-    const pid = view.getUint16(base);
-    const nid = view.getUint16(base + 6);
-    const len = view.getUint16(base + 8);
-    const off = view.getUint16(base + 10);
-    const label = wanted[nid];
-    if (!label || names[label]) continue;
-    const s = strOff + off;
-    if (s + len > buf.length) continue;
-    let text;
-    if (pid === 3 || pid === 0) {
-      const codes: number[] = [];
-      for (let j = 0; j < len - 1; j += 2) codes.push(view.getUint16(s + j));
-      text = String.fromCharCode(...codes);
-    } else {
-      text = ascii(buf, s, len);
-    }
-    if (text.trim()) names[label] = text.trim();
-  }
-  return names;
-}
-
-// Read the `fvar` table at `fvarOff` into a list of variation axes. Each record:
-// {tag(4) min(16.16) default(16.16) max(16.16) flags(2) nameID(2)}.
-function readFvarTable(buf: Uint8Array, fvarOff: number) {
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const axes: { tag: string; name: string; min: number; def: number; max: number }[] = [];
-  if (fvarOff + 16 > buf.length) return axes;
-  const axesOff = fvarOff + view.getUint16(fvarOff + 4);
-  const axisCount = view.getUint16(fvarOff + 8);
-  const axisSize = view.getUint16(fvarOff + 10);
-  for (let i = 0; i < axisCount; i++) {
-    const a = axesOff + i * axisSize;
-    if (a + 20 > buf.length) break;
-    const tag = ascii(buf, a, 4);
-    const min = view.getInt32(a + 4) / 65536;
-    const def = view.getInt32(a + 8) / 65536;
-    const max = view.getInt32(a + 12) / 65536;
-    if (max > min) axes.push({ tag, name: AXIS_NAMES[tag] || tag, min, def, max });
-  }
-  return axes;
-}
-
-// Map sfnt table tags -> absolute file offset, scanning the table directory at
-// `base` (0 for a plain font, or a member offset inside a TTC).
-function sfntTableOffsets(buf: Uint8Array, base: number) {
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const offs: any = {};
-  if (base + 6 > buf.length) return offs;
-  const numTables = view.getUint16(base + 4);
-  for (let i = 0; i < numTables && base + 12 + i * 16 + 16 <= buf.length; i++) {
-    offs[ascii(buf, base + 12 + i * 16, 4)] = view.getUint32(base + 12 + i * 16 + 8);
-  }
-  return offs;
-}
-
-// zlib-inflate (WOFF stores each table zlib-compressed). The table's declared
-// origLength is the output ceiling (itself held to DECOMP_ENTRY_MAX), so a
-// small table cannot inflate into a bomb - past it the read is cancelled.
-async function inflateZlib(bytes: Uint8Array, origLen: number) {
-  if (typeof DecompressionStream === 'undefined') throw new Error('no DecompressionStream');
-  if (origLen > DECOMP_ENTRY_MAX) throw new Error('table too large');
-  const out = await inflate(bytes, 'deflate', origLen);
-  if (!out) throw new Error('inflate failed or table larger than declared');
-  return out;
-}
-
-// Pull (and decompress) the requested tables from a WOFF 1.0 file. Header is 44
-// bytes; each 20-byte dir entry is tag(4) offset(4) compLength(4) origLength(4)
-// origChecksum(4). A table is zlib-compressed when compLength < origLength.
-async function woffTables(buf: Uint8Array, want: string[]) {
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const numTables = view.getUint16(12);
-  const out: any = {};
-  for (let i = 0; i < numTables; i++) {
-    const e = 44 + i * 20;
-    if (e + 20 > buf.length) break;
-    const tag = ascii(buf, e, 4);
-    if (!want.includes(tag)) continue;
-    const off = view.getUint32(e + 4), compLen = view.getUint32(e + 8), origLen = view.getUint32(e + 12);
-    if (off + compLen > buf.length) continue;
-    const comp = buf.subarray(off, off + compLen);
-    try { out[tag] = compLen < origLen ? await inflateZlib(comp, origLen) : comp.slice(); } catch (_) {}
-  }
-  return out;
-}
-
-// Read a font's name + variation-axis metadata. Handles sfnt (TTF/OTF), TrueType
-// collections (TTC - first member), and WOFF 1.0 (zlib tables). WOFF2 (brotli +
-// table transforms) isn't decoded here, so it falls through to the generic card.
-async function parseFont(file: File) {
-  const buf = new Uint8Array(await file.arrayBuffer());
-  if (buf.length < 12) return null;
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const magic = view.getUint32(0);
-  const tag4 = ascii(buf, 0, 4);
-  let names: Row | null = null, axes: ReturnType<typeof readFvarTable> = [];
-
-  if (magic === 0x00010000 || magic === 0x4F54544F || tag4 === 'true' || tag4 === 'typ1') {
-    const offs = sfntTableOffsets(buf, 0);
-    if (offs.name) names = readNameTable(buf, offs.name);
-    if (offs.fvar) axes = readFvarTable(buf, offs.fvar);
-  } else if (tag4 === 'ttcf') {
-    const base = view.getUint32(12);                 // first font's sfnt offset
-    const offs = sfntTableOffsets(buf, base);
-    if (offs.name) names = readNameTable(buf, offs.name);
-    if (offs.fvar) axes = readFvarTable(buf, offs.fvar);
-  } else if (tag4 === 'wOFF') {
-    const t = await woffTables(buf, ['name', 'fvar']);
-    if (t.name) names = readNameTable(t.name, 0);
-    if (t.fvar) axes = readFvarTable(t.fvar, 0);
-  } else {
-    return null;                                     // WOFF2 / unknown flavour
-  }
-
-  names = names || {};
-  if (axes.length) {
-    names['Variable'] = 'Yes - ' + axes.length + (axes.length === 1 ? ' axis' : ' axes') + ' (' + axes.map((a) => a.tag).join(', ') + ')';
-    names._font = { variable: true, axes };
-  } else {
-    names['Variable'] = 'No';
-    names._font = { variable: false };
-  }
-  return Object.keys(names).length ? names : null;
-}
-
 // ---------- FL Studio (.flp) ----------
-// Decode an FLP text-event payload. Modern FL Studio (11.5+) stores strings as
-// UTF-16LE; older versions use single-byte text. Sniff by the density of NUL
-// bytes, then drop the trailing terminator.
-function decodeFlpText(bytes: Uint8Array) {
-  if (!bytes.length) return '';
-  let zeros = 0;
-  for (let i = 0; i < bytes.length; i++) if (bytes[i] === 0) zeros++;
-  let text;
-  if (bytes.length >= 2 && zeros >= bytes.length / 3) {
-    const codes: number[] = [];
-    for (let i = 0; i + 1 < bytes.length; i += 2) codes.push(bytes[i] | (bytes[i + 1] << 8));
-    text = String.fromCharCode(...codes);
-  } else {
-    text = new TextDecoder('utf-8').decode(bytes);
-  }
-  return text.replace(/\0+$/, '').trim();
-}
-
 async function parseFlp(file: File) {
   // FLPs are small; read up to 8 MB to cover the whole event stream.
   const buf = new Uint8Array(await file.slice(0, Math.min(file.size, 8 * 1024 * 1024)).arrayBuffer());
@@ -1192,6 +962,10 @@ async function parseFlp(file: File) {
   const plugins = new Set<string>();
   let title, comment, version, tempo, genre, author;
   let maxPattern = 0;
+  // FL Studio 11.5+ stores text as UTF-16LE, older versions as single bytes. The
+  // version event is always ASCII and comes before any other text.
+  let wide = false;
+  const decodeFlpText = (bytes: Uint8Array) => (wide ? utf16(bytes) : utf8(bytes)).replace(/\0+$/, '').trim();
 
   while (pos < end) {
     const id = buf[pos++];
@@ -1212,7 +986,12 @@ async function parseFlp(file: File) {
       const data = buf.subarray(pos, pos + len);
       pos += len;
       switch (id) {
-        case 199: version = decodeFlpText(data); break;       // FLP_Version (ASCII)
+        case 199: {                                            // FLP_Version
+          version = cleanAscii(data);
+          const [major, minor] = version.split('.').map(Number);
+          wide = major > 11 || (major === 11 && minor >= 5);
+          break;
+        }
         case 194: title = decodeFlpText(data); break;          // Title
         case 195: comment = decodeFlpText(data); break;        // Comment
         case 206: genre = decodeFlpText(data); break;          // Genre
@@ -1276,7 +1055,6 @@ async function parseSqlite(buf: Uint8Array, file: File) {
   const pageSize = view.getUint16(16);
   const ps = pageSize === 1 ? 65536 : pageSize;
   const writeVer = buf[18];
-  const readVer = buf[19];
   const journal: Record<number, string> = { 1: 'legacy (rollback)', 2: 'WAL' };
   const out: Row = {
     'Page size': ps.toLocaleString() + ' bytes',
@@ -1343,19 +1121,22 @@ async function parseSqlite(buf: Uint8Array, file: File) {
           pre.textContent = a.ddl;
           sections.push({ title: 'Schema (CREATE statements)', node: pre });
         }
-        if (a.sample && a.sample.rows.length) {
+        const resultTable = (columns: any[], values: any[][]) => {
           const wrap = el('div', { class: 'anr-table-wrap' });
-          const st = el('table', { class: 'anr-readout anr-table-data' });
+          const t = el('table', { class: 'anr-readout anr-table-data' });
           const hr = el('tr', {});
-          for (const c of a.sample.columns) hr.appendChild(el('th', {}, String(c)));
-          st.appendChild(hr);
-          for (const r of a.sample.rows) {
+          for (const c of columns) hr.appendChild(el('th', {}, String(c)));
+          t.appendChild(hr);
+          for (const r of values.slice(0, 1000)) {
             const tr = el('tr', {});
-            for (const cell of r) tr.appendChild(el('td', {}, cell == null ? 'NULL' : String(cell).slice(0, 160)));
-            st.appendChild(tr);
+            for (const cell of r) tr.appendChild(el('td', {}, cell == null ? 'NULL' : String(cell).slice(0, 300)));
+            t.appendChild(tr);
           }
-          wrap.appendChild(st);
-          sections.push({ title: 'Sample data - ' + a.sample.table + ' (first 5 rows)', node: wrap });
+          wrap.appendChild(t);
+          return wrap;
+        };
+        if (a.sample && a.sample.rows.length) {
+          sections.push({ title: 'Sample data - ' + a.sample.table + ' (first 5 rows)', node: resultTable(a.sample.columns, a.sample.rows) });
         }
         // Interactive SQL console. sql.js copies the database into the WASM heap,
         // so what you are querying is a scratch copy that exists only for this tab:
@@ -1387,20 +1168,6 @@ async function parseSqlite(buf: Uint8Array, file: File) {
           // Reset and show the "changed" note - it never gates the statement.
           const WRITES = /\b(insert|update|delete|replace|create|drop|alter|truncate|vacuum|reindex|attach|detach|begin|commit|rollback)\b/i;
 
-          const resultTable = (columns: any[], values: any[][]) => {
-            const wrap = el('div', { class: 'anr-table-wrap' });
-            const t = el('table', { class: 'anr-readout anr-table-data' });
-            const hr = el('tr', {});
-            for (const c of columns) hr.appendChild(el('th', {}, String(c)));
-            t.appendChild(hr);
-            for (const r of values.slice(0, 1000)) {
-              const tr = el('tr', {});
-              for (const cell of r) tr.appendChild(el('td', {}, cell == null ? 'NULL' : String(cell).slice(0, 300)));
-              t.appendChild(tr);
-            }
-            wrap.appendChild(t);
-            return wrap;
-          };
           const run = async () => {
             const sql = ta.value.trim();
             resultEl.innerHTML = '';
@@ -1477,9 +1244,8 @@ async function parseSqliteWal(head: Uint8Array, file: File) {
   const salt1 = dv.getUint32(16), salt2 = dv.getUint32(20);
   const cksum1 = dv.getUint32(24), cksum2 = dv.getUint32(28);
   const frameSize = 24 + pageSize;
-  const size = file ? file.size : head.length;
-  const maxFrames = pageSize > 0 ? Math.max(0, Math.floor((size - 32) / frameSize)) : 0;
-  const hex = (n: number) => '0x' + (n >>> 0).toString(16).padStart(8, '0');
+  const maxFrames = pageSize > 0 ? Math.max(0, Math.floor((file.size - 32) / frameSize)) : 0;
+  const hex = (n: number) => '0x' + hexU32(n);
 
   const out: Row = {
     'Format': 'SQLite Write-Ahead Log (-wal)',
@@ -1496,23 +1262,26 @@ async function parseSqliteWal(head: Uint8Array, file: File) {
   // committed transactions and the pages they changed. A frame belongs to this
   // log run only while its salts still match the header - the first mismatch is
   // where stale/overwritten frames from a previous run begin, so we stop there.
-  if (file && maxFrames > 0) {
+  if (maxFrames > 0) {
     try {
       const n = Math.min(maxFrames, 200000);
       const pages = new Set<number>();
-      let commits = 0, lastDbSize = 0, valid = 0;
-      for (let i = 0; i < n; i++) {
-        const off = 32 + i * frameSize;
-        const fh = new Uint8Array(await file.slice(off, off + 24).arrayBuffer());
-        if (fh.length < 24) break;
-        const fv = new DataView(fh.buffer, fh.byteOffset, fh.byteLength);
-        const pageNo = fv.getUint32(0), dbSize = fv.getUint32(4);
-        if (fv.getUint32(8) !== salt1 || fv.getUint32(12) !== salt2) break;
-        valid++;
-        if (pageNo) pages.add(pageNo);
-        if (dbSize !== 0) { commits++; lastDbSize = dbSize; }
+      let commits = 0, lastDbSize = 0, valid = 0, stale = false;
+      for (let i = 0; i < n && !stale; i += 256) {
+        // Many small reads at once: one at a time takes minutes on a long log.
+        const batch = await Promise.all(Array.from({ length: Math.min(256, n - i) },
+          (_, k) => readSlice(file, 32 + (i + k) * frameSize, 24)));
+        for (const fh of batch) {
+          const fv = new DataView(fh.buffer, fh.byteOffset, fh.byteLength);
+          const pageNo = fv.getUint32(0), dbSize = fv.getUint32(4);
+          if (fv.getUint32(8) !== salt1 || fv.getUint32(12) !== salt2) { stale = true; break; }
+          valid++;
+          if (pageNo) pages.add(pageNo);
+          if (dbSize !== 0) { commits++; lastDbSize = dbSize; }
+        }
       }
-      out['Valid frames'] = valid.toLocaleString() + (valid < maxFrames ? '  (of ' + maxFrames.toLocaleString() + '; the rest are stale)' : '');
+      out['Valid frames'] = valid.toLocaleString() + (valid < maxFrames
+        ? '  (of ' + maxFrames.toLocaleString() + '; ' + (stale ? 'the rest are stale' : 'only the first ' + n.toLocaleString() + ' were checked') + ')' : '');
       out['Committed transactions'] = commits.toLocaleString();
       out['Distinct pages changed'] = pages.size.toLocaleString();
       if (lastDbSize) out['DB size after last commit'] = lastDbSize.toLocaleString() + ' pages  (' + fmtBytes(lastDbSize * pageSize) + ')';
@@ -1546,7 +1315,7 @@ function parseSqliteShm(head: Uint8Array) {
   const h0 = readHdr(0);
   const h1 = head.length >= 96 ? readHdr(48) : null;
   let ps = h0.szPage & 0xffff; if (ps === 0 || ps === 1) ps = 65536;
-  const hex = (n: number) => '0x' + (n >>> 0).toString(16).padStart(8, '0');
+  const hex = (n: number) => '0x' + hexU32(n);
 
   const out: Row = {
     'Format': 'SQLite shared-memory WAL-index (-shm)',
@@ -1571,22 +1340,6 @@ function parseSqliteShm(head: Uint8Array) {
     if (h0.mxFrame) out['Frames awaiting checkpoint'] = Math.max(0, h0.mxFrame - nBackfill).toLocaleString();
   }
   return out;
-}
-
-// ---------- GIMP XCF ----------
-function parseXcf(buf: Uint8Array) {
-  const sig = ascii(buf, 0, 9);
-  if (sig !== 'gimp xcf ') return null;
-  const verStr = ascii(buf, 9, 5).replace(/\0/g, '');
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const width = buf.length >= 18 ? view.getUint32(14) : null;
-  const height = buf.length >= 22 ? view.getUint32(18) : null;
-  const colorMode = buf.length >= 26 ? view.getUint32(22) : null;
-  const modes: Record<number, string> = { 0: 'RGB', 1: 'Grayscale', 2: 'Indexed' };
-  const result: Row = { 'XCF version': verStr || 'v0 (original)' };
-  if (width && height) result['Dimensions'] = width + ' × ' + height;
-  if (colorMode != null) result['Color mode'] = modes[colorMode] || 'Unknown';
-  return result;
 }
 
 // ---------- Runtime Software / GetDataBack compressed disk image (.imc) ----------
@@ -1655,15 +1408,15 @@ function parseAdi(buf: Uint8Array) {
 }
 
 // Longest run of ASCII-range UTF-16LE text (printable low byte + 0x00 high byte) in
-// [start, end), at least minChars long - lifts a readable label out of a binary header.
-function firstUtf16(buf: Uint8Array, start: number, end: number, minChars = 2) {
+// [start, end), at least 2 characters long - lifts a readable label out of a binary header.
+function firstUtf16(buf: Uint8Array, start: number, end: number) {
   let best = '', cur = '';
   for (let i = start; i + 1 < end; i += 2) {
     const lo = buf[i], hi = buf[i + 1];
     if (hi === 0 && lo >= 0x20 && lo <= 0x7e) cur += String.fromCharCode(lo);
-    else { if (cur.length >= minChars && cur.length > best.length) best = cur; cur = ''; }
+    else { if (cur.length >= 2 && cur.length > best.length) best = cur; cur = ''; }
   }
-  if (cur.length >= minChars && cur.length > best.length) best = cur;
+  if (cur.length >= 2 && cur.length > best.length) best = cur;
   return best || null;
 }
 
@@ -1704,8 +1457,8 @@ async function parsePkf({ file }: ParseCtx) {
   if (peakCount) out['Peaks'] = peakCount.toLocaleString() + ' (min/max pairs, ' + samplesPerPeak.toLocaleString() + ' samples each)';
   if (totalSamples) {
     out['Source samples'] = totalSamples.toLocaleString();
-    const secs = totalSamples / 48000;   // sample rate isn't stored; DJI records at 48 kHz
-    const mm = Math.floor(secs / 60), ss = Math.round(secs % 60);
+    const secs = Math.round(totalSamples / 48000);   // sample rate isn't stored; DJI records at 48 kHz
+    const mm = Math.floor(secs / 60), ss = secs % 60;
     out['Duration'] = '~' + mm + ':' + String(ss).padStart(2, '0') + ' (estimated at 48 kHz - the rate is not stored in this file)';
   }
   out['Note'] = 'This is a waveform overview, not audio. Open the matching DJI recording (same name, .wav / .mp3 / .mp4) to hear or analyse the sound.';
@@ -1989,15 +1742,6 @@ async function apkArchiveInfo(file: File) {
   } catch (_) { return null; }
 }
 
-function apkDetailsBlock(title: string, items: string[]) {
-  const det = el('details', { style: 'margin-top:12px;' });
-  det.appendChild(el('summary', {}, title));
-  const pre = el('pre', { class: 'anr-code', style: 'max-height:320px;overflow:auto;font-size:12px;' });
-  pre.textContent = items.join('\n');
-  det.appendChild(pre);
-  return det;
-}
-
 async function parseApk(file: File) {
   let zip: Awaited<ReturnType<typeof openZip>> | null = null;
   try { zip = await openZip(file, 4 * 1024 * 1024); } catch (_) { /* fall through */ }
@@ -2103,16 +1847,16 @@ async function parseApk(file: File) {
   if (permissions.length) fields['Permissions'] = String(permissions.length);
 
   // --- Collapsible detail blocks (permissions, features, full contents) ---
-  const parts: HTMLElement[] = [];
+  const sections: RowSection[] = [];
   if (permissions.length) {
     const shown = permissions.map((p) => p.replace(/^android\.permission\./, ''));
-    parts.push(apkDetailsBlock('Permissions (' + permissions.length + ')', shown));
+    sections.push({ title: 'Permissions (' + permissions.length + ')', node: preBlock(shown.join('\n')) });
   }
-  if (features.length) parts.push(apkDetailsBlock('Features (' + features.length + ')', features));
+  if (features.length) sections.push({ title: 'Features (' + features.length + ')', node: preBlock(features.join('\n')) });
   if (contentNames && contentNames.length) {
-    parts.push(apkDetailsBlock('Package contents (' + contentNames.length + ' entries)', contentNames));
+    sections.push({ title: 'Package contents (' + contentNames.length + ' entries)', node: preBlock(contentNames.join('\n')) });
   }
-  if (parts.length) fields['_previewNode'] = el('div', {}, parts);
+  fields._sections = sections;
 
   return fields;
 }
@@ -2124,7 +1868,7 @@ async function parseTextVersion(file: File) {
     const lines = text.split('\n').slice(0, 20);
     const fields: any = {};
     for (const line of lines) {
-      const ver = line.match(/(?:version|ver)[:\s=]+([0-9][0-9.a-z-]*)/i);
+      const ver = line.match(/\b(?:version|ver)[:\s=]+([0-9][0-9.a-z-]*)/i);
       if (ver && !fields['Version']) fields['Version'] = ver[1];
       const gen = line.match(/(?:generator|creator|created.?(?:with|by)|application)[:\s=]+(.{2,60})/i);
       if (gen && !fields['Creator']) fields['Creator'] = gen[1].trim().replace(/[";]/g, '');
@@ -2135,17 +1879,16 @@ async function parseTextVersion(file: File) {
   }
 }
 
-// ---------- Gzipped XML project (Ableton .als, Premiere .prproj) ----------
+// ---------- Gzipped XML project (Premiere .prproj / .prel) ----------
 async function parseGzipXmlProject(file: File, ext: string) {
   try {
     const head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
     if (head[0] !== 0x1F || head[1] !== 0x8B) return null;
     if (typeof DecompressionStream === 'undefined') return null;
     // Premiere projects can be large; read a generous decompressed window so the
-    // sequence / media counts are representative. Ableton sets are small.
-    const isPremiere = (ext === 'prproj' || ext === 'prel');
-    const limit = isPremiere ? 6 * 1024 * 1024 : 8192;
-    const chunk = file.slice(0, Math.min(file.size, isPremiere ? 16 * 1024 * 1024 : 65536));
+    // sequence / media counts are representative.
+    const limit = 6 * 1024 * 1024;
+    const chunk = file.slice(0, Math.min(file.size, 16 * 1024 * 1024));
     const ds = new DecompressionStream('gzip');
     const reader = chunk.stream().pipeThrough(ds).getReader();
     let xml = '';
@@ -2156,14 +1899,6 @@ async function parseGzipXmlProject(file: File, ext: string) {
     }
     reader.cancel().catch(() => {});
     const fields: any = {};
-    if (ext === 'als' || ext === 'alp') {
-      const ver = xml.match(/Creator="([^"]+)"/);
-      if (ver) fields['Creator'] = ver[1];
-      const schema = xml.match(/SchemaChangeCount="(\d+)"/);
-      if (schema) fields['Schema version'] = schema[1];
-      return Object.keys(fields).length ? fields : null;
-    }
-
     // Premiere Pro (.prproj) / Premiere Elements (.prel) - PremiereData XML model.
     fields['Application'] = ext === 'prel' ? 'Adobe Premiere Elements' : 'Adobe Premiere Pro';
     const ver = xml.match(/<Project[^>]*\bVersion="([^"]+)"/) || xml.match(/\bVersion="([^"]+)"/);
@@ -2209,7 +1944,7 @@ async function parseGzipXmlProject(file: File, ext: string) {
       fields._sections = [{ title: 'Referenced media (' + paths.length + ')',
         node: preBlock(paths.slice(0, 60).join('\n')) }];
     }
-    return Object.keys(fields).length ? fields : null;
+    return fields;
   } catch (_) {
     return null;
   }
@@ -2222,7 +1957,8 @@ async function parseTorrent(file: File) {
     let pos = 0;
     const td = new TextDecoder('latin1');
     function peek() { return td.decode(raw.subarray(pos, pos + 1)); }
-    function decode(): any {
+    // Text is UTF-8; only the piece hashes are raw bytes, read as one character each.
+    function decode(binary = false): any {
       if (pos >= raw.length) return null;
       const ch = peek();
       if (ch === 'i') {
@@ -2245,7 +1981,7 @@ async function parseTorrent(file: File) {
         const dict: any = {};
         while (pos < raw.length && peek() !== 'e') {
           const key = decode();
-          dict[key] = decode();
+          dict[key] = decode(key === 'pieces');
         }
         pos++;
         return dict;
@@ -2260,7 +1996,7 @@ async function parseTorrent(file: File) {
       pos = colonIdx + 1;
       const data = raw.subarray(pos, pos + len);
       pos += len;
-      return td.decode(data);
+      return binary ? td.decode(data) : utf8(data);
     }
     const torrent = decode();
     if (!torrent || typeof torrent !== 'object') return null;
@@ -2277,12 +2013,10 @@ async function parseTorrent(file: File) {
         const total = info.files.reduce((s: number, f: any) => s + (f.length || 0), 0);
         fields['Total size'] = fmtBytes(total);
         fields['Files'] = info.files.length;
-        const fileList = info.files.slice(0, 20).map((f: any) => {
+        fields['_fileList'] = info.files.map((f: any) => {
           const path = Array.isArray(f.path) ? f.path.join('/') : f.path;
           return path + '  (' + fmtBytes(f.length) + ')';
         });
-        if (info.files.length > 20) fileList.push('… and ' + (info.files.length - 20) + ' more');
-        fields['_fileList'] = fileList;
       }
     }
     if (torrent['created by']) fields['Created by'] = torrent['created by'];
@@ -2301,185 +2035,6 @@ async function parseTorrent(file: File) {
   }
 }
 
-// ---------- GCode ----------
-async function parseGcode(file: File) {
-  try {
-    // Read a generous window so machining stats (tools, bounding box) are
-    // representative, plus the tail (slicers/CAM often summarise at the end).
-    const scanSize = Math.min(file.size, 2 * 1024 * 1024);
-    const mainText = await file.slice(0, scanSize).text();
-    const tailText = file.size > scanSize
-      ? await file.slice(file.size - 8192).text() : '';
-    const text = mainText + '\n' + tailText;
-    const truncated = file.size > scanSize;
-
-    // --- 3D-printing vs CNC discrimination ---
-    const hasExtrusion = /(?:^|\s)G[01]\b[^;\n]*\bE-?\d/m.test(mainText);
-    const hasTemp = /\bM(?:104|109|140|190)\b/.test(mainText);
-    const slicerHit = /(PrusaSlicer|OrcaSlicer|BambuStudio|SuperSlicer|Simplify3D|Cura_SteamEngine|Slic3r|KISSlicer|IdeaMaker)/i.test(text);
-    const isPrinting = hasExtrusion || hasTemp || slicerHit;
-
-    if (isPrinting) return parseGcodePrinting(text);
-    return parseGcodeCnc(text, truncated);
-  } catch (_) {
-    return null;
-  }
-}
-
-// 3D-printing G-code (slicer, nozzle/bed temps, filament, dimensions).
-function parseGcodePrinting(text: string) {
-  const fields: Row = { 'G-code type': '3D printing (FFF/FDM)' };
-  const slicerPatterns = [
-    /generated by (PrusaSlicer[^\n]*)/i, /generated by (OrcaSlicer[^\n]*)/i,
-    /generated by (BambuStudio[^\n]*)/i, /generated by (SuperSlicer[^\n]*)/i,
-    /generated by (Simplify3D[^\n]*)/i, /Generated with (Cura_SteamEngine[^\n]*)/i,
-    /generated by (Slic3r[^\n]*)/i, /(KISSlicer[^\n]*)/i, /(IdeaMaker[^\n]*)/i,
-  ];
-  for (const re of slicerPatterns) {
-    const m = text.match(re);
-    if (m) { fields['Slicer'] = m[1].trim(); break; }
-  }
-  const kvPat: [RegExp, string][] = [
-    [/;\s*printer_model\s*=\s*(.+)/i, 'Printer'],
-    [/;\s*nozzle_diameter\s*=\s*([0-9.]+)/i, 'Nozzle'],
-    [/;\s*layer_height\s*=\s*([0-9.]+)/i, 'Layer height'],
-    [/;\s*fill_density\s*=\s*(.+)/i, 'Infill'],
-    [/;\s*filament_type\s*=\s*(.+)/i, 'Filament'],
-    [/;\s*(?:bed_temperature|first_layer_bed_temperature)\s*=\s*(\d+)/i, 'Bed temp'],
-    [/;\s*(?:temperature|first_layer_temperature)\s*=\s*(\d+)/i, 'Nozzle temp'],
-    [/;\s*estimated\s+printing\s+time[^=]*=\s*(.+)/i, 'Print time'],
-    [/;\s*filament\s+used\s*\[mm\]\s*=\s*([0-9.]+)/i, 'Filament (mm)'],
-    [/;\s*filament\s+used\s*\[g\]\s*=\s*([0-9.]+)/i, 'Filament (g)'],
-    [/;\s*filament\s+used\s*\[cm3\]\s*=\s*([0-9.]+)/i, 'Filament (cm³)'],
-    [/;\s*(?:total\s+)?layer(?:s|\s+count)?\s*[:=]\s*(\d+)/i, 'Layers'],
-    [/;LAYER_COUNT:(\d+)/i, 'Layers'],
-    [/;\s*perimeters\s*=\s*(\d+)/i, 'Perimeters'],
-  ];
-  for (const [re, label] of kvPat) {
-    const m = text.match(re);
-    if (m && !fields[label]) fields[label] = m[1].trim();
-  }
-  const g = (re: RegExp) => { const m = text.match(re); return m ? parseFloat(m[1]) : null; };
-  const minx = g(/;\s*MINX:([0-9.-]+)/i), maxx = g(/;\s*MAXX:([0-9.-]+)/i);
-  const miny = g(/;\s*MINY:([0-9.-]+)/i), maxy = g(/;\s*MAXY:([0-9.-]+)/i);
-  const maxz = g(/;\s*MAXZ:([0-9.-]+)/i);
-  if (minx != null && maxx != null && miny != null && maxy != null) {
-    let dims = (maxx - minx).toFixed(1) + ' × ' + (maxy - miny).toFixed(1);
-    if (maxz != null) dims += ' × ' + maxz.toFixed(1);
-    fields['Print size'] = dims + ' mm';
-  }
-  if (fields['Nozzle']) fields['Nozzle'] += ' mm';
-  if (fields['Layer height']) fields['Layer height'] += ' mm';
-  if (fields['Bed temp']) fields['Bed temp'] += ' °C';
-  if (fields['Nozzle temp']) fields['Nozzle temp'] += ' °C';
-  return fields;
-}
-
-// CNC / machining G-code: identify the CAM post, controller, machine type, and
-// pull machining statistics (units, tools, spindle, feeds, work offsets, extent).
-function parseGcodeCnc(text: string, truncated: boolean) {
-  const fields: any = {};
-
-  // --- CAM software / post-processor (from header comments) ---
-  const camPatterns: [RegExp, string][] = [
-    [/\(T\d+\s+D=[\d.]+\s+CR=/i, 'Autodesk Fusion 360 / HSM'],
-    [/Autodesk\s+(?:Fusion|HSM|Inventor\s+CAM)/i, 'Autodesk Fusion 360 / HSM'],
-    [/MASTERCAM|\(MCX FILE/i, 'Mastercam'],
-    [/Exported by FreeCAD|FreeCAD\s+Path/i, 'FreeCAD Path'],
-    [/Vectric|VCarve|Aspire|PhotoVCarve/i, 'Vectric (VCarve / Aspire)'],
-    [/Carbide Create/i, 'Carbide Create'],
-    [/Estlcam/i, 'Estlcam'],
-    [/SheetCam/i, 'SheetCam'],
-    [/LightBurn/i, 'LightBurn'],
-    [/Generated by Easel|;\s*Easel/i, 'Easel (Inventables)'],
-    [/PowerMILL|Delcam/i, 'Autodesk PowerMill'],
-    [/SolidCAM/i, 'SolidCAM'],
-    [/(?:^|\n)\s*\(?\s*SprutCAM/i, 'SprutCAM'],
-    [/Bantam|Othermill/i, 'Bantam Tools'],
-    [/bCNC/i, 'bCNC'],
-  ];
-  for (const [re, name] of camPatterns) {
-    if (re.test(text)) { fields['CAM software'] = name; break; }
-  }
-
-  // --- Controller / dialect ---
-  const hasOprog = /(?:^|\n)\s*O\d{1,5}\b/.test(text) || /^%\s*$/m.test(text);
-  const hasGrblCfg = /\$[0-9]+\s*=|\$\$|\$H\b|\$G\b/.test(text);
-  if (hasGrblCfg) fields['Controller'] = 'GRBL';
-  else if (hasOprog) fields['Controller'] = 'Fanuc / Haas style (O-numbered, %-wrapped)';
-
-  // --- Units ---
-  const inch = /\bG20\b/.test(text), mm = /\bG21\b/.test(text);
-  const unit = inch && !mm ? 'in' : 'mm';
-  fields['Units'] = inch && !mm ? 'Inch (G20)' : mm ? 'Millimetre (G21)' : 'Unspecified';
-
-  // --- Motion / feature flags ---
-  const hasArcs = /\bG0?[23]\b/.test(text);
-  const cannedCycle = /\bG8[1-9]\b/.test(text);
-  const hasSpindle = /\bM0?[34]\b/.test(text);
-  const hasCoolant = /\bM0?[78]\b/.test(text);
-  const hasY = /(?:^|\s)Y-?\d/m.test(text);
-  const hasZ = /(?:^|\s)Z-?\d/m.test(text);
-  const hasX = /(?:^|\s)X-?\d/m.test(text);
-  const isLaserPlasma = /LightBurn|laser|plasma|SheetCam/i.test(text) ||
-    (hasSpindle && !hasZ && /\bM0?[34]\b[^;\n]*S/i.test(text));
-
-  // --- Machine type inference ---
-  let machine: string;
-  if (/LightBurn|\blaser\b/i.test(text)) machine = 'Laser cutter / engraver';
-  else if (/plasma|SheetCam/i.test(text)) machine = 'Plasma / oxy-fuel cutter';
-  else if (hasX && hasZ && !hasY) machine = 'CNC lathe / turning';
-  else if (cannedCycle && !hasArcs) machine = 'CNC drilling';
-  else if (hasZ && (hasArcs || hasSpindle)) machine = 'CNC mill / router (3-axis)';
-  else if (isLaserPlasma) machine = 'Laser / plasma (2-axis)';
-  else machine = 'CNC machining (generic)';
-  fields['G-code type'] = 'CNC machining';
-  fields['Likely machine'] = machine;
-
-  // --- Stats over motion lines ---
-  const lines = text.split('\n');
-  let maxS = 0, maxF = 0, absolute = true, relativeSeen = false;
-  const tools = new Set<number>(), offsets = new Set<string>();
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
-  const numAfter = (line: string, letter: string) => {
-    const m = line.match(new RegExp(letter + '\\s*(-?\\d+\\.?\\d*)'));
-    return m ? parseFloat(m[1]) : null;
-  };
-  for (let raw of lines) {
-    const line = raw.replace(/\(.*?\)/g, '').replace(/;.*$/, '').trim();
-    if (!line) continue;
-    if (/\bG90\b/.test(line)) absolute = true;
-    if (/\bG91\b/.test(line)) { absolute = false; relativeSeen = true; }
-    const sM = line.match(/\bS(\d+\.?\d*)/); if (sM) maxS = Math.max(maxS, parseFloat(sM[1]));
-    const fM = line.match(/\bF(\d+\.?\d*)/); if (fM) maxF = Math.max(maxF, parseFloat(fM[1]));
-    const tM = line.match(/\bT(\d+)/); if (tM && /\bM0?6\b/.test(line) || (tM && /^T\d+$/.test(line))) tools.add(parseInt(tM[1], 10));
-    const wM = line.match(/\bG5[4-9]\b/); if (wM) offsets.add(wM[0]);
-    if (absolute && /\bG0?[0-3]\b/.test(line)) {
-      const x = numAfter(line, 'X'), y = numAfter(line, 'Y'), z = numAfter(line, 'Z');
-      if (x != null) { minX = Math.min(minX, x); maxX = Math.max(maxX, x); }
-      if (y != null) { minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
-      if (z != null) { minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z); }
-    }
-  }
-
-  if (tools.size) fields['Tools used'] = tools.size + ' (T' + [...tools].sort((a, b) => a - b).join(', T') + ')';
-  if (offsets.size) fields['Work offsets'] = [...offsets].sort().join(', ');
-  if (maxS) fields['Max spindle / power'] = maxS + (isLaserPlasma ? ' (S)' : ' RPM');
-  if (maxF) fields['Max feed rate'] = maxF + ' ' + unit + '/min';
-  if (hasCoolant) fields['Coolant'] = 'Yes (M7/M8)';
-  fields['Arc moves'] = hasArcs ? 'Yes (G2/G3)' : 'No';
-  if (cannedCycle) fields['Canned cycles'] = 'Yes (drilling/boring)';
-
-  if (!relativeSeen && minX !== Infinity && minY !== Infinity) {
-    let ext = (maxX - minX).toFixed(2) + ' × ' + (maxY - minY).toFixed(2);
-    if (minZ !== Infinity) ext += ' × ' + (maxZ - minZ).toFixed(2);
-    fields['Extent (X×Y×Z)'] = ext + ' ' + unit;
-    if (minZ !== Infinity) fields['Z range'] = minZ.toFixed(2) + ' to ' + maxZ.toFixed(2) + ' ' + unit;
-  }
-  fields['Lines scanned'] = lines.length.toLocaleString() + (truncated ? ' (file truncated for analysis)' : '');
-  return fields;
-}
-
 // ---------- Log file origin ----------
 async function parseLogOrigin(file: File) {
   try {
@@ -2487,7 +2042,11 @@ async function parseLogOrigin(file: File) {
     const lines = text.split('\n').filter(l => l.trim()).slice(0, 30);
     if (!lines.length) return null;
     const fields: any = {};
+    // A tie goes to the earlier pattern, so a stricter one stands before the
+    // looser one it also satisfies (Docker before JSON, Log4j before Python).
     const patterns = [
+      { name: 'Docker container log',
+        re: /^\{"log":".*","stream":"(stdout|stderr)","time":"/ },
       { name: 'Apache / Nginx access log',
         re: /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\s.*\[\d{2}\/[A-Z][a-z]{2}\/\d{4}:\d{2}:\d{2}:\d{2}/ },
       { name: 'Nginx error log',
@@ -2496,10 +2055,10 @@ async function parseLogOrigin(file: File) {
         re: /^\[[A-Z][a-z]{2}\s[A-Z][a-z]{2}\s\d{2}\s\d{2}:\d{2}:\d{2}/ },
       { name: 'Syslog',
         re: /^[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\S+\s+\S+/ },
-      { name: 'Python logging',
-        re: /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}[,.]\d{3}\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s/ },
       { name: 'Java / Log4j',
         re: /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}[,.]\d{3}\s+(TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\s+\[/ },
+      { name: 'Python logging',
+        re: /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}[,.]\d{3}\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s/ },
       { name: 'IIS W3C log',
         re: /^#Software:\s*Microsoft|^#Fields:\s*date\s+time\s+s-/i },
       { name: 'Android logcat',
@@ -2508,8 +2067,6 @@ async function parseLogOrigin(file: File) {
         re: /^\s*\{.*"(timestamp|time|@timestamp|ts|level|severity|msg|message)":/ },
       { name: 'AWS CloudWatch / Lambda',
         re: /^(START|END|REPORT)\s+RequestId:|^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\s+[a-f0-9-]+\s/ },
-      { name: 'Docker container log',
-        re: /^\{"log":".*","stream":"(stdout|stderr)","time":"/ },
     ];
     let matched: { name: string; re: RegExp } | null = null, matchCount = 0;
     for (const pat of patterns) {
@@ -2714,29 +2271,6 @@ export function parseStepHeader(text: string) {
   return Object.keys(fields).length ? fields : null;
 }
 
-async function parseTextCad(file: File, format: string) {
-  try {
-    // The HEADER sits at the very start; read generously so a long
-    // FILE_DESCRIPTION / author list still fits before the DATA section.
-    const text = await file.slice(0, format === 'STEP' ? 32768 : 4096).text();
-    if (format === 'STEP') return parseStepHeader(text);
-    if (format === 'IGES') {
-      const fields: any = {};
-      const lines = text.split('\n');
-      if (lines.length > 0) {
-        const start = lines[0];
-        if (start.length >= 72) {
-          fields['Sending system'] = start.slice(24, 48).trim() || undefined;
-        }
-      }
-      return Object.keys(fields).length ? fields : null;
-    }
-    return null;
-  } catch (_) {
-    return null;
-  }
-}
-
 // ---------- MSI (Windows Installer, OLE compound) ----------
 function parseMsi(head: Uint8Array): Row {
   if (head.length < 8 || head[0] !== 0xD0 || head[1] !== 0xCF || head[2] !== 0x11 || head[3] !== 0xE0) {
@@ -2755,148 +2289,6 @@ function parseMsi(head: Uint8Array): Row {
       fields['Language'] = tmpl[2];
     }
   } catch (_) {}
-  return fields;
-}
-
-// ---------- X.509 certificate (PEM / DER) ----------
-function parseCert(file: File) {
-  return file.arrayBuffer().then((ab) => {
-    let der = new Uint8Array(ab);
-    const fields: any = {};
-    // PEM? (ASCII armour). Decode the base64 body of the first block.
-    const headStr = new TextDecoder('latin1').decode(der.subarray(0, 64));
-    if (headStr.indexOf('-----BEGIN') !== -1) {
-      const full = new TextDecoder('latin1').decode(der);
-      const m = full.match(/-----BEGIN ([^-]+)-----([\s\S]*?)-----END/);
-      if (m) {
-        fields['Encoding'] = 'PEM';
-        fields['Block'] = m[1].trim();
-        if (/PRIVATE KEY/.test(m[1])) {
-          fields['Contains'] = 'Private key';
-          return fields; // don't try to ASN.1-parse a key as a cert
-        }
-        try { der = Uint8Array.from(atob(m[2].replace(/\s+/g, '')), (ch) => ch.charCodeAt(0)); }
-        catch (_) { return fields; }
-      }
-    } else {
-      fields['Encoding'] = 'DER (binary)';
-    }
-    try {
-      const info = parseX509(der);
-      if (info) Object.assign(fields, info);
-    } catch (_) {}
-    return Object.keys(fields).length ? fields : null;
-  }).catch(() => null);
-}
-
-// Minimal ASN.1 DER walker, just enough to pull the interesting fields out of an
-// X.509 certificate (serial, validity, issuer/subject CN, algorithms, key size).
-function parseX509(der: Uint8Array) {
-  let p = 0;
-  function readLen() {
-    let len = der[p++];
-    if (len & 0x80) {
-      const n = len & 0x7F;
-      len = 0;
-      for (let i = 0; i < n; i++) len = (len << 8) | der[p++];
-    }
-    return len;
-  }
-  function readTLV() {
-    const tag = der[p++];
-    const len = readLen();
-    const start = p;
-    p += len;
-    return { tag, len, start, end: start + len };
-  }
-  function oidToStr(start: number, end: number) {
-    const bytes = der.subarray(start, end);
-    const parts = [Math.floor(bytes[0] / 40), bytes[0] % 40];
-    let val = 0;
-    for (let i = 1; i < bytes.length; i++) {
-      val = (val << 7) | (bytes[i] & 0x7F);
-      if (!(bytes[i] & 0x80)) { parts.push(val); val = 0; }
-    }
-    return parts.join('.');
-  }
-  const OIDS: Record<string, string> = {
-    '1.2.840.113549.1.1.1': 'RSA', '1.2.840.113549.1.1.11': 'SHA-256 with RSA',
-    '1.2.840.113549.1.1.5': 'SHA-1 with RSA', '1.2.840.113549.1.1.12': 'SHA-384 with RSA',
-    '1.2.840.113549.1.1.13': 'SHA-512 with RSA', '1.2.840.10045.2.1': 'EC',
-    '1.2.840.10045.4.3.2': 'ECDSA with SHA-256', '1.2.840.10045.4.3.3': 'ECDSA with SHA-384',
-    '2.5.4.3': 'CN', '2.5.4.10': 'O', '2.5.4.11': 'OU', '2.5.4.6': 'C',
-  };
-  function readName(end: number) {
-    // SEQUENCE of RDNs; pull out CN/O if present.
-    const parts: string[] = [];
-    while (p < end) {
-      const set = readTLV();             // SET
-      const setEnd = set.end;
-      while (p < setEnd) {
-        const seq = readTLV();           // SEQUENCE { OID, value }
-        const oid = readTLV();
-        const oidStr = oidToStr(oid.start, oid.end);
-        const val = readTLV();
-        const text = new TextDecoder().decode(der.subarray(val.start, val.end));
-        const key = OIDS[oidStr];
-        if (key === 'CN') parts.unshift(text);
-        else if (key === 'O') parts.push(text);
-        p = seq.end;
-      }
-    }
-    return parts.join(', ');
-  }
-  function readTime(tlv: { tag: number; len: number; start: number; end: number }) {
-    const s = new TextDecoder().decode(der.subarray(tlv.start, tlv.end));
-    // UTCTime YYMMDDHHMMSSZ or GeneralizedTime YYYYMMDD...
-    let yr: number, rest: string;
-    if (tlv.tag === 0x17) { yr = parseInt(s.slice(0, 2), 10); yr += yr < 50 ? 2000 : 1900; rest = s.slice(2); }
-    else { yr = parseInt(s.slice(0, 4), 10); rest = s.slice(4); }
-    const mo = rest.slice(0, 2), da = rest.slice(2, 4), hh = rest.slice(4, 6), mm = rest.slice(6, 8);
-    return yr + '-' + mo + '-' + da + ' ' + hh + ':' + mm;
-  }
-
-  const fields: any = {};
-  const cert = readTLV();              // Certificate SEQUENCE
-  const tbs = readTLV();               // TBSCertificate SEQUENCE
-  const tbsEnd = tbs.end;
-  // [0] version (optional, EXPLICIT)
-  if (der[p] === 0xA0) { const v = readTLV(); const vi = readTLV(); fields['Version'] = 'v' + (der[vi.start] + 1); }
-  const serial = readTLV();            // INTEGER serial
-  const serialHex = Array.from<number>(der.subarray(serial.start, serial.end)).map(b => b.toString(16).padStart(2, '0')).join(':');
-  if (serialHex) fields['Serial'] = serialHex.length > 48 ? serialHex.slice(0, 48) + '…' : serialHex;
-  const sigAlg = readTLV();            // SEQUENCE { OID }
-  const sigOid = readTLV();
-  fields['Signature'] = OIDS[oidToStr(sigOid.start, sigOid.end)] || oidToStr(sigOid.start, sigOid.end);
-  p = sigAlg.end;
-  const issuer = readTLV();            // issuer Name
-  const issuerStr = readName(issuer.end);
-  if (issuerStr) fields['Issuer'] = issuerStr;
-  p = issuer.end;
-  const validity = readTLV();          // SEQUENCE { notBefore, notAfter }
-  const nb = readTLV(); fields['Valid from'] = readTime(nb); p = nb.end;
-  const na = readTLV(); fields['Valid to'] = readTime(na); p = validity.end;
-  const subject = readTLV();           // subject Name
-  const subjStr = readName(subject.end);
-  if (subjStr) fields['Subject'] = subjStr;
-  p = subject.end;
-  const spki = readTLV();              // SubjectPublicKeyInfo SEQUENCE
-  const algSeq = readTLV();
-  const algOid = readTLV();
-  const algName = OIDS[oidToStr(algOid.start, algOid.end)] || 'key';
-  fields['Key type'] = algName;
-  p = algSeq.end;
-  const keyBits = readTLV();           // BIT STRING
-  if (algName === 'RSA') {
-    // BIT STRING -> SEQUENCE { modulus INTEGER, exponent }
-    let kp = keyBits.start + 1;        // skip unused-bits byte
-    if (der[kp] === 0x30) {
-      const save = p; p = kp; readTLV(); const mod = readTLV(); p = save;
-      let bytes = mod.len;
-      if (der[mod.start] === 0x00) bytes -= 1; // leading zero
-      fields['Key size'] = (bytes * 8) + ' bit';
-    }
-  }
   return fields;
 }
 
@@ -2971,117 +2363,6 @@ async function parseAepx(file: File) {
         node: preBlock(exprs.slice(0, 20).map(unesc).join('\n\n')) });
     }
     if (sections.length) fields._sections = sections;
-    return fields;
-  } catch (_) {
-    return null;
-  }
-}
-
-// ---------- After Effects binary project (.aep / .aet) ----------
-// .aep is a RIFX container: big-endian RIFF. Magic 'RIFX', a 4-byte BE size, then
-// the form type 'Egg!'. The body is a tree of chunks (4-char FourCC + 4-byte BE
-// length, padded to even). We walk the tree and harvest cheap signals; the bulk
-// of the body (binary property blobs) stays opaque, which we note honestly.
-async function parseAep(file: File) {
-  try {
-    // RIFX files can be large; a few MB is plenty to harvest match-names, paths
-    // and structure counts without pulling the whole project into memory.
-    const cap = Math.min(file.size, 8 * 1024 * 1024);
-    const buf = new Uint8Array(await file.slice(0, cap).arrayBuffer());
-    if (ascii(buf, 0, 4) !== 'RIFX') return null;
-    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    const form = ascii(buf, 8, 4);
-    const fields: Row = { 'Container': 'RIFX (big-endian RIFF)' };
-    fields['Form type'] = form + (form === 'Egg!' ? '  (After Effects project)' : '');
-
-    // Walk top-level + nested chunks (bounded) counting structural FourCCs and
-    // collecting tdmn match-names. We do a flat scan over the captured window for
-    // robustness against AE's deep nesting.
-    let comps = 0, layers = 0, items = 0, folders = 0, footage = 0;
-    const matchNames = new Set<string>();
-    let aeVersion: string | null = null;
-
-    let p = 12; // past RIFX + size + form
-    const end = buf.length;
-    while (p + 8 <= end) {
-      const fourcc = ascii(buf, p, 4);
-      const len = dv.getUint32(p + 4, false); // big-endian
-      const dataStart = p + 8;
-      if (len < 0 || dataStart + len > end + 8) break;
-      const dataEnd = Math.min(dataStart + len, end);
-
-      if (fourcc === 'LIST') {
-        // LIST has a 4-char list-type then nested chunks; recurse by stepping in.
-        const listType = ascii(buf, dataStart, 4);
-        if (listType === 'Item' || listType === 'idta') items++;
-        // Step into the list body so nested chunks are walked.
-        p = dataStart + 4;
-        continue;
-      }
-
-      if (fourcc === 'cdta') comps++;        // composition data
-      else if (fourcc === 'ldta') layers++;  // layer data
-      else if (fourcc === 'idta') items++;   // item data (comp/folder/footage)
-      else if (fourcc === 'fdta') folders++; // folder data
-      else if (fourcc === 'sspc' || fourcc === 'pin ' || fourcc === 'Pin ') footage++;
-      else if (fourcc === 'tdmn') {
-        // Effect / property match-name: a NUL-terminated ASCII string.
-        const s = ascii(buf, dataStart, Math.min(len, 128)).replace(/\x00.*$/, '').trim();
-        if (s && s !== 'ADBE Group End' && /[A-Za-z]/.test(s)) matchNames.add(s);
-      }
-
-      // advance, chunks are word (2-byte) aligned
-      let next = dataStart + len;
-      if (next & 1) next++;
-      if (next <= p) break; // safety
-      p = next;
-    }
-
-    // Effect match-names that start with "ADBE " are the user-facing effects.
-    const effectNames = [...matchNames].filter(m => m.startsWith('ADBE ') &&
-      !/Group End|Vector|Marker|Time Remap|Transform Group|Root Vectors/.test(m));
-
-    // Harvest referenced footage paths: AE stores them as UTF-8 strings in 'Utf8'
-    // chunks and platform paths; a string sweep catches drive/UNC/posix paths.
-    const fullText = utf16Safe(buf);
-    const paths = harvestPaths(buf);
-
-    // Version string: AE writes something like "After Effects 24.0" or a numeric
-    // build in the head region; sweep the ASCII for a recognisable token.
-    const headAscii = asciiRun(buf, 0, Math.min(buf.length, 8192));
-    const vm = headAscii.match(/After Effects[^\d]{0,8}(\d{1,2}(?:\.\d+)*)/i) ||
-               headAscii.match(/\bAE\b[^\d]{0,4}(\d{2}\.\d)/);
-    if (vm) aeVersion = vm[1];
-
-    if (aeVersion) fields['After Effects version'] = aeVersion;
-    if (items) fields['Items (comps / folders / footage)'] = items;
-    if (comps) fields['Compositions'] = comps;
-    if (layers) fields['Layers'] = layers;
-    if (folders) fields['Folders'] = folders;
-    if (effectNames.length) fields['Effects / plugins'] = effectNames.length;
-    else if (matchNames.size) fields['Property match-names'] = matchNames.size;
-    if (paths.length) fields['Referenced asset paths'] = paths.length;
-    if (cap < file.size) fields['Scanned'] = fmtBytes(cap) + ' of ' + fmtBytes(file.size);
-
-    const sections: RowSection[] = [];
-    if (effectNames.length) {
-      sections.push({ title: 'Effects / plugins (' + effectNames.length + ')',
-        node: preBlock(effectNames.slice(0, 80).join('\n')) });
-    }
-    const otherNames = [...matchNames].filter(m => !m.startsWith('ADBE '));
-    if (otherNames.length) {
-      sections.push({ title: 'Other match-names (' + otherNames.length + ')',
-        node: preBlock(otherNames.slice(0, 60).join('\n')) });
-    }
-    if (paths.length) {
-      sections.push({ title: 'Referenced asset paths (' + paths.length + ')',
-        node: preBlock(paths.slice(0, 60).join('\n')) });
-    }
-    if (sections.length) fields._sections = sections;
-
-    fields['Note'] = 'RIFX structure walked - match-names, paths and item/comp/layer ' +
-      'counts are decoded. The binary property blobs (keyframes, transforms) are ' +
-      'only partially decoded.';
     return fields;
   } catch (_) {
     return null;
@@ -3200,11 +2481,10 @@ async function parseDrp(file: File, ext: string) {
     if (namem) fields[isTimeline ? 'Timeline name' : 'Project name'] = namem[1].trim();
 
     const paths = harvestPaths(buf);
-    const uniqPaths = [...new Set(paths)];
-    if (uniqPaths.length) {
-      fields['Referenced media'] = uniqPaths.length;
-      fields._sections = [{ title: 'Referenced media (' + uniqPaths.length + ')',
-        node: preBlock(uniqPaths.slice(0, 60).join('\n')) }];
+    if (paths.length) {
+      fields['Referenced media'] = paths.length;
+      fields._sections = [{ title: 'Referenced media (' + paths.length + ')',
+        node: preBlock(paths.slice(0, 60).join('\n')) }];
     }
     if (cap < file.size) fields['Scanned'] = fmtBytes(cap) + ' of ' + fmtBytes(file.size);
     fields['Note'] = 'Container detected and cheap strings (version, name, media ' +
@@ -3280,11 +2560,10 @@ async function parseFilmora(file: File) {
     }
 
     const paths = harvestPaths(buf);
-    const uniqPaths = [...new Set(paths)];
-    if (uniqPaths.length) {
-      fields['Referenced media'] = uniqPaths.length;
-      fields._sections = [{ title: 'Referenced media (' + uniqPaths.length + ')',
-        node: preBlock(uniqPaths.slice(0, 60).join('\n')) }];
+    if (paths.length) {
+      fields['Referenced media'] = paths.length;
+      fields._sections = [{ title: 'Referenced media (' + paths.length + ')',
+        node: preBlock(paths.slice(0, 60).join('\n')) }];
     }
     if (cap < file.size) fields['Scanned'] = fmtBytes(cap) + ' of ' + fmtBytes(file.size);
     return fields;
@@ -3419,33 +2698,12 @@ async function parseCapcut(file: File) {
 async function parsePart(file: File, head: Uint8Array) {
   const fields: Row = { 'Status': 'Incomplete download' };
   fields['Bytes present'] = fmtBytes(file.size);
-  const sig = guessFromMagic(head);
-  if (sig) fields['Detected original format'] = sig;
-  else fields['Detected original format'] = 'Unrecognised (' +
-    Array.from<number>(head.subarray(0, 8)).map(b => b.toString(16).padStart(2, '0')).join(' ') + ')';
+  const sniffed = await sniffFileType(file);
+  fields['Detected original format'] = sniffed ? sniffed.label
+    : ascii(head, 0, 5) === '<?xml' ? 'XML document'
+    : head[0] === 0xD0 && head[1] === 0xCF ? 'OLE compound (legacy Office / MSI)'
+    : 'Unrecognised (' + hexBytes(head, ' ', 0, 8) + ')';
   return fields;
-}
-
-// Small magic-byte sniffer for the partial-download detector.
-function guessFromMagic(b: Uint8Array) {
-  const a = (s: number, l: number) => Array.from(b.subarray(s, s + l)).map(c => String.fromCharCode(c)).join('');
-  if (a(0, 4) === '%PDF') return 'PDF document';
-  if (b[0] === 0x50 && b[1] === 0x4B) return 'ZIP / Office / archive';
-  if (b[0] === 0x4D && b[1] === 0x5A) return 'Windows executable (PE)';
-  if (b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) return 'JPEG image';
-  if (a(0, 8) === '\x89PNG\r\n\x1a\n') return 'PNG image';
-  if (a(0, 6) === 'GIF89a' || a(0, 6) === 'GIF87a') return 'GIF image';
-  if (a(0, 4) === 'RIFF') return 'RIFF (WAV / AVI / WebP)';
-  if (a(0, 4) === 'OggS') return 'Ogg media';
-  if (a(0, 4) === 'fLaC') return 'FLAC audio';
-  if (b[0] === 0x1F && b[1] === 0x8B) return 'GZIP archive';
-  if (a(0, 4) === '7z\xBC\xAF') return '7-Zip archive';
-  if (a(0, 4) === 'Rar!') return 'RAR archive';
-  if (a(4, 4) === 'ftyp') return 'MP4 / MOV / HEIF';
-  if (a(0, 5) === '<?xml') return 'XML document';
-  if (b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) return 'MP3 (ID3) audio';
-  if (b[0] === 0xD0 && b[1] === 0xCF) return 'OLE compound (legacy Office / MSI)';
-  return null;
 }
 
 // ---------- Dolby Digital Plus / E-AC-3 (.ec3) ----------
@@ -3473,11 +2731,10 @@ function parseEac3(head: Uint8Array) {
   bits(3);                    // substreamid
   bits(11);                   // frmsiz
   const fscod = bits(2);
-  if (fscod === 3) bits(2); else bits(2); // fscod2 / numblkscod
+  bits(2);                    // fscod2 / numblkscod
   const acmod = bits(3);
   const lfeon = bits(1);
   const chans = [2, 1, 2, 3, 3, 4, 4, 5][acmod] + (lfeon ? 1 : 0);
-  const layout: Record<number, string> = { 1: 'Mono', 2: 'Stereo', 3: '3.0', 4: '3.0 (surround)', 6: '5.1', 5: '4.0' };
   fields['Channels'] = lfeon ? (chans - 1) + '.1' : String(chans);
   if (acmod === 7) fields['Layout'] = lfeon ? '5.1 surround' : '5.0 surround';
   const rates: Record<number, string> = { 0: '48 kHz', 1: '44.1 kHz', 2: '32 kHz' };
@@ -3600,7 +2857,7 @@ function maxWithIndex(a: any) {
   a.forEach((x, i) => { const n = Number(x); if (n > bv) { bv = n; bi = i; } });
   return bv > 0 ? { value: bv, index: bi } : null;
 }
-const fmtTime = (s: any) => { const t = Number(s) || 0; const m = Math.floor(t / 60); return `${m}:${String(Math.floor(t % 60)).padStart(2, '0')}.${String(Math.round((t % 1) * 100)).padStart(2, '0')}`; };
+const fmtTime = (s: any) => { const h = Math.round((Number(s) || 0) * 100); return `${Math.floor(h / 6000)}:${(h % 6000 / 100).toFixed(2).padStart(5, '0')}`; };
 const diffName = (i: number) => UK_DIFFICULTIES[i] !== undefined ? `${UK_DIFFICULTIES[i]} (${i})` : String(i);
 
 function summariseBepis(cls: string, o: any, fields: Row) {
@@ -3658,7 +2915,7 @@ function summariseBepis(cls: string, o: any, fields: Row) {
   }
 }
 
-async function parseBepis(file: File, head: Uint8Array) {
+async function parseBepis(file: File) {
   const fields: Row = { 'Game': 'ULTRAKILL', 'File type': 'Save data' };
   const buf = new Uint8Array(await file.slice(0, Math.min(file.size, 4 * 1024 * 1024)).arrayBuffer());
 
@@ -3775,13 +3032,6 @@ async function parseCtg(file: File) {
 // StringData blocks (name / relative-path / working-dir / arguments / icon) that
 // the LinkFlags say are present. StringData is UTF-16 when the Unicode flag is set.
 const LNK_CLSID = [0x01,0x14,0x02,0x00,0x00,0x00,0x00,0x00,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46];
-function lnkFiletime(dv: DataView, off: number) {
-  const lo = dv.getUint32(off, true), hi = dv.getUint32(off + 4, true);
-  const ft = hi * 4294967296 + lo;            // 100-ns ticks since 1601-01-01
-  if (!ft) return null;
-  const d = new Date(ft / 10000 - 11644473600000);
-  return isNaN(d.getTime()) ? null : d.toLocaleString();
-}
 function lnkCStr(buf: Uint8Array, start: number) {                  // null-terminated ANSI string
   if (start < 0 || start >= buf.length) return '';
   let end = start;
@@ -3864,8 +3114,8 @@ async function parseLnk(file: File) {
   if (showMap[showCmd]) fields['Window'] = showMap[showCmd];
   const hk = lnkHotkey(hotkey);
   if (hk) fields['Hotkey'] = hk;
-  const wt = lnkFiletime(dv, 0x2C);
-  if (wt) fields['Target modified'] = wt;
+  const wt = filetimeToDate(dv.getUint32(0x2C, true), dv.getUint32(0x30, true));
+  if (wt) fields['Target modified'] = wt.toLocaleString();
   return fields;
 }
 
@@ -3907,11 +3157,6 @@ const MBR_PART_TYPES: Record<number, string> = {
   0x83: 'Linux', 0xa5: 'FreeBSD', 0xaf: 'HFS / HFS+', 0xee: 'GPT protective',
   0xef: 'EFI System',
 };
-function fmtGuid(b: Uint8Array, o: number) {
-  const h = (i: number) => b[o + i].toString(16).padStart(2, '0');
-  return (h(3) + h(2) + h(1) + h(0) + '-' + h(5) + h(4) + '-' + h(7) + h(6) + '-' +
-          h(8) + h(9) + '-' + h(10) + h(11) + h(12) + h(13) + h(14) + h(15)).toUpperCase();
-}
 // Parse a FAT boot sector (BPB) at offset `off` in buf. Returns a fields object.
 function parseFatVbr(buf: Uint8Array, off: number) {
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -3922,13 +3167,13 @@ function parseFatVbr(buf: Uint8Array, off: number) {
   const totalSec = dv.getUint16(off + 0x13, true) || dv.getUint32(off + 0x20, true);
   const fs36 = ascii(buf, off + 0x36, 8).trim();
   const fs52 = ascii(buf, off + 0x52, 8).trim();
-  let fsType: string | null, label: string, serial: number;
+  let fsType: string | null = null, label = '', serial = 0;
   if (fs52.startsWith('FAT32')) {
     fsType = 'FAT32'; label = ascii(buf, off + 0x47, 11).trim(); serial = dv.getUint32(off + 0x43, true);
-  } else {
-    fsType = fs36.startsWith('FAT') ? fs36 : (ascii(buf, off + 3, 5) === 'NTFS' ? 'NTFS' : (ascii(buf, off + 3, 5) === 'EXFAT' ? 'exFAT' : null));
-    label = ascii(buf, off + 0x2b, 11).trim(); serial = dv.getUint32(off + 0x27, true);
-  }
+  } else if (fs36.startsWith('FAT')) {
+    fsType = fs36; label = ascii(buf, off + 0x2b, 11).trim(); serial = dv.getUint32(off + 0x27, true);
+  } else if (oem === 'NTFS') fsType = 'NTFS';
+  else if (oem === 'EXFAT') fsType = 'exFAT';
   if (fsType) out['Filesystem'] = fsType;
   if (label && label !== 'NO NAME') out['Volume label'] = label;
   if (oem) out['Formatted by'] = oem;
@@ -3946,7 +3191,7 @@ async function parseDiskImage(file: File) {
     const has55aa = sec0[510] === 0x55 && sec0[511] === 0xaa;
 
     // Sector 0 is itself a volume boot record (superfloppy - no partition table)?
-    const fsAt36 = ascii(sec0, 0x36, 5), fsAt52 = ascii(sec0, 0x52, 5), at3 = ascii(sec0, 3, 5);
+    const fsAt36 = ascii(sec0, 0x36, 5), fsAt52 = ascii(sec0, 0x52, 5), at3 = ascii(sec0, 3, 8).trim();
     const vbrLike = (sec0[0] === 0xeb || sec0[0] === 0xe9) &&
       (fsAt36.startsWith('FAT') || fsAt52.startsWith('FAT') || at3 === 'NTFS' || at3 === 'EXFAT');
 
@@ -4056,192 +3301,6 @@ async function parseRec(file: File) {
   return fields;
 }
 
-// ---------- Rich Text Format (.rtf) ----------
-async function parseRtf(file: File) {
-  try {
-    const text = await file.text();
-    if (!text.startsWith('{\\rtf')) return { 'Type': 'Rich Text (header not found)' };
-    const fields: any = {};
-    const ver = text.match(/\{\\rtf(\d+)/);
-    if (ver) fields['RTF version'] = ver[1];
-    const cs = text.match(/\\ansicpg(\d+)/);
-    if (cs) fields['Code page'] = cs[1];
-    const gen = text.match(/\{\\\*\\generator ([^;}]+)[;}]/);
-    if (gen) fields['Generator'] = gen[1].trim();
-    // Info group: title / author
-    const title = text.match(/\{\\title ([^}]*)\}/);
-    if (title) fields['Title'] = title[1].trim();
-    const author = text.match(/\{\\author ([^}]*)\}/);
-    if (author) fields['Author'] = author[1].trim();
-    fields['_readableText'] = stripRtf(text).slice(0, 20000);
-    return fields;
-  } catch (_) {
-    return null;
-  }
-}
-
-// Strip RTF control words and groups down to readable plain text.
-function stripRtf(rtf: string) {
-  let out = '';
-  let i = 0;
-  const n = rtf.length;
-  let skipUntilDepth = -1;
-  let depth = 0;
-  while (i < n) {
-    const ch = rtf[i];
-    if (ch === '{') { depth++; i++; continue; }
-    if (ch === '}') { if (depth === skipUntilDepth) skipUntilDepth = -1; depth--; i++; continue; }
-    if (skipUntilDepth !== -1) { i++; continue; }
-    if (ch === '\\') {
-      // Escaped literal char?
-      const next = rtf[i + 1];
-      if (next === '\\' || next === '{' || next === '}') { out += next; i += 2; continue; }
-      if (next === "'") { // hex byte
-        i += 4; continue;
-      }
-      if (next === '*') { i += 2; continue; } // \* ignorable-destination marker
-      // Control word
-      const m = rtf.slice(i).match(/^\\([a-zA-Z]+)(-?\d+)? ?/);
-      if (m) {
-        const word = m[1];
-        // Groups whose entire content should be dropped (metadata / fonts / etc).
-        if (/^(fonttbl|colortbl|stylesheet|info|pict|object|themedata|colorschememapping|datastore|generator|\*)$/.test(word)) {
-          skipUntilDepth = depth;
-        }
-        if (word === 'par' || word === 'line' || word === 'pard') out += '\n';
-        if (word === 'tab') out += '\t';
-        i += m[0].length;
-        continue;
-      }
-      i++;
-      continue;
-    }
-    if (ch === '\n' || ch === '\r') { i++; continue; }
-    out += ch;
-    i++;
-  }
-  return out.replace(/\n{3,}/g, '\n\n').trim();
-}
-
-// ---------- Font preview (live rendering via FontFace) ----------
-let fontPreviewSeq = 0;
-async function renderFontPreview(file: File, card: HTMLElement, fontInfo: any) {
-  let face: FontFace;
-  const family = 'anr-font-' + (++fontPreviewSeq);
-  try {
-    const buf = await file.arrayBuffer();
-    face = new FontFace(family, buf);
-    await face.load();
-    document.fonts.add(face);
-  } catch (_) {
-    return; // browser couldn't load the font (e.g. unsupported flavour)
-  }
-
-  const previewCard = el('div', { class: 'anr-card anr-font-preview' });
-  previewCard.appendChild(el('h3', {}, 'Font preview'));
-  const pangram = 'The quick brown fox jumps over the lazy dog';
-
-  // Variable axes (shown first): the animated sample plus a slider per axis. EVERY
-  // axis has its own play/pause button and animates independently (a triangle
-  // sweep min->max); dragging an axis's slider pauses just that axis. The primary
-  // axis (weight, else the first) auto-plays so the preview moves on load.
-  if (fontInfo && fontInfo.variable && Array.isArray(fontInfo.axes) && fontInfo.axes.length) {
-    const axes = fontInfo.axes;
-    const state: any = {};
-    const period = 3000;   // ms for a full min->max sweep
-
-    const varRow = el('div', { class: 'anr-font-var' });
-    varRow.appendChild(el('div', { class: 'anr-readout-section', style: 'border-top:none;margin-top:0;padding-top:0;' }, 'Variable axes'));
-    const sample = el('div', {
-      style: `font-family:'${family}';font-size:104px;line-height:1.12;margin:8px 0 18px;word-break:break-word;`
-    }, 'Ag');
-    varRow.appendChild(sample);
-
-    const apply = () => { sample.style.fontVariationSettings = axes.map((a: any) => `"${a.tag}" ${state[a.tag]}`).join(', '); };
-
-    // Build one self-contained, independently-animatable control per axis.
-    const makeAxis = (a: any) => {
-      state[a.tag] = a.def;
-      const fmt = (a.max - a.min) >= 10 ? (v: number) => String(Math.round(v)) : (v: number) => (Math.round(v * 100) / 100).toFixed(2);
-      const readout = el('span', { class: 'anr-range-readout' }, fmt(a.def));
-      const slider = el('input', { type: 'range', min: String(a.min), max: String(a.max), value: String(a.def), step: 'any', 'aria-label': a.name });
-      const playBtn = el('button', { type: 'button', class: 'anr-player-play' }, '▶');
-      let playing = false, loopId = 0;
-      const startLoop = () => {
-        const id = ++loopId;
-        let t0: number | null = null;
-        const step = (ts: number) => {
-          if (id !== loopId || !playing || !sample.isConnected) return;
-          if (t0 === null) t0 = ts;
-          const phase = ((ts - t0) % (period * 2)) / period;   // triangle 0->1->0
-          const tri = phase <= 1 ? phase : 2 - phase;
-          const eased = tri < 0.5 ? 2 * tri * tri : 1 - Math.pow(-2 * tri + 2, 2) / 2;
-          const v = a.min + (a.max - a.min) * eased;
-          state[a.tag] = v; slider.value = String(v); readout.textContent = fmt(v); apply();
-          requestAnimationFrame(step);
-        };
-        requestAnimationFrame(step);
-      };
-      const setPlaying = (p: boolean) => {
-        playing = p;
-        playBtn.textContent = p ? '❚❚' : '▶';
-        playBtn.setAttribute('aria-label', (p ? 'Pause ' : 'Play ') + a.name + ' animation');
-        if (p) startLoop();
-      };
-      playBtn.addEventListener('click', () => setPlaying(!playing));
-      slider.addEventListener('input', () => {
-        if (playing) setPlaying(false);              // a manual drag stops this axis
-        state[a.tag] = parseFloat(slider.value);
-        readout.textContent = fmt(state[a.tag]);
-        apply();
-      });
-      setPlaying(false);                             // initial glyph/label
-      varRow.appendChild(el('div', { class: 'anr-control anr-font-axis' }, [
-        el('span', { class: 'anr-font-axislabel' }, a.name + ' (' + a.tag + ')'), slider, readout, playBtn,
-      ]));
-      return { setPlaying };
-    };
-
-    const apis = axes.map(makeAxis);
-    apply();
-    // Auto-play the primary axis (weight if present, else the first).
-    const primaryIdx = Math.max(0, axes.findIndex((a: any) => a.tag === 'wght'));
-    apis[primaryIdx].setPlaying(true);
-    previewCard.appendChild(varRow);
-  }
-
-  // Sizes
-  const sizes = [48, 36, 28, 22, 18, 14];
-  for (const sz of sizes) {
-    previewCard.appendChild(el('p', {
-      style: `font-family:'${family}';font-size:${sz}px;line-height:1.25;margin:6px 0;`
-    }, pangram));
-  }
-
-  // Alphabet + numerals
-  previewCard.appendChild(el('p', {
-    style: `font-family:'${family}';font-size:24px;margin:14px 0 2px;`
-  }, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'));
-  previewCard.appendChild(el('p', {
-    style: `font-family:'${family}';font-size:24px;margin:2px 0;`
-  }, 'abcdefghijklmnopqrstuvwxyz 0123456789 & ? !'));
-
-  // Varying weights
-  const wRow = el('div', { style: 'margin-top:14px;border-top:1px solid var(--rule);padding-top:12px;' });
-  wRow.appendChild(el('div', { class: 'anr-readout-section' }, 'Weights'));
-  for (const w of [100, 300, 400, 500, 700, 900]) {
-    wRow.appendChild(el('p', {
-      style: `font-family:'${family}';font-weight:${w};font-size:22px;margin:3px 0;`
-    }, w + ' - ' + pangram));
-  }
-  previewCard.appendChild(wRow);
-
-  // Place the preview above the metadata table (the readout) rather than after it.
-  const tbl = card.querySelector('table.anr-readout');
-  if (tbl) card.insertBefore(previewCard, tbl);
-  else card.appendChild(previewCard);
-}
-
 // ---------- Valve KeyValues (.vdf / .acf) ----------
 // Steam/Source text format: nested "key" "value" pairs with { } blocks. Used by
 // appmanifest, libraryfolders, loginusers, config, etc.
@@ -4249,7 +3308,7 @@ async function renderFontPreview(file: File, card: HTMLElement, fontInfo: any) {
 // themselves, so the walk is bounded three ways: an object already on the
 // current path prints as a back-reference, nesting stops at
 // READABLE_DEPTH_MAX, and output stops at READABLE_TEXT_MAX characters.
-function prettyKV(obj: any, indent?: number) {
+function prettyKV(obj: any) {
   const parts: string[] = [];
   let size = 0, full = false;
   const onPath = new Set<any>();
@@ -4275,7 +3334,7 @@ function prettyKV(obj: any, indent?: number) {
       }
     }
     onPath.delete(o);
-  })(obj, indent || 0);
+  })(obj, 0);
   return parts.join('');
 }
 
@@ -4284,17 +3343,16 @@ async function parseVdf(file: File) {
   try { text = await file.text(); } catch (_) { return null; }
   if (!text) return null;
 
-  // Tokenise: quoted strings (with escapes), braces, or bare tokens. Line // and
-  // block comments are stripped first.
-  text = text.replace(/\/\/[^\n]*/g, '');
+  // Tokenise: quoted strings (with escapes), // line comments (skipped), braces,
+  // or bare tokens. The string comes first, so a // inside a quoted URL stays.
   const tokens: any[] = [];
-  const re = /"((?:[^"\\]|\\.)*)"|(\{)|(\})|([^\s"{}]+)/g;
+  const re = /"((?:[^"\\]|\\.)*)"|\/\/[^\n]*|(\{)|(\})|([^\s"{}]+)/g;
   let m;
   while ((m = re.exec(text)) !== null) {
     if (m[2]) tokens.push({ t: '{' });
     else if (m[3]) tokens.push({ t: '}' });
     else if (m[1] !== undefined) tokens.push({ t: 's', v: m[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\') });
-    else tokens.push({ t: 's', v: m[4] });
+    else if (m[4]) tokens.push({ t: 's', v: m[4] });
   }
   if (!tokens.length) return null;
 
@@ -4363,19 +3421,14 @@ async function parseVdf(file: File) {
 // in parsers/parsers-<chunk>.ts, registered in that file's PARSERS map and
 // pointed at by `chunk` in the FORMATS entry - the dispatch below falls through
 // to the chunk automatically. The contract is identical either way and is
-// documented in parsers/parser-util.ts; both maps are wrapped in safe(), so a
-// parser declines by returning null and never by throwing.
+// documented in parsers/parser-util.ts; renderProprietary calls every parser
+// through safe(), so one that throws only declines.
 const PARSERS: Record<string, ParseFn> = {
   vdf:   c => parseVdf(c.file),
   acf:   c => parseVdf(c.file),
   psd:   c => parsePsd(c.head),
   psb:   c => parsePsd(c.head),
-  dwg:   c => parseDwg(c.head),
-  dwt:   c => parseDwg(c.head),
   blend: c => parseBlender(c.head, c.file),
-  fbx:   c => parseFbx(c.head),
-  glb:   c => parseGlb(c.head),
-  stl:   c => parseStl(c.head),
   swf:   c => parseSwf(c.head),
   imc:   c => parseImc(c.head),
   adi:   c => parseAdi(c.head),
@@ -4384,11 +3437,6 @@ const PARSERS: Record<string, ParseFn> = {
   dll:   c => parseExe(c),
   rne:   c => parseExe(c),   // Cyberpunk ships steam_api64.dll renamed to .rne
   scr:   c => parseExe(c),   // Windows screensaver - a renamed PE executable
-  ttf:   c => parseFont(c.file),
-  otf:   c => parseFont(c.file),
-  ttc:   c => parseFont(c.file),
-  woff:  c => parseFont(c.file),
-  woff2: c => parseFont(c.file),
   glif:  c => parseGlif(c.file),
   flp:   c => parseFlp(c.file),
   rar:   c => parseRar(c.head),
@@ -4406,33 +3454,18 @@ const PARSERS: Record<string, ParseFn> = {
   'sqlite3-shm': c => parseSqliteShm(c.head),
   'db-shm':      c => parseSqliteShm(c.head),
   'db3-shm':     c => parseSqliteShm(c.head),
-  xcf:   c => parseXcf(c.head),
   torrent: c => parseTorrent(c.file),
-  als:   c => parseGzipXmlProject(c.file, c.ext),
-  alp:   c => parseGzipXmlProject(c.file, c.ext),
   prproj: c => parseGzipXmlProject(c.file, c.ext),
   prel:  c => parseGzipXmlProject(c.file, c.ext),
-  aep:   c => parseAep(c.file),
-  aet:   c => parseAep(c.file),
   veg:   c => parseVeg(c.file),
   vf:    c => parseVeg(c.file),
   drp:   c => parseDrp(c.file, c.ext),
   drt:   c => parseDrp(c.file, c.ext),
   wfp:   c => parseFilmora(c.file),
   json:  c => parseCapcut(c.file),
-  gcode: c => parseGcode(c.file),
-  gco:   c => parseGcode(c.file),
-  nc:    c => parseGcode(c.file),
-  ngc:   c => parseGcode(c.file),
-  tap:   c => parseGcode(c.file),
-  cnc:   c => parseGcode(c.file),
   log:   c => parseLogOrigin(c.file),
   msi:   c => parseMsi(c.head),
   apk:   c => parseApk(c.file),
-  crt:   c => parseCert(c.file),
-  cer:   c => parseCert(c.file),
-  pem:   c => parseCert(c.file),
-  der:   c => parseCert(c.file),
   aepx:  c => parseAepx(c.file),
   part:  c => parsePart(c.file, c.head),
   crdownload: c => parsePart(c.file, c.head),
@@ -4441,8 +3474,7 @@ const PARSERS: Record<string, ParseFn> = {
   thd:   c => parseTrueHd(c.head),
   mlp:   c => parseTrueHd(c.head),
   cdp:   c => parseCdp(c.file, c.head),
-  rtf:   c => parseRtf(c.file),
-  bepis: c => parseBepis(c.file, c.head),
+  bepis: c => parseBepis(c.file),
   ctg:   c => parseCtg(c.file),
   lnk:   c => parseLnk(c.file),
   url:   c => parseUrlShortcut(c.file),
@@ -4504,7 +3536,7 @@ export async function renderProprietary(file: File, container: HTMLElement, extO
   tbl.appendChild(row('Size', fmtBytes(file.size)));
 
   // Read header bytes for magic-based parsing (more for PE/EXE to walk import tables)
-  const headSize = (ext === 'exe' || ext === 'dll' || ext === 'msi' || ext === 'scr') ? Math.min(file.size, 65536) : 4096;
+  const headSize = ['exe', 'dll', 'rne', 'scr', 'msi'].includes(ext) ? 65536 : 4096;
   const head = new Uint8Array(await file.slice(0, headSize).arrayBuffer());
   let extra = null;
 
@@ -4520,11 +3552,13 @@ export async function renderProprietary(file: File, container: HTMLElement, extO
   // using the same return shape as the built-in parsers (plain key/value pairs,
   // plus optional `_`-prefixed payloads handled below).
   if (!extra && !fn && fmt.chunk) {
-    try {
-      const mod = await import('../parsers/parsers-' + fmt.chunk + '.js');
-      const lazyFn = mod.PARSERS && mod.PARSERS[ext];
-      if (lazyFn) extra = await lazyFn({ head, file, ext });
-    } catch (e) { /* chunk unavailable - fall through to generic handling */ }
+    let mod: { PARSERS: Record<string, ParseFn> } | null = null;
+    try { mod = await import('../parsers/parsers-' + fmt.chunk + '.js'); }
+    catch (_) {
+      tbl.appendChild(row('Note', 'The detailed reader for this format could not be loaded, so only the basics are shown.'));
+    }
+    const lazyFn = mod && mod.PARSERS[ext];
+    if (lazyFn) extra = await safe(lazyFn)({ head, file, ext });
   }
 
   // ISO: primary volume descriptor at sector 16 (32768 bytes)
@@ -4537,10 +3571,6 @@ export async function renderProprietary(file: File, container: HTMLElement, extO
   if (!extra && (head[0] === 0xD0 && head[1] === 0xCF)) {
     extra = parseOle(head);
   }
-
-  // Text-based CAD exchange
-  if (!extra && (ext === 'step' || ext === 'stp')) extra = await parseTextCad(file, 'STEP');
-  if (!extra && (ext === 'iges' || ext === 'igs')) extra = await parseTextCad(file, 'IGES');
 
   // ZIP-based document formats
   if (!extra && fmt.zip) extra = await parseZipMeta(file, ext);
@@ -4570,7 +3600,7 @@ export async function renderProprietary(file: File, container: HTMLElement, extO
     const help = extra._help || null;
     for (const [k, v] of Object.entries(extra)) {
       if (k === '_fileList') { extraFileList = v; continue; }
-      if (k.startsWith('_')) continue;   // internal payloads (e.g. _font, _readableText)
+      if (k.startsWith('_')) continue;   // internal payloads (e.g. _sections, _readableText)
       if (v !== undefined) tbl.appendChild(help && help[k] ? rowHelp(k, String(v), help[k]) : row(k, String(v)));
     }
   }
@@ -4602,40 +3632,34 @@ export async function renderProprietary(file: File, container: HTMLElement, extO
     card.appendChild(extra._previewNode);
   }
 
-  // Font preview (TTF/OTF/WOFF/WOFF2/TTC) - render sample text live with the font.
-  if (ext === 'ttf' || ext === 'otf' || ext === 'woff' || ext === 'woff2' || ext === 'ttc') {
-    await renderFontPreview(file, card, extra && extra._font);
-  }
+  const addSection = (title: string, node: Node, open?: boolean) => {
+    card.appendChild(el('details', open ? { style: 'margin-top:14px;', open: '' } : { style: 'margin-top:14px;' },
+      [el('summary', {}, title), node]));
+  };
 
-  // Torrent file list (rendered as its own block beneath the readout)
+  // Archive / torrent file list (rendered as its own block beneath the readout)
   if (extraFileList && extraFileList.length) {
-    const det = el('details', { style: 'margin-top: 14px;' });
-    det.appendChild(el('summary', {}, 'Contents (' + extraFileList.length + ' entries)'));
-    const pre = el('pre', { class: 'anr-code', style: 'max-height:400px; overflow:auto; font-size:12px;' });
-    pre.textContent = extraFileList.join('\n');
-    det.appendChild(pre);
-    card.appendChild(det);
+    addSection('Contents (' + extraFileList.length + ' entries)', preBlock(extraFileList.join('\n')));
   }
 
-  // Readable text block (e.g. RTF stripped of control words)
+  // Readable text block (e.g. decoded .vdf or save data)
   if (extra && extra._readableText) {
-    const det = el('details', { style: 'margin-top: 14px;', open: '' });
-    det.appendChild(el('summary', {}, 'Readable text'));
-    const pre = el('pre', { class: 'anr-ocr-text', style: 'max-height:400px; overflow:auto; white-space:pre-wrap;' });
-    pre.textContent = extra._readableText;
-    det.appendChild(pre);
-    card.appendChild(det);
+    addSection('Readable text', el('pre', { class: 'anr-ocr-text', style: 'max-height:400px; overflow:auto; white-space:pre-wrap;' }, extra._readableText), true);
   }
 
   // Text / code preview for web files (and XML, which is plain text under the hood)
   if (fmt.parse === 'text' || fmt.parse === 'html' || fmt.parse === 'xml') {
     try {
-      const fullText = await file.text();
+      // Text past the browser's string limit (about 512 MB) rejects or comes back
+      // empty; the first lines are still worth showing.
+      let fullText = await file.text().catch(() => '');
+      const whole = !!fullText || !file.size;
+      if (!whole) fullText = await readText(file);
       const lines = fullText.split('\n');
-      tbl.appendChild(row('Lines', lines.length.toLocaleString()));
+      tbl.appendChild(row('Lines', whole ? lines.length.toLocaleString() : 'Not counted, the file is too large to read as one text'));
 
       // HTML: sandboxed rendered preview.
-      if (fmt.parse === 'html') {
+      if (fmt.parse === 'html' && whole) {
         const previewDet = el('details', { style: 'margin-top: 14px;', open: '' });
         previewDet.appendChild(el('summary', {}, 'Rendered preview'));
 
@@ -4734,35 +3758,34 @@ export async function renderProprietary(file: File, container: HTMLElement, extO
         overlay.addEventListener('click', (ev) => { if (ev.target === overlay) close(); });
         document.addEventListener('keydown', onKey);
       });
-      summary.appendChild(openBtn);
+      if (whole) summary.appendChild(openBtn);
       det.appendChild(summary);
       const pre = el('pre', { class: 'anr-code', style: 'max-height:400px; overflow:auto; font-size:12px;' });
       pre.textContent = lines.slice(0, 200).join('\n');
       det.appendChild(pre);
       card.appendChild(det);
-    } catch (_) {}
+
+      // A Lottie animation saved as plain .json: offer to play it.
+      if (ext === 'json' && whole && file.size <= DECOMP_ENTRY_MAX && fullText.includes('"layers"')) {
+        try {
+          const { lottieOffer } = await import('./lottie.js');
+          const offer = lottieOffer(JSON.parse(fullText), file, container);
+          if (offer) card.appendChild(offer);
+        } catch (_) { /* not valid JSON */ }
+      }
+    } catch (_) {
+      tbl.appendChild(row('Preview', 'The text of this file could not be read.'));
+    }
   }
 
-  // XMP raw XML preview
-  if (xmpData && xmpData.raw) {
-    const det = el('details', { style: 'margin-top: 14px;' });
-    det.appendChild(el('summary', {}, 'Raw XMP'));
-    const pre = el('pre', { class: 'anr-code', style: 'max-height:400px; overflow:auto; font-size:12px;' });
-    pre.textContent = xmpData.raw;
-    det.appendChild(pre);
-    card.appendChild(det);
-  }
+  if (xmpData && xmpData.raw) addSection('Raw XMP', preBlock(xmpData.raw));
 
   // Optional extra collapsible sections supplied by a parser as `_sections`:
   // an array of { title, node, open? } - used for file lists, hex blocks,
   // per-track tables, decoded sub-structures, etc.
   if (extra && Array.isArray(extra._sections)) {
     for (const sec of extra._sections) {
-      if (!sec || !(sec.node instanceof Node)) continue;
-      const det = el('details', sec.open ? { style: 'margin-top:14px;', open: '' } : { style: 'margin-top:14px;' });
-      det.appendChild(el('summary', {}, sec.title || 'Details'));
-      det.appendChild(sec.node);
-      card.appendChild(det);
+      if (sec && sec.node instanceof Node) addSection(sec.title || 'Details', sec.node, sec.open);
     }
   }
 

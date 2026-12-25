@@ -10,15 +10,13 @@
    script-y) scheme are neutralised. */
 import { el, row, rowHelp, fileExt, errorCard, escHtml as esc } from '../core/util.js';
 import { paginateFlow, openDocLightbox } from './paged.js';
-function escAttr(s) {
-    return esc(s).replace(/"/g, '&quot;');
-}
 // Neutralise dangerous URL schemes. Allows http(s), mailto, tel, relative,
 // anchor, and data:image; anything else (javascript:, vbscript:, …) → '#'.
+// Takes already-escaped text (see inlineMd), so it is safe in an attribute as is.
 function safeUrl(raw) {
     const url = (raw || '').trim();
     if (/^(https?:|mailto:|tel:|#|\/|\.|[^:]*$)/i.test(url) || /^data:image\//i.test(url)) {
-        return escAttr(url);
+        return url;
     }
     return '#';
 }
@@ -234,7 +232,9 @@ function mdToHtml(md) {
             continue;
         }
         // Fenced code block
-        const fence = line.match(/^(\s*)(```+|~~~+)\s*([\w+#.-]*)\s*$/);
+        // The language is the first word after the fence ("js title=…", "{r, echo=F}").
+        // Backticks later on the line make it inline code, not a fence.
+        const fence = line.match(/^(\s*)(```+(?=[^`]*$)|~~~+)[\s{.]*([\w+#.-]*)/);
         if (fence) {
             const ch = fence[2][0];
             const len = fence[2].length;
@@ -248,7 +248,7 @@ function mdToHtml(md) {
             }
             i++; // consume closing fence (if present)
             html += '<div class="anr-md-codewrap">' +
-                (lang ? '<span class="anr-md-codelang">' + escAttr(lang) + '</span>' : '') +
+                (lang ? '<span class="anr-md-codelang">' + esc(lang) + '</span>' : '') +
                 '<pre class="anr-md-code"><code>' + esc(buf.join('\n')) + '</code></pre></div>';
             continue;
         }
@@ -326,24 +326,15 @@ function mdToHtml(md) {
             i = next;
             continue;
         }
-        // Paragraph: gather consecutive lines until a blank line or a new block.
+        // Paragraph: gather consecutive lines until a blank line or a new block. The
+        // first line always belongs to it: no branch above took it, whatever
+        // isBlockStart() makes of it ("***Bold*** text", "--- foo").
         const para = [];
-        while (i < lines.length && !/^\s*$/.test(lines[i]) && !isBlockStart(lines[i])) {
-            // Stop if the *next* line is a setext underline for this run.
-            if (para.length && i + 1 <= lines.length &&
-                (/^\s{0,3}=+\s*$/.test(lines[i])))
-                break;
+        do {
             para.push(lines[i]);
             i++;
-            if (i < lines.length && (/^\s{0,3}=+\s*$/.test(lines[i]) || (/^\s{0,3}-+\s*$/.test(lines[i]) && para.length)))
-                break;
-        }
-        if (para.length) {
-            html += '<p class="anr-md-p">' + inlineMd(esc(para.join('\n'))) + '</p>';
-        }
-        else {
-            i++;
-        }
+        } while (i < lines.length && !/^\s*$/.test(lines[i]) && !isBlockStart(lines[i]) && !/^\s{0,3}(=+|-+)\s*$/.test(lines[i]));
+        html += '<p class="anr-md-p">' + inlineMd(esc(para.join('\n'))) + '</p>';
     }
     return html;
 }

@@ -64,8 +64,8 @@ MOCK_STATS = {
         {'ext': 'zip', 'supported': True, 'count': 410},
         {'ext': 'sldprt', 'supported': True, 'count': 300},
         {'ext': 'dwg', 'supported': True, 'count': 240},
-        {'ext': 'xyz', 'supported': False, 'count': 130},
-        {'ext': 'qwerty', 'supported': False, 'count': 70},
+        # The Worker pools every unsupported type into this one row.
+        {'ext': '(unsupported)', 'supported': False, 'count': 200},
     ],
     # ts = unix seconds; wave + cause ('.ext' asteroid, or 'nuke') drive the new
     # meta line on /stats. Last two rows are deliberately legacy (no wave/cause/ts)

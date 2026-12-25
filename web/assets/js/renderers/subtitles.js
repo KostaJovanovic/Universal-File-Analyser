@@ -3,7 +3,8 @@
    Pure text parsing, no dependencies. The .sub extension is overloaded - it
    carries text (MicroDVD frame-based or SubViewer time-based) as well as the
    binary VobSub bitmap format, so we sniff which one a .sub actually is. */
-import { el, row, rowHelp, h3help, errorCard, fmtBytes } from '../core/util.js';
+import { el, row, rowHelp, h3help, errorCard, fileExt, fmtBytes } from '../core/util.js';
+import { decodeCsvBytes } from './csv.js';
 function fmtTime(sec) {
     if (sec == null || !isFinite(sec))
         return '-';
@@ -16,11 +17,8 @@ function fmtTime(sec) {
 // Parse "HH:MM:SS,mmm" / "HH:MM:SS.mmm" / "MM:SS.mmm" / "H:MM:SS.cc" -> seconds.
 function parseTime(t) {
     t = t.trim().replace(',', '.');
-    const parts = t.split(':');
-    if (!parts.length)
-        return null;
     let s = 0;
-    for (const p of parts)
+    for (const p of t.split(':'))
         s = s * 60 + parseFloat(p);
     return isFinite(s) ? s : null;
 }
@@ -110,13 +108,11 @@ function parseAss(text) {
 function assColor(v) {
     if (!v)
         return null;
-    const m = /&H([0-9A-Fa-f]{1,8})/.exec(String(v)) || /^\s*(\d+)\s*$/.exec(String(v));
-    if (!m)
+    const h = /&H([0-9A-Fa-f]{1,8})/.exec(String(v)), d = h ? null : /^\s*(-?\d+)\s*$/.exec(String(v));
+    if (!h && !d)
         return null;
-    let hex = m[1];
-    if (/^\d+$/.test(hex) && !/[a-f]/i.test(hex) && hex.length < 6)
-        hex = Number(hex).toString(16);
-    hex = hex.padStart(8, '0').slice(-8);
+    // >>> 0: SSA writes a colour with the top bit set as a negative number.
+    const hex = (h ? h[1] : (Number(d[1]) >>> 0).toString(16)).padStart(8, '0');
     const a = parseInt(hex.slice(0, 2), 16), b = parseInt(hex.slice(2, 4), 16);
     const g = parseInt(hex.slice(4, 6), 16), r = parseInt(hex.slice(6, 8), 16);
     return `rgba(${r}, ${g}, ${b}, ${(1 - a / 255).toFixed(3)})`;
@@ -262,8 +258,6 @@ function parseAssRuns(raw, base) {
         segs.push({ text: part, br: false, ...state, k: pendingK });
         pendingK = null;
     }
-    // `\K` is the same tag as `\kf` but the regex above lower-cases it, so both
-    // land on 'kf' already - nothing to do here beyond noting why.
     return { segs, layout };
 }
 // Build the DOM for one line's runs. Karaoke spans are tagged so the transport can
@@ -543,16 +537,18 @@ function parseSubViewer(text) {
 export async function renderSubtitles(file, resultsEl) {
     resultsEl.hidden = false;
     resultsEl.innerHTML = '';
-    let text = '';
+    let text = '', encoding = '';
     try {
-        text = await file.text();
+        const d = decodeCsvBytes(new Uint8Array(await file.arrayBuffer()));
+        text = d.text.replace(/^\uFEFF/, '');
+        encoding = d.encoding;
     }
     catch (e) {
         resultsEl.appendChild(errorCard('Could not read this subtitle file.'));
         return;
     }
-    const ext = (file.name.split('.').pop() || '').toLowerCase();
-    let format, cues = [], styles = 0, fps = null, styleDefs = null;
+    const ext = fileExt(file.name);
+    let format, cues = [], styles = 0, fps = null, fpsDeclared = false, styleDefs = null;
     let assInfo = {}, assLegacy = false;
     if (ext === 'sub') {
         // .sub is overloaded: text (MicroDVD frame-based / SubViewer time-based) or
@@ -563,6 +559,7 @@ export async function renderSubtitles(file, resultsEl) {
             const r = parseMicroDvd(text);
             cues = r.cues;
             fps = r.fps;
+            fpsDeclared = r.declared;
         }
         else if (/\[SUBTITLE\]/i.test(text) || /^\d{1,2}:\d{2}:\d{2}[.,]\d{1,3},/m.test(text)) {
             format = 'SubViewer';
@@ -616,9 +613,11 @@ export async function renderSubtitles(file, resultsEl) {
     tbl.appendChild(row('File', file.name));
     tbl.appendChild(row('Size', fmtBytes(file.size)));
     tbl.appendChild(row('Format', format));
+    if (encoding !== 'UTF-8')
+        tbl.appendChild(row('Encoding', encoding));
     tbl.appendChild(row('Cues', String(cues.length)));
     if (fps != null)
-        tbl.appendChild(rowHelp('Frame rate', fps.toFixed(3).replace(/\.?0+$/, '') + ' fps', 'MicroDVD subtitles are timed by frame number rather than by the clock, so a frame rate (frames per second) is needed to turn those into real times. Assumed to be 23.976 fps unless the file states its own.'));
+        tbl.appendChild(rowHelp('Frame rate', (fpsDeclared ? '' : 'assumed ') + fps.toFixed(3).replace(/\.?0+$/, '') + ' fps', 'MicroDVD subtitles are timed by frame number rather than by the clock, so a frame rate (frames per second) is needed to turn those into real times. Assumed to be 23.976 fps unless the file states its own.'));
     if (styles)
         tbl.appendChild(row('Styles', String(styles)));
     if (cues.length) {
@@ -648,7 +647,7 @@ export async function renderSubtitles(file, resultsEl) {
             const colTd = el('td', {});
             colTd.appendChild(swatch);
             colTd.appendChild(document.createTextNode(s.primarycolour || '-'));
-            const bi = [/-?1/.test(String(s.bold || '')) ? 'B' : '', /-?1/.test(String(s.italic || '')) ? 'I' : ''].filter(Boolean).join('/') || '-';
+            const bi = [flag(s.bold) ? 'B' : '', flag(s.italic) ? 'I' : ''].filter(Boolean).join('/') || '-';
             t.appendChild(el('tr', {}, [el('td', {}, s.name || '-'), el('td', {}, s.fontname || '-'), el('td', {}, s.fontsize || '-'), colTd, el('td', {}, bi)]));
         }
         card.appendChild(t);

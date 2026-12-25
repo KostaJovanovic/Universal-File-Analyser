@@ -7,29 +7,11 @@
    for a decoded preview. Return null to fall back to the generic identification
    card. Dependency-free: only the shared toolkit + zip reader. */
 import { fmtBytes, preBlock, readSlice, readText, loadScript } from '../core/util.js';
-import { Reader, ascii, cleanAscii, findBytes, matchMagic, startsWithAscii, latin1, gunzip, inflate, hexBytes, hexU32 } from '../core/binutil.js';
+import { Reader, ascii, cleanAscii, findBytes, matchMagic, startsWithAscii, latin1, utf8, gunzip, inflate, hexBytes, hexU32 } from '../core/binutil.js';
 import { openZip } from '../renderers/zip.js';
 import { decodeBcn, bcnSurfaceBytes } from '../lib/bcn.js';
 import { canvasFromRGBA } from './parser-util.js';
 import { SCAN_SMALL, SCAN_MED, DECOMP_OUTPUT_MAX } from '../core/limits.js';
-// ---------- small helpers ----------
-// CRC32 (IEEE) over a Uint8Array.
-let CRC_TABLE = null;
-function crc32(bytes, start = 0, end = bytes.length) {
-    if (!CRC_TABLE) {
-        CRC_TABLE = new Uint32Array(256);
-        for (let n = 0; n < 256; n++) {
-            let c = n;
-            for (let k = 0; k < 8; k++)
-                c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-            CRC_TABLE[n] = c >>> 0;
-        }
-    }
-    let c = 0xFFFFFFFF;
-    for (let i = start; i < end; i++)
-        c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
-    return (c ^ 0xFFFFFFFF) >>> 0;
-}
 const hex8 = (n) => hexU32(n, true);
 // ---------- iNES / NES 2.0 ----------
 const NES_MIRROR = ['Horizontal', 'Vertical'];
@@ -87,7 +69,7 @@ const GB_MBC = {
     0xFC: 'Pocket Camera', 0xFD: 'Bandai TAMA5', 0xFE: 'HuC3', 0xFF: 'HuC1+RAM+Battery'
 };
 const GB_RAM = { 0: 'None', 1: '2 KB', 2: '8 KB', 3: '32 KB (4 banks)', 4: '128 KB (16 banks)', 5: '64 KB (8 banks)' };
-function parseGb(head, ext) {
+function parseGb(head) {
     if (head.length < 0x150)
         return null;
     // Validate Nintendo logo start (0xCE 0xED 0x66 0x66) at 0x104 - cheap sanity check.
@@ -131,7 +113,6 @@ function parseGba(head) {
     // Fixed value 0x96 at 0xB2 is the strongest GBA signature.
     if (head[0xB2] !== 0x96)
         return null;
-    // First instruction is a branch (B) - opcode byte 0x03 at offset 3.
     const out = { 'Format': 'Game Boy Advance ROM' };
     out['Title'] = cleanAscii(head, 0xA0, 12) || '(none)';
     out['Game code'] = cleanAscii(head, 0xAC, 4) || '-';
@@ -177,11 +158,12 @@ async function parseSnes(file) {
     // Detect 512-byte copier (SMC) header.
     const hasCopier = (size % 1024) === 512;
     const off = hasCopier ? 512 : 0;
-    // Header lives at 0x7FC0 (LoROM) or 0xFFC0 (HiROM), relative to ROM start.
+    // Header lives at 0x7FB0 (LoROM) or 0xFFB0 (HiROM), relative to ROM start; the
+    // title is 0x10 bytes in.
     const buf = await readSlice(file, off, 0x10000);
     if (buf.length < 0x8000)
         return null;
-    const candidates = [['LoROM', 0x7FC0], ['HiROM', 0xFFC0]];
+    const candidates = [['LoROM', 0x7FB0], ['HiROM', 0xFFB0]];
     let best = null, bestScore = -1, bestMap = '';
     for (const [map, base] of candidates) {
         if (base + 0x30 > buf.length)
@@ -279,8 +261,6 @@ function parseN64(head) {
     const b = n64ToBig(head.subarray(0, 0x40), order);
     const out = { 'Format': 'Nintendo 64 ROM' };
     out['Byte order'] = order === 'z64' ? 'Big-endian (.z64, native)' : order === 'v64' ? 'Byteswapped (.v64)' : 'Little-endian (.n64)';
-    const r = new Reader(b);
-    r.seek(0x0C); // clock rate at 0x04, PC at 0x08, release at 0x0C
     out['Internal title'] = cleanAscii(b, 0x20, 20) || '(none)';
     out['Game serial'] = cleanAscii(b, 0x3B, 3) || '-';
     out['Region'] = N64_REGION[b[0x3E]] || ('0x' + b[0x3E].toString(16));
@@ -319,26 +299,22 @@ async function parseIps(file) {
     const buf = await readSlice(file, 0, SCAN_MED);
     if (!startsWithAscii(buf, 'PATCH'))
         return null;
-    let i = 5, records = 0, rle = 0, changed = 0, maxOff = 0, ok = true;
+    let i = 5, records = 0, rle = 0, changed = 0, maxOff = 0, ok = false;
     while (i + 3 <= buf.length) {
         if (buf[i] === 0x45 && buf[i + 1] === 0x4F && buf[i + 2] === 0x46) {
-            i += 3;
+            ok = true;
             break;
         } // "EOF"
         const off = (buf[i] << 16) | (buf[i + 1] << 8) | buf[i + 2];
         i += 3;
-        if (i + 2 > buf.length) {
-            ok = false;
+        if (i + 2 > buf.length)
             break;
-        }
         const len = (buf[i] << 8) | buf[i + 1];
         i += 2;
         records++;
         if (len === 0) { // RLE record: 2-byte run length + 1 byte value
-            if (i + 3 > buf.length) {
-                ok = false;
+            if (i + 3 > buf.length)
                 break;
-            }
             const run = (buf[i] << 8) | buf[i + 1];
             i += 3;
             rle++;
@@ -453,7 +429,7 @@ async function parsePpf(file) {
     const buf = await readSlice(file, 0, 1024);
     if (!startsWithAscii(buf, 'PPF'))
         return null;
-    const ver = buf[3] === 0x33 ? 3 : buf[3] === 0x32 ? 2 : buf[3] === 0x30 ? 1 : 0;
+    const ver = buf[3] === 0x33 ? 3 : buf[3] === 0x32 ? 2 : buf[3] === 0x31 ? 1 : 0;
     const out = { 'Format': 'PPF ROM/CD patch (v' + (ver || '?') + ')' };
     out['Encoding method'] = buf[5];
     out['Description'] = cleanAscii(buf, 6, 50) || '-';
@@ -521,10 +497,10 @@ function walkNbt(b) {
                 break;
             }
             case 4: {
-                const v = r.u64();
+                const v = BigInt.asIntN(64, r.u64());
                 record(name, v.toString());
                 break;
-            }
+            } // signed
             case 5: {
                 const v = r.f32();
                 record(name, v);
@@ -743,78 +719,14 @@ async function parseMcZip(file, ext) {
         }
         catch (_) { /* ignore */ }
     }
-    if (zip.has('levelname.txt')) {
+    const lvl = zip.has('levelname.txt') ? 'levelname.txt' : zip.names().find((n) => /levelname\.txt$/i.test(n));
+    if (lvl) {
         try {
-            out['Level name'] = (await zip.text('levelname.txt')).trim().slice(0, 120);
+            out['Level name'] = (await zip.text(lvl)).trim().slice(0, 120);
         }
         catch (_) { }
     }
-    else {
-        const lvl = zip.entries.find((e) => /levelname\.txt$/i.test(e.name));
-        if (lvl) {
-            try {
-                out['Level name'] = (await zip.text(lvl.name)).trim().slice(0, 120);
-            }
-            catch (_) { }
-        }
-    }
     out._sections = [{ title: 'Files (' + zip.entries.length + ', sample)', node: preBlock(zip.names().slice(0, 300).join('\n')) }];
-    return out;
-}
-// ---------- Aseprite ----------
-const ASE_DEPTH = { 8: 'Indexed (8bpp)', 16: 'Grayscale (16bpp)', 32: 'RGBA (32bpp)' };
-async function parseAseprite(file) {
-    const head = await readSlice(file, 0, 128);
-    const r = new Reader(head, true);
-    const fileSize = r.u32();
-    const magic = r.u16();
-    if (magic !== 0xA5E0)
-        return null;
-    const frames = r.u16();
-    const w = r.u16();
-    const h = r.u16();
-    const depth = r.u16();
-    r.skip(4 + 2); // flags + speed (deprecated)
-    const out = { 'Format': 'Aseprite sprite' };
-    out['Canvas'] = w + ' x ' + h;
-    out['Color depth'] = ASE_DEPTH[depth] || (depth + 'bpp');
-    out['Frames'] = frames;
-    out['Declared size'] = fmtBytes(fileSize);
-    // Count layers by scanning frame 1 chunks (type 0x2004 = new layer chunk).
-    try {
-        const scanLen = Math.min(file.size, 1 << 20);
-        const buf = await readSlice(file, 0, scanLen);
-        const rr = new Reader(buf, true);
-        rr.seek(128); // frame 1 header at 0x80
-        rr.u32(); // frame bytes
-        const fmagic = rr.u16();
-        if (fmagic === 0xF1FA) {
-            const oldChunks = rr.u16();
-            rr.u16(); // duration
-            rr.skip(2);
-            const newChunks = rr.u32();
-            const nChunks = newChunks || oldChunks;
-            let layers = 0, tags = 0, palettes = 0;
-            for (let c = 0; c < nChunks && rr.pos + 6 <= buf.length; c++) {
-                const start = rr.pos;
-                const csize = rr.u32();
-                const ctype = rr.u16();
-                if (ctype === 0x2004)
-                    layers++;
-                else if (ctype === 0x2018)
-                    tags++;
-                else if (ctype === 0x2019 || ctype === 0x0004 || ctype === 0x0011)
-                    palettes++;
-                if (csize < 6)
-                    break;
-                rr.seek(start + csize);
-            }
-            out['Layers'] = layers;
-            if (tags)
-                out['Tag chunks'] = tags;
-        }
-    }
-    catch (_) { /* best effort */ }
     return out;
 }
 // ---------- Godot PCK ----------
@@ -836,13 +748,9 @@ async function parseGodotPck(file) {
         const buf = await readSlice(file, 0, 200);
         const rr = new Reader(buf, true);
         rr.seek(20); // past magic + pack format + major/minor/patch
-        if (fmtVer >= 2) {
-            const flags = rr.u32();
-            const fileBase = rr.u64();
-            rr.skip(16 * 4);
-        }
-        else
-            rr.skip(16 * 4);
+        if (fmtVer >= 2)
+            rr.skip(4 + 8); // flags, file base
+        rr.skip(16 * 4);
         const fileCount = rr.u32();
         if (fileCount > 0 && fileCount < 1_000_000)
             out['Files'] = fileCount;
@@ -896,20 +804,18 @@ async function parseBsp(file) {
     const id = ascii(head, 0, 4);
     const r = new Reader(head, true);
     const out = { 'Format': 'Compiled map (BSP)' };
-    let lumpBase = 8, lumpCount = 64, entLumpIdx = 0;
+    let lumpBase = 8;
     if (id === 'VBSP') { // Valve Source
         r.seek(4);
         const version = r.i32();
         out['Engine'] = 'Valve Source (VBSP)';
         out['Map version'] = version;
-        lumpBase = 8;
     }
     else if (id === 'IBSP') { // id Tech 2/3: magic, then version (38 Quake II, 46/47 Quake III)
         r.seek(4);
         const version = r.i32();
         out['Engine'] = version === 38 ? 'Quake II (IBSP)' : version === 46 || version === 47 ? 'Quake III (IBSP)' : 'id Tech (IBSP)';
         out['BSP version'] = version;
-        lumpBase = 8;
     }
     else {
         // GoldSrc/Quake: first int is BSP version (29/30)
@@ -955,13 +861,8 @@ async function parseVpk(file) {
     const version = r.u32();
     const treeSize = r.u32();
     const out = { 'Format': 'Valve Pak (.vpk)', 'Version': version, 'Directory tree size': fmtBytes(treeSize) };
-    if (version === 2) {
-        const fileDataSize = r.u32();
-        const archiveMD5 = r.u32();
-        const otherMD5 = r.u32();
-        const sigSize = r.u32();
-        out['File data section'] = fmtBytes(fileDataSize);
-    }
+    if (version === 2)
+        out['File data section'] = fmtBytes(r.u32());
     out['Note'] = 'Multi-part Valve archive (_dir.vpk indexes _NNN.vpk parts)';
     return out;
 }
@@ -989,22 +890,6 @@ function vtfSurfaceBytes(w, h, fmt) {
         return w * h * raw[0];
     return -1; // unknown: cannot walk the mip chain
 }
-// Decode an uncompressed VTF surface using its channel-order descriptor.
-function decodeVtfRaw(b, off, w, h, fmt) {
-    const [bpp, ri, gi, bi, ai] = VTF_RAW[fmt];
-    const px = w * h;
-    if (off + px * bpp > b.length)
-        return null;
-    const dst = new Uint8ClampedArray(px * 4);
-    for (let i = 0; i < px; i++) {
-        const s = off + i * bpp, d = i * 4;
-        dst[d] = b[s + ri];
-        dst[d + 1] = b[s + gi];
-        dst[d + 2] = b[s + bi];
-        dst[d + 3] = ai < 0 ? 255 : b[s + ai];
-    }
-    return dst;
-}
 async function parseVtf(file) {
     const head = await readSlice(file, 0, 64);
     if (!(head[0] === 0x56 && head[1] === 0x54 && head[2] === 0x46 && head[3] === 0x00))
@@ -1016,9 +901,7 @@ async function parseVtf(file) {
     const width = r.u16(), height = r.u16();
     const flags = r.u32();
     const frames = r.u16();
-    const firstFrame = r.u16();
-    r.skip(4 + 12 + 4); // padding + reflectivity + padding
-    const bumpScale = r.f32();
+    r.skip(2 + 4 + 12 + 4 + 4); // first frame, padding, reflectivity, padding, bump scale
     const hiResFmt = r.i32();
     // Straight after the high-res format: the mip count, then the low-res
     // (thumbnail) surface's own format and dimensions, which have to be skipped
@@ -1062,7 +945,7 @@ async function parseVtf(file) {
             const need = vtfSurfaceBytes(width, height, hiResFmt);
             const b = await readSlice(file, 0, Math.min(file.size, off + need));
             const bc = VTF_BC[hiResFmt];
-            const rgba = bc ? decodeBcn(b, off, width, height, bc) : decodeVtfRaw(b, off, width, height, hiResFmt);
+            const rgba = bc ? decodeBcn(b, off, width, height, bc) : decodeRawSurface(b, off, width, height, VTF_RAW[hiResFmt]);
             if (rgba) {
                 const preview = canvasFromRGBA(rgba, width, height);
                 if (preview)
@@ -1101,7 +984,7 @@ async function parseVmt(file) {
 // ---------- KTX / KTX2 ----------
 const KTX1 = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x31, 0x31, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A];
 const KTX2 = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A];
-const VK_FORMATS = { 0: 'UNDEFINED', 23: 'R8G8B8_UNORM', 37: 'R8G8B8A8_UNORM', 43: 'R8G8B8A8_SRGB', 131: 'BC1_RGB_UNORM', 137: 'BC3_UNORM', 145: 'BC7_UNORM', 147: 'BC7_SRGB', 157: 'ETC2_R8G8B8_UNORM', 184: 'ASTC_4x4_UNORM' };
+const VK_FORMATS = { 0: 'UNDEFINED', 23: 'R8G8B8_UNORM', 37: 'R8G8B8A8_UNORM', 43: 'R8G8B8A8_SRGB', 131: 'BC1_RGB_UNORM', 137: 'BC3_UNORM', 145: 'BC7_UNORM', 146: 'BC7_SRGB', 147: 'ETC2_R8G8B8_UNORM', 157: 'ASTC_4x4_UNORM', 184: 'ASTC_12x12_SRGB' };
 const KTX_SUPERCOMP = { 0: 'None', 1: 'BasisLZ', 2: 'Zstandard', 3: 'ZLIB' };
 // Vulkan formats (KTX2) the preview can decode: block-compressed ones go through
 // lib/bcn.js, the rest are plain interleaved bytes. BC6H (143/144) and BC7
@@ -1130,18 +1013,19 @@ const GL_RAW = {
     0x93A1: [4, 2, 1, 0, 3], // GL_BGRA8_EXT
 };
 // Decode an uncompressed surface from a [bpp, r, g, b, a] channel descriptor.
-function decodeRawSurface(b, off, w, h, desc) {
+// `stride` is the byte length of one row when rows are padded.
+function decodeRawSurface(b, off, w, h, desc, stride = w * desc[0]) {
     const [bpp, ri, gi, bi, ai] = desc;
-    const px = w * h;
-    if (px <= 0 || off + px * bpp > b.length)
+    if (w * h <= 0 || off + stride * h > b.length)
         return null;
-    const dst = new Uint8ClampedArray(px * 4);
-    for (let i = 0; i < px; i++) {
-        const s = off + i * bpp, d = i * 4;
-        dst[d] = b[s + ri];
-        dst[d + 1] = b[s + gi];
-        dst[d + 2] = b[s + bi];
-        dst[d + 3] = ai < 0 ? 255 : b[s + ai];
+    const dst = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0, d = 0; y < h; y++) {
+        for (let x = 0, s = off + y * stride; x < w; x++, s += bpp, d += 4) {
+            dst[d] = b[s + ri];
+            dst[d + 1] = b[s + gi];
+            dst[d + 2] = b[s + bi];
+            dst[d + 3] = ai < 0 ? 255 : b[s + ai];
+        }
     }
     return dst;
 }
@@ -1179,7 +1063,7 @@ async function parseKtx(file) {
         const r = new Reader(head, true);
         r.seek(12);
         const vkFormat = r.u32();
-        const typeSize = r.u32();
+        r.skip(4); // type size
         const w = r.u32(), h = r.u32(), d = r.u32();
         const layers = r.u32(), faces = r.u32(), levels = r.u32();
         const sc = r.u32();
@@ -1240,9 +1124,7 @@ async function parseKtx(file) {
         const endianness = r.u32();
         const little = endianness === 0x04030201;
         r.le(little);
-        const glType = r.u32();
-        r.u32();
-        r.u32();
+        r.skip(12); // glType, glTypeSize, glFormat
         const glInternalFormat = r.u32();
         r.u32();
         const w = r.u32(), h = r.u32(), d = r.u32();
@@ -1279,7 +1161,8 @@ async function parseKtx(file) {
                 if (!imageSize || px + imageSize > file.size)
                     throw new Error('level 0 out of range');
                 const payload = await readSlice(file, px, imageSize);
-                const rgba = bc ? decodeBcn(payload, 0, w, h, bc) : decodeRawSurface(payload, 0, w, h, raw);
+                // KTX1 pads every uncompressed row to 4 bytes.
+                const rgba = bc ? decodeBcn(payload, 0, w, h, bc) : decodeRawSurface(payload, 0, w, h, raw, (w * raw[0] + 3) & ~3);
                 const preview = rgba && canvasFromRGBA(rgba, w, h);
                 if (preview)
                     out._previewNode = preview;
@@ -1296,26 +1179,14 @@ async function parseKtx(file) {
     }
     return null;
 }
-// ---------- Tiled XML (.tmx / .tsx) ----------
-async function parseTiledXml(file, ext) {
+// ---------- Tiled XML (.tmx) ----------
+async function parseTiledXml(file) {
     const text = await readText(file, 1 << 20);
-    if (!/<(map|tileset)\b/.test(text))
+    if (!/<map\b/.test(text))
         return null;
     const doc = new DOMParser().parseFromString(text, 'application/xml');
     if (doc.querySelector('parsererror'))
         return null;
-    if (ext === 'tsx') {
-        const ts = doc.querySelector('tileset');
-        if (!ts)
-            return null;
-        return {
-            'Format': 'Tiled tileset (.tsx)',
-            'Name': ts.getAttribute('name') || '-',
-            'Tile size': (ts.getAttribute('tilewidth') || '?') + ' x ' + (ts.getAttribute('tileheight') || '?'),
-            'Tile count': ts.getAttribute('tilecount') || '-',
-            'Columns': ts.getAttribute('columns') || '-',
-        };
-    }
     const map = doc.querySelector('map');
     if (!map)
         return null;
@@ -1460,8 +1331,6 @@ async function idOnly(file, ext) {
     out['Note'] = notes[ext] || 'Identification only.';
     return out;
 }
-// ---------- dispatch ----------
-import { safe as wrap } from './parser-util.js';
 // The Sims / Maxis DBPF package (.package): Sims 2/3/4, SimCity 4, Spore all use
 // the Database Packed File container. The fixed little-endian header gives the
 // resource (index entry) count and index location without decoding contents.
@@ -1499,32 +1368,14 @@ async function parsePackage(file) {
 // signature string, a big-endian format version, then two NUL-terminated
 // version strings (Unity generation + full engine version).
 async function parseUnity(file) {
-    const head = await readSlice(file, 0, 256);
-    const sig = cleanAscii(head, 0, 16).split('\0')[0];
+    const r = new Reader(await readSlice(file, 0, 256), false); // big-endian
+    const sig = r.cstr();
     if (sig !== 'UnityFS' && sig !== 'UnityRaw' && sig !== 'UnityWeb' && sig !== 'UnityArchive')
         return null;
-    // Signature is NUL-terminated; walk past it.
-    let p = 0;
-    while (p < head.length && head[p] !== 0)
-        p++;
-    p++; // skip the NUL
-    const r = new Reader(head, false); // big-endian
-    r.seek(p);
     const formatVer = r.u32();
     // Two NUL-terminated strings follow: Unity generation and engine version.
-    function cstr() {
-        let s = '';
-        while (r.pos < head.length) {
-            const c = r.u8();
-            if (c === 0)
-                break;
-            if (c >= 32 && c < 127)
-                s += String.fromCharCode(c);
-        }
-        return s;
-    }
-    const genVer = cstr();
-    const engineVer = cstr();
+    const genVer = r.cstr();
+    const engineVer = r.cstr();
     const out = {
         'Format': 'Unity asset bundle (' + sig + ')',
         'Bundle version': formatVer,
@@ -1542,9 +1393,9 @@ async function parseUnity(file) {
 }
 // ---------- CHD (MAME compressed disc/hard-disk image) ----------
 const CHD_COMPRESSORS = {
-    0x6e6f6e65: 'none', 0x7a6c6962: 'zlib', 0x7a73746d: 'libzstd', 0x6c7a6d61: 'lzma',
+    0x6e6f6e65: 'none', 0x7a6c6962: 'zlib', 0x7a737464: 'zstd', 0x6c7a6d61: 'lzma',
     0x666c6163: 'FLAC', 0x68756666: 'Huffman', 0x61766875: 'A/V Huffman',
-    0x63646c7a: 'CD LZMA', 0x63647a6c: 'CD zlib', 0x6364666c: 'CD FLAC',
+    0x63646c7a: 'CD LZMA', 0x63647a6c: 'CD zlib', 0x6364666c: 'CD FLAC', 0x63647a73: 'CD zstd',
 };
 async function parseChd(file) {
     const head = await readSlice(file, 0, 124);
@@ -1585,9 +1436,7 @@ async function parseCiso(file) {
     if (magic !== 'CISO' && magic !== 'ZISO')
         return null;
     const r = new Reader(head, true);
-    r.seek(4);
-    r.le(true);
-    const headerSize = r.u32();
+    r.seek(8); // past the magic and header size
     const totalBytes = r.u64num();
     const blockSize = r.u32();
     const version = r.u8();
@@ -1629,10 +1478,9 @@ async function parseFsb(file) {
         return null;
     const r = new Reader(base ? await readSlice(file, base, 64) : head, true);
     r.seek(4);
-    r.le(true);
     const version = r.u32();
     const numSamples = r.u32();
-    const sampleHeaderSize = r.u32();
+    r.skip(4); // sample header size
     const nameTableSize = r.u32();
     const dataSize = r.u32();
     const mode = r.u32();
@@ -1647,13 +1495,12 @@ async function parseFsb(file) {
     return out;
 }
 // ---------- Wwise sound bank (.bnk) / audio (.wem) ----------
-async function parseWwise(file, ext) {
+async function parseWwise(file) {
     const head = await readSlice(file, 0, 64);
     const id = ascii(head, 0, 4);
     if (id === 'BKHD') {
         const r = new Reader(head, true);
         r.seek(4);
-        r.le(true);
         const sectionLen = r.u32();
         const bankVersion = r.u32();
         const bankId = r.u32();
@@ -1810,7 +1657,6 @@ async function parseUnreal(file, ext) {
             return null;
         const r = new Reader(head, true);
         r.seek(16);
-        r.le(true);
         const version = r.u8();
         return {
             'Format': 'Unreal IO Store TOC (.utoc)',
@@ -1858,7 +1704,6 @@ async function parseMcRegion(file, ext) {
     // Read first populated chunk's compression byte for a format hint.
     let compression = '-';
     try {
-        const r = new Reader(head, true);
         for (let i = 0; i < 1024; i++) {
             const off = (head[i * 4] << 16) | (head[i * 4 + 1] << 8) | head[i * 4 + 2];
             if (off >= 2) {
@@ -1885,11 +1730,10 @@ async function parse3dsx(file) {
         return null;
     const r = new Reader(head, true);
     r.seek(4);
-    r.le(true);
     const headerSize = r.u16();
-    const relocHeaderSize = r.u16();
+    r.skip(2); // relocation header size
     const formatVer = r.u32();
-    const flags = r.u32();
+    r.skip(4); // flags
     const codeSegSize = r.u32();
     const rodataSegSize = r.u32();
     const dataSegSize = r.u32();
@@ -1929,7 +1773,6 @@ async function parseAtari(file, ext) {
             return null;
         const r = new Reader(head, true);
         r.seek(4);
-        r.le(true);
         const bank0 = r.u16();
         const bank1 = r.u16();
         const version = r.u16();
@@ -1979,7 +1822,6 @@ async function parseSega8(file, ext) {
     }
     const r = new Reader(buf, true);
     r.seek(10);
-    r.le(true);
     const checksum = r.u16();
     // BCD product code (2.5 bytes) + version nibble at 0x0E-0x0F.
     const regByte = buf[15];
@@ -2037,17 +1879,12 @@ async function parseW3Map(file) {
         return null;
     // After "HM3W" + 4 reserved bytes, a NUL-terminated map name follows at 0x08.
     const buf = await readSlice(file, 0, 256);
-    let name = '';
-    for (let i = 8; i < buf.length; i++) {
-        const c = buf[i];
-        if (c === 0)
-            break;
-        if (c >= 32 && c < 127)
-            name += String.fromCharCode(c);
-    }
+    let end = 8;
+    while (end < buf.length && buf[end] !== 0)
+        end++;
+    const name = utf8(buf.subarray(8, end)).trim();
     const r = new Reader(buf, true);
-    r.seek(8 + name.length + 1);
-    r.le(true);
+    r.seek(end + 1);
     let flags = 0, maxPlayers = 0;
     try {
         flags = r.u32();
@@ -2081,7 +1918,6 @@ async function parseRpyc(file) {
     const buf = await readSlice(file, 0, 256);
     const r = new Reader(buf, true);
     r.seek(10);
-    r.le(true);
     const slots = [];
     try {
         for (let i = 0; i < 16; i++) {
@@ -2160,31 +1996,29 @@ async function parsePyxel(file) {
 // ---------- TIC-80 cartridge (.tic) ----------
 const TIC_CHUNKS = {
     1: 'tiles', 2: 'sprites', 3: 'cover (deprecated)', 4: 'map', 5: 'code', 6: 'flags',
-    9: 'samples (SFX)', 10: 'waveforms', 12: 'palette', 14: 'music patterns',
-    15: 'music tracks', 17: 'code (zip)', 18: 'default', 19: 'screen', 20: 'binary',
+    9: 'samples (SFX)', 10: 'waveforms', 12: 'palette', 14: 'music tracks',
+    15: 'music patterns', 16: 'code (zip)', 17: 'default', 18: 'screen', 19: 'binary', 20: 'language',
 };
 async function parseTic(file) {
     // A .tic cart is a flat list of chunks: 1 byte (bank<<5 | type), 16-bit size,
     // 1 reserved byte, then payload.
-    const buf = await readSlice(file, 0, Math.min(file.size, 1 << 16));
+    const buf = await readSlice(file, 0, 1 << 20); // eight 64 KB code banks and the rest fit
     if (buf.length < 4)
         return null;
     const r = new Reader(buf, true);
-    r.le(true);
     const chunks = {};
     let count = 0;
     while (r.pos + 4 <= buf.length && count < 256) {
         const tag = r.u8();
         const type = tag & 0x1F;
-        const size = r.u16();
+        // Size 0 is legal: the default chunk is empty, and a full 64 KB code or
+        // binary bank wraps to 0.
+        const size = r.u16() || (type === 5 || type === 19 ? 0x10000 : 0);
         r.skip(1); // reserved
-        if (type === 0 && size === 0)
+        if (type === 0)
             break;
-        if (!TIC_CHUNKS[type] && type !== 0) { /* unknown but keep walking */ }
         chunks[type] = (chunks[type] || 0) + 1;
         count++;
-        if (size === 0)
-            break;
         r.skip(size);
     }
     if (!count)
@@ -2217,10 +2051,9 @@ async function parseBasis(file) {
     if (!(head[0] === 0x73 && head[1] === 0x42))
         return null;
     const r = new Reader(head, true);
-    r.seek(2);
-    r.le(true);
+    r.seek(4); // past the signature and version
     const headerSize = r.u16();
-    const headerCrc = r.u16();
+    r.skip(2); // header CRC
     const dataSize = r.u32();
     return {
         'Format': 'Basis Universal texture (.basis)',
@@ -2263,11 +2096,7 @@ async function parseEmuSave(file, ext) {
     const head = await readSlice(file, 0, Math.min(file.size, 256));
     // FCEUX .fm2 movies are plain text key/value lines.
     if (ext === 'fm2') {
-        const text = latin1(head);
-        if (!/^version\s+\d/m.test(text) && !/\bemuVersion\b/.test(text)) {
-            // Still likely an fm2 - read more thoroughly.
-        }
-        const full = await readText(file, 1 << 16);
+        const full = await readText(file, SCAN_MED);
         const get = (k) => (full.match(new RegExp('^' + k + '\\s+(.+)$', 'm')) || [])[1];
         const out = { 'Format': 'FCEUX movie (.fm2)' };
         if (get('version'))
@@ -2282,7 +2111,7 @@ async function parseEmuSave(file, ext) {
             out['ROM checksum'] = get('romChecksum').trim();
         const frames = (full.match(/^\|/gm) || []).length;
         if (frames)
-            out['Input frames'] = frames;
+            out['Input frames'] = frames + (file.size > SCAN_MED ? ' (first ' + fmtBytes(SCAN_MED) + ')' : '');
         return out;
     }
     // DeSmuME .dsm movies are also text with a header block.
@@ -2317,9 +2146,8 @@ async function parseEmuSave(file, ext) {
             return null;
         const r = new Reader(head, true);
         r.seek(4);
-        r.le(true);
         const version = r.u32();
-        const uid = r.u32();
+        r.skip(4); // movie id
         const frameCount = r.u32();
         const rerecords = r.u32();
         const out = {
@@ -2328,7 +2156,7 @@ async function parseEmuSave(file, ext) {
             'Frame count': frameCount,
             'Rerecords': rerecords,
         };
-        out['ROM title'] = cleanAscii(head, 0x40, 12) || '-';
+        out['ROM title'] = cleanAscii(head, 0x24, 12) || '-';
         return out;
     }
     // .srm / .state - generic battery save / save state.
@@ -2346,8 +2174,7 @@ async function parseEmuSave(file, ext) {
 //   magic "RDAR"(4) version(u32) indexPosition(u64) indexSize(u32)
 //   debugPosition(u64) debugSize(u32) fileSize(u64).
 // We read the header fields and, when the index table fits, its declared file
-// count (index header: u32 unknown, u32 fileTableOffset, u32 fileTableSize,
-// u32 crc, u32 fileEntryCount).
+// and segment counts.
 async function parseRedArchive(file) {
     const head = await readSlice(file, 0, 40);
     if (ascii(head, 0, 4) !== 'RDAR')
@@ -2415,13 +2242,11 @@ async function parseAddcontKeystone(file) {
         'Note': 'A small opaque token the launcher writes to register installed expansion / add-on content. Holds no asset data.',
     };
 }
-// Content-gated by magic from app.js (these extensions are too generic to route
+// Content-gated by magic in core/file-sniff.ts (these extensions are too generic to route
 // by name): an Oodle-compressed REDengine blob (oodle_dictionary.bin) and the
 // engine's compiled shader cache (shaderPS5.cache etc.).
 async function parseOodleDict(file) {
     const head = await readSlice(file, 0, 16);
-    const r = new Reader(head, true);
-    r.seek(4);
     return {
         'Format': 'Oodle-compressed data (REDengine)',
         'Engine': 'REDengine 4 - Cyberpunk 2077',
@@ -2565,7 +2390,7 @@ async function parseUsym(file) {
 }
 // global-metadata.dat: the IL2CPP metadata blob (all type, method, string and
 // field definitions). Magic 0xFAB11BAF, then a u32 version. Content-gated by
-// app.js (the .dat extension is generic).
+// core/file-sniff.ts (the .dat extension is generic).
 const IL2CPP_UNITY = { 24: '2019', 27: '2020-2021', 29: '2021.3', 31: '2022.3+ / 2023' };
 async function parseIl2cppMeta(file) {
     const head = await readSlice(file, 0, 8);
@@ -2582,7 +2407,7 @@ async function parseIl2cppMeta(file) {
     return out;
 }
 // Addressables content catalog (catalog.bin): a BinaryStorageBuffer. Magic
-// 0x0DE38942, then a u32 version. Content-gated by app.js (.bin is generic).
+// 0x0DE38942, then a u32 version. Content-gated by core/file-sniff.ts (.bin is generic).
 async function parseAddrCatalog(file) {
     const head = await readSlice(file, 0, 8);
     if (!(head[0] === 0x42 && head[1] === 0x89 && head[2] === 0xE3 && head[3] === 0x0D))
@@ -2688,158 +2513,156 @@ async function parseMarathon(file, ext) {
 }
 export const PARSERS = {
     // Marathon / Aleph One (lowercase keys: extFromName lowercases .sceA -> scea)
-    scen: wrap((c) => parseMarathon(c.file, c.ext)),
-    scea: wrap((c) => parseMarathon(c.file, c.ext)),
-    appl: wrap((c) => parseMarathon(c.file, c.ext)),
-    phys: wrap((c) => parseMarathon(c.file, c.ext)),
-    phya: wrap((c) => parseMarathon(c.file, c.ext)),
-    shps: wrap((c) => parseMarathon(c.file, c.ext)),
-    shpa: wrap((c) => parseMarathon(c.file, c.ext)),
-    sndz: wrap((c) => parseMarathon(c.file, c.ext)),
-    snda: wrap((c) => parseMarathon(c.file, c.ext)),
-    fila: wrap((c) => parseMarathon(c.file, c.ext)),
-    imga: wrap((c) => parseMarathon(c.file, c.ext)),
+    scen: (c) => parseMarathon(c.file, c.ext),
+    scea: (c) => parseMarathon(c.file, c.ext),
+    appl: (c) => parseMarathon(c.file, c.ext),
+    phys: (c) => parseMarathon(c.file, c.ext),
+    phya: (c) => parseMarathon(c.file, c.ext),
+    shps: (c) => parseMarathon(c.file, c.ext),
+    shpa: (c) => parseMarathon(c.file, c.ext),
+    sndz: (c) => parseMarathon(c.file, c.ext),
+    snda: (c) => parseMarathon(c.file, c.ext),
+    fila: (c) => parseMarathon(c.file, c.ext),
+    imga: (c) => parseMarathon(c.file, c.ext),
     // Unity / IL2CPP
-    usym: wrap((c) => parseUsym(c.file)),
-    il2cppmeta: wrap((c) => parseIl2cppMeta(c.file)),
-    addrcatalog: wrap((c) => parseAddrCatalog(c.file)),
-    pd_: wrap((c) => parseBsjb(c.file, c.ext)),
-    hfthumb: wrap((c) => parseHfThumb(c.file)),
+    usym: (c) => parseUsym(c.file),
+    il2cppmeta: (c) => parseIl2cppMeta(c.file),
+    addrcatalog: (c) => parseAddrCatalog(c.file),
+    pd_: (c) => parseBsjb(c.file, c.ext),
+    hfthumb: (c) => parseHfThumb(c.file),
     // Source 2 (Valve: Deadlock / CS2 / Dota 2)
-    gi: wrap((c) => parseSource2(c.file, c.ext)),
-    kv3: wrap((c) => parseSource2(c.file, c.ext)),
-    vcfg: wrap((c) => parseSource2(c.file, c.ext)),
-    vqlayout: wrap((c) => parseSource2(c.file, c.ext)),
-    vsc: wrap((c) => parseSource2(c.file, c.ext)),
-    qss: wrap((c) => parseSource2(c.file, c.ext)),
-    signatures: wrap((c) => parseSource2(c.file, c.ext)),
-    vsnd_template: wrap((c) => parseSource2(c.file, c.ext)),
-    vnm_template: wrap((c) => parseSource2(c.file, c.ext)),
-    mks_template: wrap((c) => parseSource2(c.file, c.ext)),
-    valveres: wrap((c) => parseSource2(c.file, c.ext)),
+    gi: (c) => parseSource2(c.file, c.ext),
+    kv3: (c) => parseSource2(c.file, c.ext),
+    vcfg: (c) => parseSource2(c.file, c.ext),
+    vqlayout: (c) => parseSource2(c.file, c.ext),
+    vsc: (c) => parseSource2(c.file, c.ext),
+    qss: (c) => parseSource2(c.file, c.ext),
+    signatures: (c) => parseSource2(c.file, c.ext),
+    vsnd_template: (c) => parseSource2(c.file, c.ext),
+    vnm_template: (c) => parseSource2(c.file, c.ext),
+    mks_template: (c) => parseSource2(c.file, c.ext),
+    valveres: (c) => parseSource2(c.file, c.ext),
     // REDengine 4 (Cyberpunk 2077 / The Witcher)
-    archive: wrap((c) => parseRedArchive(c.file)),
-    redscripts: wrap((c) => parseRedScripts(c.file)),
-    addcont_keystone: wrap((c) => parseAddcontKeystone(c.file)),
-    oodledict: wrap((c) => parseOodleDict(c.file)),
-    redshadercache: wrap((c) => parseRedShaderCache(c.file)),
-    innouninstall: wrap((c) => parseInnoUninstall(c.file)),
+    archive: (c) => parseRedArchive(c.file),
+    redscripts: (c) => parseRedScripts(c.file),
+    addcont_keystone: (c) => parseAddcontKeystone(c.file),
+    oodledict: (c) => parseOodleDict(c.file),
+    redshadercache: (c) => parseRedShaderCache(c.file),
+    innouninstall: (c) => parseInnoUninstall(c.file),
     // ROM headers
-    nes: wrap((c) => parseNes(c.head)),
-    gb: wrap((c) => parseGb(c.head, c.ext)),
-    gbc: wrap((c) => parseGb(c.head, c.ext)),
-    gba: wrap((c) => parseGba(c.head)),
-    sfc: wrap((c) => parseSnes(c.file)),
-    smc: wrap((c) => parseSnes(c.file)),
-    nds: wrap((c) => parseNds(c.head)),
-    dsi: wrap((c) => parseNds(c.head)),
-    z64: wrap((c) => parseN64(c.head)),
-    n64: wrap((c) => parseN64(c.head)),
-    v64: wrap((c) => parseN64(c.head)),
-    gen: wrap((c) => parseGenesis(c.file)),
-    smd: wrap((c) => parseGenesis(c.file)),
+    nes: (c) => parseNes(c.head),
+    gb: (c) => parseGb(c.head),
+    gbc: (c) => parseGb(c.head),
+    gba: (c) => parseGba(c.head),
+    sfc: (c) => parseSnes(c.file),
+    smc: (c) => parseSnes(c.file),
+    nds: (c) => parseNds(c.head),
+    dsi: (c) => parseNds(c.head),
+    z64: (c) => parseN64(c.head),
+    n64: (c) => parseN64(c.head),
+    v64: (c) => parseN64(c.head),
+    gen: (c) => parseGenesis(c.file),
+    smd: (c) => parseGenesis(c.file),
     // Patches
-    ips: wrap((c) => parseIps(c.file)),
-    bps: wrap((c) => parseBps(c.file)),
-    ups: wrap((c) => parseUps(c.file)),
-    ppf: wrap((c) => parsePpf(c.file)),
+    ips: (c) => parseIps(c.file),
+    bps: (c) => parseBps(c.file),
+    ups: (c) => parseUps(c.file),
+    ppf: (c) => parsePpf(c.file),
     // Game data / engines
-    wad: wrap((c) => parseWad(c.file)),
-    nbt: wrap((c) => parseNbt(c.file, c.ext)),
-    schematic: wrap((c) => parseNbt(c.file, c.ext)),
-    schem: wrap((c) => parseNbt(c.file, c.ext)),
-    litematic: wrap((c) => parseNbt(c.file, c.ext)),
-    mcworld: wrap((c) => parseMcZip(c.file, c.ext)),
-    mcpack: wrap((c) => parseMcZip(c.file, c.ext)),
-    mcaddon: wrap((c) => parseMcZip(c.file, c.ext)),
-    ase: wrap((c) => parseAseprite(c.file)),
-    aseprite: wrap((c) => parseAseprite(c.file)),
-    pck: wrap((c) => parseGodotPck(c.file)),
-    pak: wrap((c) => parsePak(c.file)),
-    pk3: wrap((c) => parsePk3(c.file, c.ext)),
-    pk4: wrap((c) => parsePk3(c.file, c.ext)),
+    wad: (c) => parseWad(c.file),
+    nbt: (c) => parseNbt(c.file, c.ext),
+    schematic: (c) => parseNbt(c.file, c.ext),
+    schem: (c) => parseNbt(c.file, c.ext),
+    litematic: (c) => parseNbt(c.file, c.ext),
+    mcworld: (c) => parseMcZip(c.file, c.ext),
+    mcpack: (c) => parseMcZip(c.file, c.ext),
+    mcaddon: (c) => parseMcZip(c.file, c.ext),
+    pck: (c) => parseGodotPck(c.file),
+    pak: (c) => parsePak(c.file),
+    pk3: (c) => parsePk3(c.file, c.ext),
+    pk4: (c) => parsePk3(c.file, c.ext),
     // Source / Valve
-    bsp: wrap((c) => parseBsp(c.file)),
-    vpk: wrap((c) => parseVpk(c.file)),
-    vtf: wrap((c) => parseVtf(c.file)),
-    vmt: wrap((c) => parseVmt(c.file)),
+    bsp: (c) => parseBsp(c.file),
+    vpk: (c) => parseVpk(c.file),
+    vtf: (c) => parseVtf(c.file),
+    vmt: (c) => parseVmt(c.file),
     // GPU textures
-    ktx: wrap((c) => parseKtx(c.file)),
-    ktx2: wrap((c) => parseKtx(c.file)),
+    ktx: (c) => parseKtx(c.file),
+    ktx2: (c) => parseKtx(c.file),
     // Tiled
-    tmx: wrap((c) => parseTiledXml(c.file, c.ext)),
-    tmj: wrap((c) => parseTiledJson(c.file, c.ext)),
-    tsj: wrap((c) => parseTiledJson(c.file, c.ext)),
+    tmx: (c) => parseTiledXml(c.file),
+    tmj: (c) => parseTiledJson(c.file, c.ext),
+    tsj: (c) => parseTiledJson(c.file, c.ext),
     // LÖVE / fantasy console
-    love: wrap((c) => parseLove(c.file)),
-    p8: wrap((c) => parseP8(c.file)),
-    tic: wrap((c) => parseTic(c.file)),
-    package: wrap((c) => parsePackage(c.file)),
+    love: (c) => parseLove(c.file),
+    p8: (c) => parseP8(c.file),
+    tic: (c) => parseTic(c.file),
+    package: (c) => parsePackage(c.file),
     // Unity / Unreal engine assets
-    assets: wrap((c) => parseUnity(c.file)),
-    bundle: wrap((c) => parseUnity(c.file)),
-    resource: wrap((c) => parseUnity(c.file)),
-    utoc: wrap((c) => parseUnreal(c.file, c.ext)),
-    ucas: wrap((c) => parseUnreal(c.file, c.ext)),
-    uexp: wrap((c) => parseUnreal(c.file, c.ext)),
-    umd: wrap((c) => parseUnreal(c.file, c.ext)),
+    assets: (c) => parseUnity(c.file),
+    bundle: (c) => parseUnity(c.file),
+    resource: (c) => parseUnity(c.file),
+    utoc: (c) => parseUnreal(c.file, c.ext),
+    ucas: (c) => parseUnreal(c.file, c.ext),
+    uexp: (c) => parseUnreal(c.file, c.ext),
+    umd: (c) => parseUnreal(c.file, c.ext),
     // Compressed disc images
-    cso: wrap((c) => parseCiso(c.file)),
-    chd: wrap((c) => parseChd(c.file)),
+    cso: (c) => parseCiso(c.file),
+    chd: (c) => parseChd(c.file),
     // Sound banks (FMOD / Wwise)
-    fsb: wrap((c) => parseFsb(c.file)),
-    bank: wrap((c) => parseFsb(c.file)),
-    bnk: wrap((c) => parseWwise(c.file, c.ext)),
-    wem: wrap((c) => parseWwise(c.file, c.ext)),
+    fsb: (c) => parseFsb(c.file),
+    bank: (c) => parseFsb(c.file),
+    bnk: (c) => parseWwise(c.file),
+    wem: (c) => parseWwise(c.file),
     // Spine animation
-    spine: wrap((c) => parseSpine(c.file, c.ext)),
-    skel: wrap((c) => parseSpine(c.file, c.ext)),
-    atlas: wrap((c) => parseSpine(c.file, c.ext)),
+    spine: (c) => parseSpine(c.file, c.ext),
+    skel: (c) => parseSpine(c.file, c.ext),
+    atlas: (c) => parseSpine(c.file, c.ext),
     // GameMaker
-    yyp: wrap((c) => parseGameMaker(c.file, c.ext)),
-    yy: wrap((c) => parseGameMaker(c.file, c.ext)),
-    gmx: wrap((c) => parseGameMaker(c.file, c.ext)),
+    yyp: (c) => parseGameMaker(c.file, c.ext),
+    yy: (c) => parseGameMaker(c.file, c.ext),
+    gmx: (c) => parseGameMaker(c.file, c.ext),
     // Minecraft region + Bedrock template bundle
-    mca: wrap((c) => parseMcRegion(c.file, c.ext)),
-    mcr: wrap((c) => parseMcRegion(c.file, c.ext)),
-    mctemplate: wrap((c) => parseMcZip(c.file, c.ext)),
+    mca: (c) => parseMcRegion(c.file, c.ext),
+    mcr: (c) => parseMcRegion(c.file, c.ext),
+    mctemplate: (c) => parseMcZip(c.file, c.ext),
     // Console ROMs (more)
-    '3dsx': wrap((c) => parse3dsx(c.file)),
-    a78: wrap((c) => parseAtari(c.file, c.ext)),
-    lnx: wrap((c) => parseAtari(c.file, c.ext)),
-    a26: wrap((c) => parseAtari(c.file, c.ext)),
-    j64: wrap((c) => parseAtari(c.file, c.ext)),
-    sms: wrap((c) => parseSega8(c.file, c.ext)),
-    gg: wrap((c) => parseSega8(c.file, c.ext)),
-    ws: wrap((c) => parseWonderSwan(c.file, c.ext)),
-    wsc: wrap((c) => parseWonderSwan(c.file, c.ext)),
-    pce: wrap((c) => parsePce(c.file)),
+    '3dsx': (c) => parse3dsx(c.file),
+    a78: (c) => parseAtari(c.file, c.ext),
+    lnx: (c) => parseAtari(c.file, c.ext),
+    a26: (c) => parseAtari(c.file, c.ext),
+    j64: (c) => parseAtari(c.file, c.ext),
+    sms: (c) => parseSega8(c.file, c.ext),
+    gg: (c) => parseSega8(c.file, c.ext),
+    ws: (c) => parseWonderSwan(c.file, c.ext),
+    wsc: (c) => parseWonderSwan(c.file, c.ext),
+    pce: (c) => parsePce(c.file),
     // Maps / scripts / data
-    w3x: wrap((c) => parseW3Map(c.file)),
-    w3m: wrap((c) => parseW3Map(c.file)),
-    rpyc: wrap((c) => parseRpyc(c.file)),
-    rvdata2: wrap((c) => parseRubyMarshal(c.file, c.ext)),
-    rxdata: wrap((c) => parseRubyMarshal(c.file, c.ext)),
-    pyxel: wrap((c) => parsePyxel(c.file)),
-    ldtk: wrap((c) => parseLdtk(c.file)),
+    w3x: (c) => parseW3Map(c.file),
+    w3m: (c) => parseW3Map(c.file),
+    rpyc: (c) => parseRpyc(c.file),
+    rvdata2: (c) => parseRubyMarshal(c.file, c.ext),
+    rxdata: (c) => parseRubyMarshal(c.file, c.ext),
+    pyxel: (c) => parsePyxel(c.file),
+    ldtk: (c) => parseLdtk(c.file),
     // Patches / textures
-    xdelta: wrap((c) => parseXdelta(c.file)),
-    basis: wrap((c) => parseBasis(c.file)),
+    xdelta: (c) => parseXdelta(c.file),
+    basis: (c) => parseBasis(c.file),
     // Emulator saves / movies
-    srm: wrap((c) => parseEmuSave(c.file, c.ext)),
-    state: wrap((c) => parseEmuSave(c.file, c.ext)),
-    dsv: wrap((c) => parseEmuSave(c.file, c.ext)),
-    dsm: wrap((c) => parseEmuSave(c.file, c.ext)),
-    vbm: wrap((c) => parseEmuSave(c.file, c.ext)),
-    fm2: wrap((c) => parseEmuSave(c.file, c.ext)),
+    srm: (c) => parseEmuSave(c.file, c.ext),
+    state: (c) => parseEmuSave(c.file, c.ext),
+    dsv: (c) => parseEmuSave(c.file, c.ext),
+    dsm: (c) => parseEmuSave(c.file, c.ext),
+    vbm: (c) => parseEmuSave(c.file, c.ext),
+    fm2: (c) => parseEmuSave(c.file, c.ext),
     // identification-only (rare + hard)
-    sc2replay: wrap((c) => idOnly(c.file, c.ext)),
-    mpq: wrap((c) => idOnly(c.file, c.ext)),
-    cia: wrap((c) => idOnly(c.file, c.ext)),
-    nsp: wrap((c) => idOnly(c.file, c.ext)),
-    xci: wrap((c) => idOnly(c.file, c.ext)),
-    rpa: wrap((c) => idOnly(c.file, c.ext)),
-    rgssad: wrap((c) => idOnly(c.file, c.ext)),
-    rgss3a: wrap((c) => idOnly(c.file, c.ext)),
+    sc2replay: (c) => idOnly(c.file, c.ext),
+    mpq: (c) => idOnly(c.file, c.ext),
+    cia: (c) => idOnly(c.file, c.ext),
+    nsp: (c) => idOnly(c.file, c.ext),
+    xci: (c) => idOnly(c.file, c.ext),
+    rpa: (c) => idOnly(c.file, c.ext),
+    rgssad: (c) => idOnly(c.file, c.ext),
+    rgss3a: (c) => idOnly(c.file, c.ext),
 };
 //# sourceMappingURL=parsers-gaming.js.map

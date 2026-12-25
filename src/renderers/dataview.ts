@@ -12,8 +12,8 @@
                                native code page) and shown in a monospace block.
    ============================================================================ */
 
-import { el, row, buildReadout, fmtBytes, rowHelp, integrityCard, errorCard } from '../core/util.js';
-import { HASH_FILE_MAX, DATAVIEW_CHILD_BATCH } from '../core/limits.js';
+import { el, row, buildReadout, fileExt, fmtBytes, rowHelp, integrityCard, errorCard } from '../core/util.js';
+import { DATAVIEW_CHILD_BATCH } from '../core/limits.js';
 import { cp437 } from '../core/binutil.js';
 
 // ---------- JSON value tree (objects/arrays collapsible) ----------
@@ -71,9 +71,10 @@ function jsonTree(value: any, key?: any) {
 function looseParse(text: string) {
   try { return JSON.parse(text); } catch (_) {}
   try {
+    // Both passes match whole strings first, so text inside quotes is never touched.
     const stripped = text
       .replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n\r]*|\/\*[\s\S]*?\*\//g, (m, str) => str || '')
-      .replace(/,(\s*[}\]])/g, '$1');
+      .replace(/("(?:[^"\\]|\\.)*")|,(\s*[}\]])/g, (m, str, close) => str || close);
     return JSON.parse(stripped);
   } catch (_) { return null; }
 }
@@ -166,7 +167,7 @@ export async function renderHar(file: File, container: HTMLElement) {
   reveal(Math.min(entries.length, BATCH));
   container.appendChild(card);
 
-  if (file.size <= HASH_FILE_MAX) container.appendChild(integrityCard(file));
+  container.appendChild(integrityCard(file));
 }
 
 // ---------- JSON supersets (JSON5 / JSONC / Hjson) ----------
@@ -174,7 +175,7 @@ const JSON_LABELS: Record<string, string> = { json5: 'JSON5', jsonc: 'JSON with 
 export async function renderJsonData(file: File, container: HTMLElement) {
   container.hidden = false;
   container.innerHTML = '';
-  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const ext = fileExt(file.name);
   try {
     const text = await file.text();
     const parsed = looseParse(text);
@@ -194,10 +195,8 @@ export async function renderJsonData(file: File, container: HTMLElement) {
       const treeCard = el('div', { class: 'anr-card' });
       treeCard.appendChild(el('h3', {}, 'Value tree'));
       const tree = el('div', { class: 'anr-json-tree' });
-      // A scalar at the root renders as a plain <div>, so only expand when the
-      // tree really did come back as a <details>.
-      const rootDetails = jsonTree(parsed);
-      if (rootDetails.tagName === 'DETAILS') (rootDetails as HTMLDetailsElement).open = true;
+      const rootDetails = jsonTree(parsed) as HTMLDetailsElement;
+      rootDetails.open = true;
       tree.appendChild(rootDetails);
       treeCard.appendChild(tree);
       container.appendChild(treeCard);
@@ -222,7 +221,7 @@ export async function renderJsonData(file: File, container: HTMLElement) {
     }
     container.appendChild(srcCard);
 
-    if (file.size <= HASH_FILE_MAX) container.appendChild(integrityCard(file));
+    container.appendChild(integrityCard(file));
   } catch (e) {
     container.innerHTML = '';
     container.appendChild(errorCard('Could not read file: ' + (e && e.message || 'unknown error')));
@@ -254,7 +253,7 @@ export async function renderNfo(file: File, container: HTMLElement) {
     art.appendChild(pre);
     container.appendChild(art);
 
-    if (file.size <= HASH_FILE_MAX) container.appendChild(integrityCard(file));
+    container.appendChild(integrityCard(file));
   } catch (e) {
     container.innerHTML = '';
     container.appendChild(errorCard('Could not read file: ' + (e && e.message || 'unknown error')));

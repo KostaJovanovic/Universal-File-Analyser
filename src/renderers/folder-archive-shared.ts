@@ -1,16 +1,60 @@
 /* Analyser - shared folder/archive helpers
-   Category classification, breakdown cards, and view toggle (treemap / tree)
-   used by both folder.js and archive.js. */
+   Category classification, breakdown cards, the contents cards (treemap + file
+   tree) and the EDA project views used by both folder.js and archive.js. */
 
-import { el, row, rowHelp, fmtBytes, buildFileTree, type ElChild, type TreeNode } from '../core/util.js';
+import { el, row, rowHelp, fmtBytes, buildFileTree, errorCard, inlineLoader, type ElChild, type TreeNode } from '../core/util.js';
 import { PHOTO_EXTS, AUDIO_EXTS, VIDEO_EXTS, DOC_EXTS, ARCHIVE_EXTS } from '../core/formats.js';
 import { renderTreemap, attachTreemapEvents } from './treemap.js';
 
+// True when a blob starts with a ZIP signature (local header or an empty
+// archive's EOCD) - the only thing renderArchive can read.
+export async function isZipBlob(f: Blob) {
+  try {
+    const h = new Uint8Array(await f.slice(0, 4).arrayBuffer());
+    return h[0] === 0x50 && h[1] === 0x4B && ((h[2] === 0x03 && h[3] === 0x04) || (h[2] === 0x05 && h[3] === 0x06));
+  } catch (_) { return false; }
+}
+
+// ---------- EDA projects ----------
+// A folder or archive holding an Altium or KiCad project gets its documents
+// stitched into one combined cross-probing view.
+const EDA = {
+  Altium: {
+    any: /\.(prjpcb|prjpcbstructure|schdoc|schlib|pcbdoc|pcblib|epw|schdocpreview|pcbdocpreview)$/i,
+    doc: /\.(schdoc|schlib|pcbdoc|pcblib|prjpcb)$/i,
+  },
+  KiCad: {
+    any: /(\.kicad_(pcb|sch|sym|mod|pro|prl)$|\.wbk$|(^|[\\/])(fp-lib-table|sym-lib-table|fp-info-cache)$)/i,
+    doc: /\.kicad_(pcb|sch|pro)$/i,
+  },
+};
+
+// The items that make up a project of this kind, or null when there is none.
+export function edaProjectItems<T>(kind: keyof typeof EDA, items: T[], pathOf: (item: T) => string): T[] | null {
+  const list = items.filter((i) => EDA[kind].any.test(pathOf(i)));
+  return list.length >= 2 && list.some((i) => EDA[kind].doc.test(pathOf(i))) ? list : null;
+}
+
+// Build the project's card at the top of `resultsEl`. The viewer module (and its
+// CFBF reader) is loaded only here, when a project is actually present.
+export async function showEdaProject(kind: keyof typeof EDA, resultsEl: HTMLElement, files: { path: string; file: File }[] | Promise<{ path: string; file: File }[]>, label: string) {
+  const slot = el('div', { class: 'anr-card' }, inlineLoader('Building combined ' + kind + ' project view…'));
+  resultsEl.insertBefore(slot, resultsEl.firstChild);
+  try {
+    const build = kind === 'Altium'
+      ? (await import('./altium.js')).buildAltiumProjectCard
+      : (await import('./kicad.js')).buildKicadProjectCard;
+    slot.replaceWith(await build(await files, label));
+  } catch (e) {
+    slot.replaceWith(errorCard('Could not build the combined ' + kind + ' project view: ' + ((e && (e as Error).message) || 'unknown error')));
+  }
+}
+
 // ---------- category classification ----------
 
-export const CATEGORIES = ['photo', 'audio', 'video', 'document', 'archive', 'other'];
+const CATEGORIES = ['photo', 'audio', 'video', 'document', 'archive', 'other'];
 
-export const CATEGORY_COLORS: Record<string, { light: string; dark: string }> = {
+const CATEGORY_COLORS: Record<string, { light: string; dark: string }> = {
   photo:    { light: '#3b82f6', dark: '#60a5fa' },
   audio:    { light: '#f59e0b', dark: '#fbbf24' },
   video:    { light: '#8b5cf6', dark: '#a78bfa' },
@@ -19,7 +63,7 @@ export const CATEGORY_COLORS: Record<string, { light: string; dark: string }> = 
   other:    { light: '#6b7280', dark: '#9ca3af' },
 };
 
-export const CATEGORY_LABELS: Record<string, string> = {
+const CATEGORY_LABELS: Record<string, string> = {
   photo: 'Photo', audio: 'Audio', video: 'Video',
   document: 'Document', archive: 'Archive', other: 'Other',
 };
@@ -46,7 +90,7 @@ export function categoryColor(cat: string) {
 
 // ---------- normalize items ----------
 
-function extOf(name: string) {
+export function extOf(name: string) {
   const m = name.match(/\.([^./\\]+)$/);
   return m ? m[1].toLowerCase() : '';
 }
@@ -67,7 +111,7 @@ export function normalizeArchive(entries: any[]) {
 
 // ---------- breakdown ----------
 
-export function buildCategoryBreakdown(items: any[]) {
+function buildCategoryBreakdown(items: any[]) {
   const byCategory: any = {};
   // Prototype-free: an extension is attacker-chosen text (`a.__proto__`), and on
   // a plain object that key would hit Object.prototype instead of a bucket.
@@ -82,7 +126,7 @@ export function buildCategoryBreakdown(items: any[]) {
     byExt[ext].size += item.size;
   }
   const sorted = Object.entries(byExt).sort((a, b) => b[1].count - a[1].count);
-  return { byCategory, byExt, sorted };
+  return { byCategory, sorted };
 }
 
 const VISIBLE_EXT_COUNT = 5;
@@ -146,18 +190,14 @@ export function renderBreakdownCards(items: any[], resultsEl: HTMLElement, extra
 
     resultsEl.appendChild(extCard);
   }
-
-  return breakdown;
 }
 
-// ---------- view toggle (treemap / tree) ----------
+// ---------- contents cards (treemap + file tree) ----------
 
-export function renderViewToggle(container: HTMLElement, items: any[], treeObj: TreeNode, treeOpts: any, onFileClick: any, opts?: any) {
-  // The Contents cards land at the anchor slot (between Overview and File types)
-  // when renderBreakdownCards left one; otherwise they append to the end.
-  // When opts.treemapFirst is set (top-level archive/folder views), the treemap
-  // is instead hoisted to the very front of the container so the visual render
-  // leads the whole result; the file tree still lands in its slot.
+export function renderViewToggle(container: HTMLElement, items: any[], treeObj: TreeNode, treeOpts: any, onFileClick: any) {
+  // The treemap goes to the very front of the container so the visual render
+  // leads the whole result; the file tree lands at the anchor slot (between
+  // Overview and File types) when renderBreakdownCards left one, else at the end.
   const slot = container.querySelector('.anr-contents-slot');
   const place = (node: HTMLDivElement) => { if (slot && slot.parentNode === container) container.insertBefore(node, slot); else container.appendChild(node); };
 
@@ -291,11 +331,6 @@ export function renderViewToggle(container: HTMLElement, items: any[], treeObj: 
   }
 
   mount();
-  if (opts && opts.treemapFirst) {
-    container.insertBefore(card, container.firstChild);   // treemap leads the whole result
-    place(treeCard);                                      // file tree stays in its slot (between Overview and File types)
-  } else {
-    place(card);       // treemap first
-    place(treeCard);   // file tree under it
-  }
+  container.insertBefore(card, container.firstChild);
+  place(treeCard);
 }

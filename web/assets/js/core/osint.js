@@ -18,15 +18,16 @@ const FILE_TLDS = new Set([
     'woff', 'woff2', 'ttf', 'otf', 'eot', 'mp3', 'mp4', 'wav', 'avi', 'mov', 'webm',
     'zip', 'gz', 'tar', 'bz2', 'xz', 'rar', '7z', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
 ]);
+const MAX_FOUND = 300; // kept per bucket
+const MAX_SHOWN = 100; // listed per section
 // Extract indicators of compromise / interest from a block of text. Returns
 // { urls, ips, domains, emails }, each a deduped, capped array (insertion order).
-export function extractIndicators(text, opts = {}) {
-    const cap = opts.cap || 300;
+function extractIndicators(text) {
     const out = { urls: [], ips: [], domains: [], emails: [] };
     if (!text)
         return out;
     const seen = { urls: new Set(), ips: new Set(), domains: new Set(), emails: new Set() };
-    const add = (k, v) => { if (v && !seen[k].has(v) && out[k].length < cap) {
+    const add = (k, v) => { if (v && !seen[k].has(v) && out[k].length < MAX_FOUND) {
         seen[k].add(v);
         out[k].push(v);
     } };
@@ -56,13 +57,11 @@ export function extractIndicators(text, opts = {}) {
     while ((mm = ipRe.exec(work)))
         add('ips', mm[0]);
     // Bare domains (a dotted hostname ending in a 2+ char alpha TLD), skipping the
-    // filename-shaped ones and anything that's actually an IP.
+    // filename-shaped ones.
     const domRe = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,16}([a-z]{2,24})\b/gi;
     while ((mm = domRe.exec(work))) {
         const dom = mm[0].toLowerCase();
         if (FILE_TLDS.has(mm[1].toLowerCase()))
-            continue;
-        if (/^\d+(?:\.\d+)+$/.test(dom))
             continue;
         add('domains', dom);
     }
@@ -78,11 +77,10 @@ const LOOKUPS = {
 };
 // Build a "Network indicators" card from extracted indicators, or null if none.
 // Each value carries small lookup links; per-section list capped for sanity.
-export function osintCard(ind, opts = {}) {
+function osintCard(ind) {
     const total = ind.urls.length + ind.ips.length + ind.domains.length + ind.emails.length;
     if (!total)
         return null;
-    const limit = opts.limit || 100;
     const card = el('div', { class: 'anr-card' });
     const [h, help] = h3help('Network indicators', 'Each value carries one-click links to public OSINT lookup services (such as VirusTotal, urlscan, AbuseIPDB and Shodan). '
         + 'They open in a new tab, and Analyser sends nothing until you click one - so the no-upload promise holds.');
@@ -94,17 +92,17 @@ export function osintCard(ind, opts = {}) {
             return;
         card.appendChild(el('div', { class: 'anr-readout-section' }, title + ' (' + items.length + ')'));
         const list = el('div', { class: 'anr-osint-list' });
-        for (const v of items.slice(0, limit)) {
+        for (const v of items.slice(0, MAX_SHOWN)) {
             const r = el('div', { class: 'anr-osint-row' });
             r.appendChild(el('span', { class: 'anr-osint-val' }, v));
-            for (const [label, href] of (LOOKUPS[kind] ? LOOKUPS[kind](v) : [])) {
+            for (const [label, href] of LOOKUPS[kind](v)) {
                 r.appendChild(el('a', { class: 'anr-osint-lk', href, target: '_blank', rel: 'noopener noreferrer nofollow' }, label));
             }
             list.appendChild(r);
         }
         card.appendChild(list);
-        if (items.length > limit)
-            card.appendChild(el('p', { class: 'anr-hint', style: 'margin-top:4px;' }, 'Showing first ' + limit + ' of ' + items.length + '.'));
+        if (items.length > MAX_SHOWN)
+            card.appendChild(el('p', { class: 'anr-hint', style: 'margin-top:4px;' }, 'Showing first ' + MAX_SHOWN + ' of ' + items.length + '.'));
     };
     section('URLs', ind.urls, 'url');
     section('IP addresses', ind.ips, 'ip');
@@ -113,9 +111,9 @@ export function osintCard(ind, opts = {}) {
     return card;
 }
 // Convenience: extract from text and return a ready card (or null). Guarded.
-export function buildOsintCard(text, opts) {
+export function buildOsintCard(text) {
     try {
-        return osintCard(extractIndicators(text || '', opts), opts);
+        return osintCard(extractIndicators(text));
     }
     catch (_) {
         return null;

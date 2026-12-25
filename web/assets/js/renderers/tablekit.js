@@ -79,12 +79,15 @@ function heatColor(t, valid) {
     const g = Math.round(255 * (1 - Math.abs(t - 0.5) * 2));
     return `rgb(${r},${g},${b})`;
 }
-// Decimate long series (line/scatter/area) to MAX_POINTS by stride, keeping
-// xLabels/xValues aligned. Bar/histogram/pie/box/heatmap are already
+// Math.min/max(...values) throws on the hundreds of thousands of cells a chart can hold.
+const minOf = (values, start) => values.reduce((m, v) => (v < m ? v : m), start);
+const maxOf = (values, start) => values.reduce((m, v) => (v > m ? v : m), start);
+// Decimate long series (line/scatter/area/bar) to MAX_POINTS by stride, keeping
+// xLabels/xValues aligned. Histogram/pie/box/heatmap are already
 // aggregate-sized so they pass through untouched.
 function decimateSpec(spec) {
     const n = (spec.xLabels || []).length;
-    if (n <= MAX_POINTS || !['line', 'scatter', 'area'].includes(spec.type))
+    if (n <= MAX_POINTS || !['line', 'scatter', 'area', 'bar'].includes(spec.type))
         return spec;
     const stride = Math.ceil(n / MAX_POINTS);
     const xLabels = [], xValues = spec.xValues ? [] : undefined;
@@ -107,7 +110,7 @@ function computeXAt(spec, plotX, plotW) {
     if (spec.xValues && spec.xValues.length === n) {
         const xs = spec.xValues.filter(isFinite);
         if (xs.length) {
-            let xMin = Math.min(...xs), xMax = Math.max(...xs);
+            let xMin = minOf(xs, Infinity), xMax = maxOf(xs, -Infinity);
             if (xMin === xMax)
                 xMax = xMin + 1;
             return (i) => plotX + ((spec.xValues[i] - xMin) / (xMax - xMin)) * plotW;
@@ -127,8 +130,8 @@ function drawXY(ctx, spec, W, H, top, th, hits) {
         for (const s of series)
             for (let i = 0; i < n; i++)
                 sums[i] += isFinite(s.data[i]) ? s.data[i] : 0;
-        yMax = Math.max(0, ...sums);
-        yMin = Math.min(0, ...sums);
+        yMax = maxOf(sums, 0);
+        yMin = minOf(sums, 0);
     }
     else {
         const all = [];
@@ -137,8 +140,8 @@ function drawXY(ctx, spec, W, H, top, th, hits) {
                 if (isFinite(v))
                     all.push(v);
         if (all.length) {
-            yMin = Math.min(0, ...all);
-            yMax = Math.max(...all);
+            yMin = minOf(all, 0);
+            yMax = maxOf(all, -Infinity);
         }
     }
     if (yMin === yMax)
@@ -208,9 +211,10 @@ function drawXY(ctx, spec, W, H, top, th, hits) {
     const yOf = (v) => plotY + plotH - ((v - yMin) / (yMax - yMin)) * plotH;
     if (spec.type === 'bar' || spec.type === 'histogram') {
         const groupW = plotW / Math.max(1, n);
-        const gap = spec.type === 'histogram' ? 1 : Math.max(2, groupW * 0.15);
+        // The gap never takes more than half the slot, or bars turn negative in width.
+        const gap = Math.min(groupW / 2, spec.type === 'histogram' ? 1 : Math.max(2, groupW * 0.15));
         if (stacked || series.length === 1) {
-            const bw = groupW - gap;
+            const bw = Math.max(1, groupW - gap);
             for (let i = 0; i < n; i++) {
                 let base = 0;
                 series.forEach((s, si) => {
@@ -361,7 +365,7 @@ function drawBox(ctx, spec, W, H, top, th, hits) {
     const plotH = H - plotY - PAD_B;
     const all = [];
     boxes.forEach((b) => { all.push(b.min, b.max); (b.outliers || []).forEach((v) => all.push(v)); });
-    let yMin = Math.min(0, ...all), yMax = Math.max(1, ...all);
+    let yMin = minOf(all, 0), yMax = maxOf(all, 1);
     if (yMin === yMax)
         yMax = yMin + 1;
     const yOf = (v) => plotY + plotH - ((v - yMin) / (yMax - yMin)) * plotH;
@@ -665,7 +669,7 @@ function drawTooltip(ctx, lines, mx, my, W, H, th) {
     ctx.restore();
 }
 // host: a fresh <div> the caller appends below its existing cards.
-// model: { headers: string[], rows: string[][], totalRows: number } - cells are
+// model: { headers: string[], rows: string[][] } - cells are
 // raw strings; tablekit infers types via inferColumnTypes.
 export function mountTableKit(host, model, opts = {}) {
     const rows = model.rows || [];
@@ -1023,6 +1027,13 @@ export function mountTableKit(host, model, opts = {}) {
                 input1 = el('input', { type: 'text', placeholder: 'Contains…', class: 'anr-tk-filterinput' });
                 pop.appendChild(input1);
             }
+            // Every render rebuilds this popover, so show the filter that is active.
+            const active = view.colFilters[c];
+            if (active) {
+                input1.value = (type === 'number' ? active.min : active.text) ?? '';
+                if (input2)
+                    input2.value = active.max ?? '';
+            }
             const applyBtn = el('button', { type: 'button', class: 'anr-btn anr-btn-sm' }, 'Apply');
             const clearBtn = el('button', { type: 'button', class: 'anr-btn anr-btn-sm' }, 'Clear');
             pop.appendChild(el('div', { class: 'anr-btn-row' }, [applyBtn, clearBtn]));
@@ -1255,10 +1266,6 @@ export function mountTableKit(host, model, opts = {}) {
     function showChartSelBtn(show) { if (chartSelBtn)
         chartSelBtn.hidden = !show; }
     const statsBarEl = el('div', { class: 'anr-tk-statsbar' });
-    function buildStatsBar() {
-        statsBarEl.appendChild(el('span', { class: 'anr-hint' }, 'Click a column header or drag a cell range to see stats.'));
-        return statsBarEl;
-    }
     function statLine(label, text) { return el('div', { class: 'anr-tk-statline' }, [el('strong', {}, label + ': '), text]); }
     function updateStatsBar() {
         statsBarEl.innerHTML = '';
@@ -1329,6 +1336,7 @@ export function mountTableKit(host, model, opts = {}) {
         runGroupBy = function () {
             syncValEnabled();
             gbResult.innerHTML = '';
+            lastGroupByResult = null;
             if (gbKeySelect.value === '')
                 return; // "N/A" - summary off
             const keyCol = +gbKeySelect.value, agg = gbAggSelect.value;
@@ -1353,7 +1361,8 @@ export function mountTableKit(host, model, opts = {}) {
             gbResult.appendChild(el('p', { class: 'anr-hint', style: 'margin:6px 0 0;' }, result.length.toLocaleString() + ' group' + (result.length === 1 ? '' : 's')));
             const plotBtn = el('button', { type: 'button', class: 'anr-btn anr-btn-sm' }, 'Plot as bar');
             plotBtn.addEventListener('click', () => {
-                loadSpecIntoBuilder({ type: 'bar', xLabels: result.map((r) => r[0]), series: [{ name: aggLabel + ' of ' + valName, data: result.map((r) => r[1]) }], meta: { xTitle: headers[keyCol], yTitle: aggLabel + ' of ' + valName } });
+                const name = aggLabel + ' of ' + valName;
+                loadSpecIntoBuilder(groupSpec('bar', result, name, { xTitle: headers[keyCol], yTitle: name }));
             });
             gbResult.appendChild(plotBtn);
         };
@@ -1638,6 +1647,16 @@ export function mountTableKit(host, model, opts = {}) {
             return null;
         return { type: 'box', xLabels: boxes.map((b) => b.label), series: [], meta: { box: boxes, yTitle: 'Value', sampledNote: sampleNote() } };
     }
+    function heatmapSpec(sample, numCols) {
+        const labels = numCols.map((c) => headers[c]);
+        const paired = numCols.map((c) => sample.map((r) => toNumber(r[c])));
+        const matrix = numCols.map((_, i) => numCols.map((_, j) => (i === j ? 1 : pearson(paired[i], paired[j]))));
+        return { type: 'heatmap', xLabels: labels, series: [], meta: { heatmap: { labels, matrix }, sampledNote: sampleNote() } };
+    }
+    // One value per category, from a groupBy() result.
+    function groupSpec(type, grouped, name, meta) {
+        return { type, xLabels: grouped.map((g) => g[0]), series: [{ name, data: grouped.map((g) => g[1]) }], meta };
+    }
     function buildSpecFromPickers() {
         const type = activeChartType;
         const xRadio = xList.querySelector('input[type=radio]:checked');
@@ -1646,17 +1665,12 @@ export function mountTableKit(host, model, opts = {}) {
         const sample = sampleRowsArr();
         if (type === 'heatmap') {
             const numCols = headers.map((_, i) => i).filter((i) => colTypes[i] === 'number');
-            if (numCols.length < 2)
-                return null;
-            const paired = numCols.map((c) => sample.map((r) => toNumber(r[c])));
-            const matrix = numCols.map((_, i) => numCols.map((_, j) => (i === j ? 1 : pearson(paired[i], paired[j]))));
-            return { type: 'heatmap', xLabels: numCols.map((c) => headers[c]), series: [], meta: { heatmap: { labels: numCols.map((c) => headers[c]), matrix }, sampledNote: sampleNote() } };
+            return numCols.length < 2 ? null : heatmapSpec(sample, numCols);
         }
         if (type === 'pie') {
             if (!yCols.length || xCol < 0)
                 return null;
-            const grouped = groupBy(sample, xCol, yCols[0], 'sum');
-            return { type: 'pie', xLabels: grouped.map((g) => g[0]), series: [{ name: headers[yCols[0]], data: grouped.map((g) => g[1]) }], meta: { sampledNote: sampleNote() } };
+            return groupSpec('pie', groupBy(sample, xCol, yCols[0], 'sum'), headers[yCols[0]], { sampledNote: sampleNote() });
         }
         if (type === 'box') {
             if (!yCols.length)
@@ -1687,27 +1701,9 @@ export function mountTableKit(host, model, opts = {}) {
             colsSel.push(cols[cp]);
         if (!rowsSel.length || !colsSel.length)
             return null;
-        const firstRow = rowsSel[0];
-        const topRowNonNumeric = colsSel.some((c) => isNaN(toNumber(firstRow[c])));
-        const firstColVals = rowsSel.map((r) => r[colsSel[0]]);
-        const leftColNonNumeric = firstColVals.some((v) => isNaN(toNumber(v)));
-        let seriesNames = colsSel.map((c) => headers[c]);
-        let startRow = 0, startCol = 0;
-        if (topRowNonNumeric) {
-            seriesNames = colsSel.map((c) => firstRow[c]);
-            startRow = 1;
-        }
-        const dataRows = rowsSel.slice(startRow);
-        let xLabels;
-        if (leftColNonNumeric) {
-            xLabels = dataRows.map((r) => r[colsSel[0]]);
-            startCol = 1;
-        }
-        else
-            xLabels = dataRows.map((_, i) => String(i + 1));
-        const series = [];
-        for (let ci = startCol; ci < colsSel.length; ci++)
-            series.push({ name: seriesNames[ci] || headers[colsSel[ci]], data: dataRows.map((r) => toNumber(r[colsSel[ci]])) });
+        const leftColNonNumeric = rowsSel.some((r) => isNaN(toNumber(r[colsSel[0]])));
+        const xLabels = rowsSel.map((r, i) => (leftColNonNumeric ? r[colsSel[0]] : String(i + 1)));
+        const series = colsSel.slice(leftColNonNumeric ? 1 : 0).map((c) => ({ name: headers[c], data: rowsSel.map((r) => toNumber(r[c])) }));
         if (!series.length)
             return null;
         const xTitle = leftColNonNumeric ? headers[colsSel[0]] : 'Row';
@@ -1774,13 +1770,13 @@ export function mountTableKit(host, model, opts = {}) {
         if (catCols.length && numCols.length) {
             catCols.filter((c) => distinctOf(c) <= 20).slice(0, 2).forEach((cc, i) => {
                 const yc = numBySpread[0];
-                add(85 - i, 'Bar: average ' + headers[yc] + ' by ' + headers[cc], () => { const g = groupBy(sample, cc, yc, 'avg'); return { type: 'bar', xLabels: g.map((x) => x[0]), series: [{ name: 'average ' + headers[yc], data: g.map((x) => x[1]) }], meta: { xTitle: headers[cc], yTitle: 'average ' + headers[yc], sampledNote: sampleNote() } }; });
+                add(85 - i, 'Bar: average ' + headers[yc] + ' by ' + headers[cc], () => groupSpec('bar', groupBy(sample, cc, yc, 'avg'), 'average ' + headers[yc], { xTitle: headers[cc], yTitle: 'average ' + headers[yc], sampledNote: sampleNote() }));
             });
         }
         // Row counts per category (needs no numeric column).
         if (catCols.length) {
             const cc = catCols[0];
-            add(65, 'Bar: count of rows by ' + headers[cc], () => { const g = groupBy(sample, cc, cc, 'count'); return { type: 'bar', xLabels: g.map((x) => x[0]), series: [{ name: 'count', data: g.map((x) => x[1]) }], meta: { xTitle: headers[cc], yTitle: 'count of rows', sampledNote: sampleNote() } }; });
+            add(65, 'Bar: count of rows by ' + headers[cc], () => groupSpec('bar', groupBy(sample, cc, cc, 'count'), 'count', { xTitle: headers[cc], yTitle: 'count of rows', sampledNote: sampleNote() }));
         }
         // Strongest numeric relationships - scatter, ranked by |correlation|.
         if (numCols.length >= 2) {
@@ -1800,7 +1796,7 @@ export function mountTableKit(host, model, opts = {}) {
         }
         // Correlation heatmap across all numeric columns.
         if (numCols.length >= 3) {
-            add(60, 'Correlation heatmap (' + numCols.length + ' numeric columns)', () => { const paired = numCols.map((c) => sample.map((r) => toNumber(r[c]))); const matrix = numCols.map((_, i) => numCols.map((_, j) => (i === j ? 1 : pearson(paired[i], paired[j])))); return { type: 'heatmap', xLabels: numCols.map((c) => headers[c]), series: [], meta: { heatmap: { labels: numCols.map((c) => headers[c]), matrix }, sampledNote: sampleNote() } }; });
+            add(60, 'Correlation heatmap (' + numCols.length + ' numeric columns)', () => heatmapSpec(sample, numCols));
         }
         // Distribution of the most spread-out numeric columns.
         numBySpread.filter((c) => desc.get(c).distinct > 5).slice(0, 2).forEach((c, i) => {
@@ -1815,7 +1811,7 @@ export function mountTableKit(host, model, opts = {}) {
         const pieCat = catCols.find((c) => distinctOf(c) <= 6);
         if (pieCat != null && numCols.length) {
             const yc = numBySpread[0];
-            add(44, 'Pie: ' + headers[yc] + ' share by ' + headers[pieCat], () => { const g = groupBy(sample, pieCat, yc, 'sum'); return { type: 'pie', xLabels: g.map((x) => x[0]), series: [{ name: headers[yc], data: g.map((x) => x[1]) }], meta: { sampledNote: sampleNote() } }; });
+            add(44, 'Pie: ' + headers[yc] + ' share by ' + headers[pieCat], () => groupSpec('pie', groupBy(sample, pieCat, yc, 'sum'), headers[yc], { sampledNote: sampleNote() }));
         }
         cand.sort((a, b) => b.score - a.score);
         const seen = new Set();
@@ -1919,32 +1915,28 @@ export function mountTableKit(host, model, opts = {}) {
         }
         view.rowIndex = idx;
     }
-    function finishMount() {
-        const grid = buildGrid();
-        gridApi = { renderHeader: grid.renderHeader, renderBody: grid.renderBody };
-        card.appendChild(grid.el);
-        card.appendChild(buildStatsBar());
-        card.appendChild(buildChartBuilder());
-        card.appendChild(buildGroupBy()); // the "For each ..." summary sits under the chart
-        card.appendChild(buildExportRow());
-        refreshGroupByOptions();
-        computeRowIndex();
-        gridApi.renderHeader();
-        gridApi.renderBody();
-        buildSuggestions();
-        refreshPickers();
-        host.appendChild(card);
-        return {
-            destroy() {
-                disposers.forEach((fn) => { try {
-                    fn();
-                }
-                catch (_) { /* ignore */ } });
-                disposers = [];
-                host.innerHTML = '';
-            },
-        };
-    }
-    return finishMount();
+    gridApi = buildGrid();
+    card.appendChild(gridApi.el);
+    updateStatsBar();
+    card.appendChild(statsBarEl);
+    card.appendChild(buildChartBuilder());
+    card.appendChild(buildGroupBy()); // the "For each ..." summary sits under the chart
+    card.appendChild(buildExportRow());
+    refreshGroupByOptions();
+    computeRowIndex();
+    structuralRefresh();
+    buildSuggestions();
+    refreshPickers();
+    host.appendChild(card);
+    return {
+        destroy() {
+            disposers.forEach((fn) => { try {
+                fn();
+            }
+            catch (_) { /* ignore */ } });
+            disposers = [];
+            host.innerHTML = '';
+        },
+    };
 }
 //# sourceMappingURL=tablekit.js.map

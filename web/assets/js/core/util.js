@@ -1,9 +1,6 @@
 /* Analyser - shared utilities
    DOM helpers and small formatters used by every module. */
 import { HASH_SUBTLE_MAX, HASH_INLINE_MAX } from './limits.js';
-// Origin to prefix onto /api/... calls. Always same-origin - the site calls
-// /api/* on its own domain.
-export const API_ORIGIN = '';
 export function el(tag, attrs = {}, children = []) {
     const e = document.createElement(tag);
     // Own keys only: a for-in would also walk anything a polluted Object.prototype
@@ -148,7 +145,7 @@ export const LABEL_HELP = {
 // rowHelp, or looked up in LABEL_HELP by row()), the label gets the standard [?]
 // info button + click-to-reveal tooltip - the same affordance everywhere, so the
 // renderer tables and the proprietary-parser readouts stay consistent.
-function helpTh(label, helpText) {
+export function helpTh(label, helpText) {
     const th = el('th', {});
     if (!helpText) {
         th.textContent = label;
@@ -312,13 +309,13 @@ export function emptyFileWarning(file) {
     box.appendChild(el('p', { style: 'margin:10px 0 0;' }, 'Look for another copy of the same file - a working version is often saved right alongside it (for example with a “(1)” suffix). If this is the only copy, the data is gone and can’t be recovered from an empty file.'));
     return box;
 }
-// Standard inline error notice (styled by .anr-error). The canonical way for a
-// renderer to report that a file couldn't be read or parsed.
 // Text into markup a renderer builds as a string (timeline SVGs, diagrams, the
 // Markdown preview): quotes too, so the text can't close an attribute around it.
 export function escHtml(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+// Standard inline error notice (styled by .anr-error). The canonical way for a
+// renderer to report that a file couldn't be read or parsed.
 export function errorCard(message) {
     return el('div', { class: 'anr-error' }, message);
 }
@@ -337,11 +334,9 @@ export function tooLargeCard(limit) {
 // The indeterminate animation runs on rAF and stops itself once the element is
 // detached from the DOM, so callers don't have to tear it down.
 export function asciiBar(opts = {}) {
-    if (typeof opts === 'number')
-        opts = { width: opts }; // back-compat
     const fit = !!opts.fit; // size to fill the parent (e.g. popup card)
     const SWEEP = 1900; // ms for one left→right pass (indeterminate)
-    let W = opts.width || 20;
+    let W = 20;
     let win = Math.max(4, Math.round(W * 0.25));
     const bar = el('div', { class: 'anr-progress-bar' });
     let raf = null, seen = false, t0 = null;
@@ -826,6 +821,19 @@ export function attachViewCube(viewer) {
 }
 // Trigger a browser download of `blob` as `filename` via a throwaway <a>, then
 // revoke the object URL. One revoke policy for the many ad-hoc copies of this.
+// A closed <details> holding the first 200 lines of a text, with a button for the rest.
+export function linesPreview(summary, lines) {
+    const PRE = 200;
+    const pre = el('pre', { class: 'anr-code', style: 'max-height:360px;overflow:auto;font-size:12px;' }, lines.slice(0, PRE).join('\n'));
+    const det = el('details', {}, [el('summary', {}, `${summary} (${lines.length.toLocaleString()} lines)`), pre]);
+    if (lines.length > PRE) {
+        const moreBtn = el('button', { type: 'button', class: 'anr-btn' }, `Show all ${lines.length.toLocaleString()} lines`);
+        const btnRow = el('div', { class: 'anr-btn-row', style: 'margin-top:8px;align-items:center;' }, [moreBtn, el('span', { class: 'anr-hint', style: 'font-size:12px;' }, `Showing the first ${PRE} lines`)]);
+        moreBtn.addEventListener('click', () => { pre.textContent = lines.join('\n'); btnRow.remove(); });
+        det.appendChild(btnRow);
+    }
+    return det;
+}
 export function downloadBlob(filename, blob) {
     let appleTouch = false;
     try {
@@ -1218,7 +1226,7 @@ export function isHiddenFileName(name) {
 // .compare() is ~10x cheaper than a.localeCompare(b), which constructs a fresh
 // collator on every call - a real cost when a flat container has tens of
 // thousands of sibling entries. No options = the same ordering localeCompare gave.
-const _treeCollator = (typeof Intl !== 'undefined' && Intl.Collator) ? new Intl.Collator() : null;
+const _treeCollator = new Intl.Collator();
 // Build a collapsible directory tree from a nested object. Directories are
 // rendered as <details>/<summary> nodes (closed by default, children rendered
 // lazily on first expand); files as plain rows. Shared by folder.js and
@@ -1248,10 +1256,7 @@ export function buildFileTree(obj, opts) {
             const ad = isDir(node[a]), bd = isDir(node[b]);
             if (ad !== bd)
                 return ad ? -1 : 1;
-            // Same ordering as a.localeCompare(b), but the collator is built once
-            // (module scope) instead of per comparison - localeCompare rebuilds it on
-            // every call, ~10x the cost, which shows on a flat container of 65k+ entries.
-            return _treeCollator ? _treeCollator.compare(a, b) : a.localeCompare(b);
+            return _treeCollator.compare(a, b);
         });
     }
     function renderNode(node) {
@@ -1318,11 +1323,34 @@ export function buildFileTree(obj, opts) {
         }
         return frag;
     }
-    const rootTotals = countAndSize(obj);
     const wrap = el('div', { class: 'anr-tree' });
     wrap.appendChild(renderNode(obj));
-    wrap._totals = rootTotals;
     return wrap;
+}
+// An SVG element with its attributes set; `kids` is a node, a text or a list of them.
+export function svgEl(tag, attrs, kids) {
+    const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    if (attrs)
+        for (const k in attrs)
+            n.setAttribute(k, attrs[k]);
+    if (kids != null)
+        (Array.isArray(kids) ? kids : [kids]).forEach((c) => {
+            n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+        });
+    return n;
+}
+// A throwaway <a> click, so navigate.js can do the SPA move (and the browser a plain
+// one where it cannot). An absolute path: a relative one breaks on /formats/<ext>.
+// False when the page is already there.
+export function spaGo(path) {
+    if (location.href === new URL(path, location.href).href)
+        return false;
+    const a = document.createElement('a');
+    a.href = path;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return true;
 }
 // Lazy-load an external stylesheet/script by injecting a <link>/<script> tag,
 // resolving once it's ready (and immediately if already present). Used to pull
@@ -1335,20 +1363,26 @@ export function loadCss(href) {
         l.rel = 'stylesheet';
         l.href = href;
         l.onload = () => resolve();
-        l.onerror = () => resolve();
+        l.onerror = () => { l.remove(); resolve(); };
         document.head.appendChild(l);
     });
 }
+// One promise per URL, so a second caller waits for a script that is still loading.
+// A failure is forgotten, so the next call tries again.
+const _scripts = new Map();
 export function loadScript(src) {
-    return new Promise((resolve, reject) => {
-        if (document.querySelector(`script[src="${src}"]`))
-            return resolve();
-        const s = document.createElement('script');
-        s.src = src;
-        s.onload = () => resolve();
-        s.onerror = reject;
-        document.head.appendChild(s);
-    });
+    let p = _scripts.get(src);
+    if (!p) {
+        p = new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = src;
+            s.onload = () => resolve();
+            s.onerror = () => { s.remove(); _scripts.delete(src); reject(new Error('could not download ' + src.split('/').pop())); };
+            document.head.appendChild(s);
+        });
+        _scripts.set(src, p);
+    }
+    return p;
 }
 // Snap a measured frame rate to the nearest standard rate when it's within
 // 0.5 fps (so 29.96 reads as 29.97), otherwise keep two decimals. Shared by the
@@ -1645,13 +1679,6 @@ export function attachZoomPan(wrap, opts = {}) {
     reset();
     return { reset, rect: targetRect, zoomed: () => scale > 1.01 };
 }
-// Scroll-zoom toggle button for viewers that zoom on a plain (unmodified) wheel
-// scroll - STL 3D, the LUT cubes, the PCB boards. Those viewers swallow
-// the wheel whenever the pointer crosses them, which hijacks page scrolling;
-// this gives the user an off switch. Returns { el, enabled }: append `el`
-// bottom-right of a position:relative stage (it carries the .anr-wheelzoom
-// overlay styling) and gate the wheel handler on enabled() BEFORE calling
-// preventDefault, so a disabled viewer lets the wheel scroll the page.
 // Paint a .anr-player-fill scrubber bar to `frac` (0..1). Every transport on the
 // site goes through this, and it is the one piece of UI updated on EVERY
 // animation frame while something plays - so it must not cost a layout. Setting a
@@ -1708,6 +1735,13 @@ export function paintWheelZoom(b) {
     else
         b.classList.toggle('is-active', on);
 }
+// Scroll-zoom toggle button for viewers that zoom on a plain (unmodified) wheel
+// scroll - STL 3D, the LUT cubes, the PCB boards. Those viewers swallow
+// the wheel whenever the pointer crosses them, which hijacks page scrolling;
+// this gives the user an off switch. Returns { el, enabled }: append `el`
+// bottom-right of a position:relative stage (it carries the .anr-wheelzoom
+// overlay styling) and gate the wheel handler on enabled() BEFORE calling
+// preventDefault, so a disabled viewer lets the wheel scroll the page.
 export function wheelZoomToggle(extraClass) {
     const btn = el('button', { type: 'button', class: 'anr-wheelzoom' + (extraClass ? ' ' + extraClass : '') });
     btn.addEventListener('click', (e) => { e.stopPropagation(); setWheelZoomOn(!wheelZoomOn()); });

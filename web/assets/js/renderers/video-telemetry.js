@@ -8,7 +8,7 @@
 
    - GoPro GPMF ('gpmd' track): nested KLV (key / type / struct-size / repeat,
      32-bit aligned). GPS5/GPS9 give lat/lon/alt/speed; ACCL/GYRO the IMU; SCAL
-     the per-stream divisors; TMPC temperature, GPSF fix, GPSU UTC time.
+     the per-stream divisors; TMPC temperature.
    - CAMM ('camm' track): fixed little-endian packets, one per sample, typed
      (2 gyro, 3 accel, 5/6 GPS). Written by Android phones, Insta360, drones.
    - Container point ('udta' -> '©xyz', or Apple 'com.apple.quicktime.location.
@@ -20,8 +20,7 @@
    Sony gyro timeline (buildImuTimeline). */
 import { el, row, rowHelp, h3help, wireInfoToggle } from '../core/util.js';
 import { buildImuTimeline } from './sony-rtmd.js';
-import { MP4_SAMPLE_TABLE_MAX } from '../core/limits.js';
-const MAX_MOOV = 32 * 1024 * 1024;
+import { MP4_SAMPLE_TABLE_MAX, MOOV_BOX_MAX } from '../core/limits.js';
 const MAX_CHUNKS = 6000; // cap chunks read (bounds time/memory on long clips)
 const MAX_IMU_POINTS = 4000; // decimate IMU to keep the trace light
 const MAX_GPS_POINTS = 3000;
@@ -225,8 +224,23 @@ function gpmfRead(dv, o, type) {
         default: return dv.getUint8(o);
     }
 }
-// Decode a leaf KLV value into `repeat` structs, each of valsPerStruct numbers.
-function gpmfValues(dv, dp, type, structSize, repeat) {
+// Decode a leaf KLV value into `repeat` structs, each of valsPerStruct numbers. A '?'
+// value mixes types: `layout` (the TYPE key before it, e.g. 'lllllllSS') names each one.
+function gpmfValues(dv, dp, type, structSize, repeat, layout = '') {
+    if (type === '?') {
+        const types = layout.replace(/(.)\[(\d+)\]/g, (_, c, n) => c.repeat(Math.min(+n, structSize)));
+        const structs = [];
+        for (let r = 0; types && r < repeat; r++) {
+            const struct = [];
+            let o = dp + r * structSize;
+            for (const c of types) {
+                struct.push(gpmfRead(dv, o, c));
+                o += GPMF_ELEM_SIZE[c] || 1;
+            }
+            structs.push(struct);
+        }
+        return structs;
+    }
     const es = GPMF_ELEM_SIZE[type] || 1;
     const per = Math.max(1, Math.floor(structSize / es));
     const out = [];
@@ -239,7 +253,7 @@ function gpmfValues(dv, dp, type, structSize, repeat) {
     return out;
 }
 // Walk one GPMF payload, collecting GPS + IMU into `acc`. `scope` carries the
-// current STRM's SCAL divisors. baseT/dur place samples in time.
+// current STRM's SCAL divisors and TYPE layout. baseT/dur place samples in time.
 function gpmfWalk(dv, start, end, scope, acc, baseT, dur) {
     let p = start;
     while (p + 8 <= end) {
@@ -253,23 +267,32 @@ function gpmfWalk(dv, start, end, scope, acc, baseT, dur) {
         if (dp + dataLen > end)
             break;
         if (typeCode === 0) { // nested container
-            const childScope = key === 'STRM' ? { scal: null } : scope;
+            const childScope = key === 'STRM' ? { scal: null, layout: '' } : scope;
             gpmfWalk(dv, dp, dp + dataLen, childScope, acc, baseT, dur);
         }
         else if (key === 'SCAL') {
             const v = gpmfValues(dv, dp, type, GPMF_ELEM_SIZE[type] || 1, repeat).map((s) => s[0]);
             scope.scal = v;
         }
+        else if (key === 'TYPE') {
+            scope.layout = '';
+            for (let i = 0; i < dataLen; i++) {
+                const c = dv.getUint8(dp + i);
+                if (c)
+                    scope.layout += String.fromCharCode(c);
+            }
+        }
         else if (key === 'GPS5' || key === 'GPS9') {
             const scal = scope.scal || [];
-            const structs = gpmfValues(dv, dp, type, structSize, repeat);
+            const dst = key === 'GPS5' ? acc.gps : acc.gps9;
+            const structs = gpmfValues(dv, dp, type, structSize, repeat, scope.layout);
             const n = structs.length;
             for (let i = 0; i < n; i++) {
                 const s = structs[i];
                 const div = (idx) => (scal.length ? scal[idx % scal.length] : 1) || 1;
                 const lat = s[0] / div(0), lon = s[1] / div(1), alt = s[2] / div(2), speed = s[3] / div(3);
                 if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && !(lat === 0 && lon === 0))
-                    acc.gps.push({ lat, lon, alt, speed, t: baseT + (n ? i / n : 0) * dur });
+                    dst.push({ lat, lon, alt, speed, t: baseT + (n ? i / n : 0) * dur });
             }
         }
         else if (key === 'ACCL' || key === 'GYRO') {
@@ -315,21 +338,12 @@ function gpmfWalk(dv, start, end, scope, acc, baseT, dur) {
                 if (isFinite(v[0]) && v[0] > 1000)
                     acc.wbal.push(v[0]);
         }
-        else if (key === 'GPSF') {
-            acc.fix = gpmfRead(dv, dp, type);
-        }
-        else if (key === 'GPSU' && repeat >= 12) {
-            let str = '';
-            for (let i = 0; i < Math.min(dataLen, 16); i++)
-                str += String.fromCharCode(dv.getUint8(dp + i));
-            acc.gpsu = acc.gpsu || str;
-        }
         p += 8 + ((dataLen + 3) & ~3); // 32-bit aligned advance
     }
 }
 export async function extractGpmf(file) {
     const moov = await findMoov(file);
-    if (!moov || moov.size > MAX_MOOV)
+    if (!moov || moov.size > MOOV_BOX_MAX)
         return null;
     const dv = new DataView(await file.slice(moov.offset, moov.offset + moov.size).arrayBuffer());
     const trk = findTrackByCodec(dv, moov.size, 'gpmd');
@@ -338,7 +352,7 @@ export async function extractGpmf(file) {
     const table = readTrackChunks(dv, trk.ts, trk.te, file.size);
     if (!table || !table.chunks.length)
         return null;
-    const acc = { gps: [], accl: [], gyro: [], temps: [], fix: null, gpsu: null, streams: new Set(), iso: [], shutter: [], wbal: [] };
+    const acc = { gps: [], gps9: [], accl: [], gyro: [], temps: [], streams: new Set(), iso: [], shutter: [], wbal: [] };
     let read = 0;
     for (const chunk of table.chunks) {
         if (read >= MAX_CHUNKS)
@@ -357,19 +371,22 @@ export async function extractGpmf(file) {
             const sdv = new DataView(buf, samp.rel, samp.len);
             const dur = 1; // GPMF payloads are ~1 s; sub-sample offset spreads within it
             try {
-                gpmfWalk(sdv, 0, samp.len, { scal: null }, acc, samp.t, dur);
+                gpmfWalk(sdv, 0, samp.len, { scal: null, layout: '' }, acc, samp.t, dur);
             }
             catch (_) { }
         }
     }
+    // Some models log the same track as both GPS5 and GPS9, newer ones only as GPS9.
+    if (!acc.gps.length)
+        acc.gps = acc.gps9;
     if (!acc.gps.length && !acc.accl.length && !acc.gyro.length)
         return null;
-    return finishTelemetry('GoPro GPMF', acc, table, file, 'Gyroscope (rad/s)', 'Accelerometer (m/s²)');
+    return finishTelemetry('GoPro GPMF', acc, table, file);
 }
 // ---------- CAMM ----------
 export async function extractCamm(file) {
     const moov = await findMoov(file);
-    if (!moov || moov.size > MAX_MOOV)
+    if (!moov || moov.size > MOOV_BOX_MAX)
         return null;
     const dv = new DataView(await file.slice(moov.offset, moov.offset + moov.size).arrayBuffer());
     const trk = findTrackByCodec(dv, moov.size, 'camm');
@@ -378,7 +395,7 @@ export async function extractCamm(file) {
     const table = readTrackChunks(dv, trk.ts, trk.te, file.size);
     if (!table || !table.chunks.length)
         return null;
-    const acc = { gps: [], accl: [], gyro: [], temps: [], fix: null, gpsu: null };
+    const acc = { gps: [], accl: [], gyro: [], temps: [] };
     let read = 0;
     for (const chunk of table.chunks) {
         if (read >= MAX_CHUNKS)
@@ -410,11 +427,9 @@ export async function extractCamm(file) {
                         acc.gps.push({ lat, lon, alt, speed: NaN, t: samp.t });
                 }
                 else if (type === 6 && o + 60 <= buf.byteLength) { // GPS: time, fix, lat, lon, alt, ...
-                    const fix = cdv.getInt32(o + 12, true);
                     const lat = cdv.getFloat64(o + 16, true), lon = cdv.getFloat64(o + 24, true), alt = cdv.getFloat32(o + 32, true);
                     const vE = cdv.getFloat32(o + 44, true), vN = cdv.getFloat32(o + 48, true), vU = cdv.getFloat32(o + 52, true);
                     const speed = Math.hypot(vE, vN, vU);
-                    acc.fix = fix;
                     if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && !(lat === 0 && lon === 0))
                         acc.gps.push({ lat, lon, alt, speed, t: samp.t });
                 }
@@ -424,11 +439,12 @@ export async function extractCamm(file) {
     }
     if (!acc.gps.length && !acc.accl.length && !acc.gyro.length)
         return null;
-    return finishTelemetry('CAMM', acc, table, file, 'Gyroscope (rad/s)', 'Accelerometer (m/s²)');
+    return finishTelemetry('CAMM', acc, table, file);
 }
+const GYRO_LABEL = 'Gyroscope (rad/s)', ACCEL_LABEL = 'Accelerometer (m/s²)';
 // Turn raw accumulated GPS/IMU into the card-ready shape (decimated motion trace
 // + GPS stats), shared by GPMF and CAMM.
-function finishTelemetry(source, acc, table, file, gyroName, accelName) {
+function finishTelemetry(source, acc, table, file) {
     const durationSec = table.durationSec || (acc.gps.length ? acc.gps[acc.gps.length - 1].t : 0) || 1;
     let motion = null;
     const hasGyro = acc.gyro.length > 0, hasAccel = acc.accl.length > 0;
@@ -463,16 +479,12 @@ function finishTelemetry(source, acc, table, file, gyroName, accelName) {
             }
             return { x, y, z };
         };
-        motion = { t: grid, gyro: resample(acc.gyro), accel: resample(acc.accl), hasGyro, hasAccel, durationSec: dur, gyroName, accelName };
+        motion = { t: grid, gyro: resample(acc.gyro), accel: resample(acc.accl), hasGyro, hasAccel, durationSec: dur, gyroName: GYRO_LABEL, accelName: ACCEL_LABEL };
     }
     const gstats = gpsStats(acc.gps);
     const scalars = {};
     if (acc.temps && acc.temps.length)
         scalars.temperature = acc.temps.reduce((s, v) => s + v, 0) / acc.temps.length;
-    if (acc.fix != null)
-        scalars.fix = acc.fix;
-    if (acc.gpsu)
-        scalars.gpsu = acc.gpsu;
     const stat = (arr) => {
         if (!arr || !arr.length)
             return null;
@@ -516,7 +528,7 @@ function parseISO6709(str) {
 }
 export async function extractContainerLocation(file) {
     const moov = await findMoov(file);
-    if (!moov || moov.size > MAX_MOOV)
+    if (!moov || moov.size > MOOV_BOX_MAX)
         return null;
     const dv = new DataView(await file.slice(moov.offset, moov.offset + moov.size).arrayBuffer());
     // QuickTime udta '©xyz': u16 length, u16 language, then the ISO-6709 string.
@@ -558,8 +570,7 @@ export async function extractContainerLocation(file) {
                     const items = parseBoxes(dv, ilst.offset + ilst.headerSize, ilst.offset + ilst.size);
                     const item = items[locIndex - 1];
                     if (item) {
-                        const data = findAllBoxes(dv, item.offset + item.headerSize, item.offset + item.size, 'data')[0]
-                            || parseBoxes(dv, item.offset + item.headerSize, item.offset + item.size).find((x) => x.type === 'data');
+                        const data = findAllBoxes(dv, item.offset + item.headerSize, item.offset + item.size, 'data')[0];
                         if (data) {
                             const dd = data.offset + data.headerSize + 8; // type(4)+locale(4)
                             let str = '';
@@ -688,7 +699,7 @@ export function buildTelemetryCard(d) {
             el('span', { style: 'color:#e0533a' }, 'X'), el('span', { class: 'anr-hint', style: 'margin:0' }, ' · '),
             el('span', { style: 'color:#3ba776' }, 'Y'), el('span', { class: 'anr-hint', style: 'margin:0' }, ' · '),
             el('span', { style: 'color:#3b82c4' }, 'Z'),
-            el('span', { class: 'anr-hint', style: 'margin:0' }, '  -  ' + (d.motion.gyroName || 'gyroscope') + ' (top), ' + (d.motion.accelName || 'accelerometer') + ' (bottom).'),
+            el('span', { class: 'anr-hint', style: 'margin:0' }, '  -  ' + GYRO_LABEL + ' (top), ' + ACCEL_LABEL + ' (bottom).'),
         ]));
     }
     // The camera's own labels for every stream it logged - self-documenting, and it

@@ -10,7 +10,7 @@
    `dotnet sln` tooling) - a far terser <Solution> tree of <Project Path="…">,
    <Folder> and a <Configurations> block of <BuildType>/<Platform> elements. We
    parse it with DOMParser and present the same readable summary. */
-import { el, row, rowHelp, fmtBytes, integrityCard, errorCard } from '../core/util.js';
+import { el, row, rowHelp, fileExt, fmtBytes, integrityCard, errorCard } from '../core/util.js';
 // A few well-known project-type GUIDs -> friendly language/kind.
 const PROJECT_TYPES = {
     'FAE04EC0-301F-11D3-BF4B-00C04F79EFBC': 'C#',
@@ -32,7 +32,6 @@ const EXT_TYPES = {
 };
 // Derive a friendly project name + kind from a .slnx project path / Type attr.
 function slnxProjectKind(path, typeAttr) {
-    const ext = (path.split('.').pop() || '').toLowerCase();
     if (typeAttr) {
         const guid = typeAttr.replace(/[{}]/g, '').toUpperCase();
         if (PROJECT_TYPES[guid])
@@ -40,7 +39,7 @@ function slnxProjectKind(path, typeAttr) {
         if (!/^[0-9A-F-]{30,}$/.test(guid))
             return typeAttr; // a friendly type moniker
     }
-    return EXT_TYPES[ext] || 'Project';
+    return EXT_TYPES[fileExt(path)] || 'Project';
 }
 function parseSlnx(text) {
     let doc;
@@ -76,26 +75,27 @@ function parseSlnx(text) {
                 solutionConfigs.push(label);
         }
     }
-    return { slnx: true, version: '', vs: '', vsVersion: '', minVersion: '', projects, folders, solutionConfigs };
+    return { slnx: true, version: '', vs: '', vsVersion: '', projects, folders, solutionConfigs };
 }
 function parseSln(text) {
     const verLine = text.match(/Format Version\s+([\d.]+)/i);
     const vsComment = text.match(/#\s*Visual Studio\s+(.+)/i);
     const vsVersion = text.match(/^VisualStudioVersion\s*=\s*(.+)$/m);
-    const minVersion = text.match(/^MinimumVisualStudioVersion\s*=\s*(.+)$/m);
+    // A solution folder is a Project line too, told apart only by its type.
     const projects = [];
-    const re = /Project\("\{([0-9A-Fa-f-]+)\}"\)\s*=\s*"([^"]*)",\s*"([^"]*)",\s*"\{([0-9A-Fa-f-]+)\}"/g;
+    let folders = 0;
+    const re = /Project\("\{([0-9A-Fa-f-]+)\}"\)\s*=\s*"([^"]*)",\s*"([^"]*)",\s*"\{[0-9A-Fa-f-]+\}"/g;
     let m;
     while ((m = re.exec(text))) {
-        const typeGuid = m[1].toUpperCase();
-        projects.push({ type: PROJECT_TYPES[typeGuid] || 'Project', name: m[2], path: m[3], guid: m[4] });
+        const type = PROJECT_TYPES[m[1].toUpperCase()] || 'Project';
+        if (type === 'Solution folder')
+            folders++;
+        else
+            projects.push({ type, name: m[2], path: m[3] });
     }
-    const configs = [...text.matchAll(/^\s*(.+?)\s*=\s*(?:Debug|Release)[^\n|]*\|[^\n=]+$/gm)]
-        .map((x) => x[1].trim())
-        .filter((c) => /\|/.test(c));
     const solutionConfigs = [...new Set((text.match(/GlobalSection\(SolutionConfigurationPlatforms\)[\s\S]*?EndGlobalSection/) || [''])[0]
             .split('\n').map((l) => l.trim()).filter((l) => /\|/.test(l) && l.includes('=')).map((l) => l.split('=')[0].trim()))];
-    return { version: verLine ? verLine[1] : '', vs: vsComment ? vsComment[1].trim() : '', vsVersion: vsVersion ? vsVersion[1].trim() : '', minVersion: minVersion ? minVersion[1].trim() : '', projects, solutionConfigs };
+    return { version: verLine ? verLine[1] : '', vs: vsComment ? vsComment[1].trim() : '', vsVersion: vsVersion ? vsVersion[1].trim() : '', projects, folders, solutionConfigs };
 }
 export async function renderVsSolution(file, resultsEl) {
     resultsEl.hidden = false;

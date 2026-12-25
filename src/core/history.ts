@@ -1,16 +1,16 @@
 /* Analyser - anonymous usage counters + the on-device "Recently analysed"
-   history. recordAnalysed() is the only network call this otherwise fully-local
-   tool makes (a lowercase extension string + an increment to the stats Worker;
-   details on /privacy). The history is a localStorage snapshot of file metadata
+   history. recordAnalysed() is the only network call that sends anything about a
+   file (a lowercase extension string + an increment to the stats Worker; details
+   on /privacy); recordVisit() counts a visit and sends nothing. The history is a localStorage snapshot of file metadata
    only - never the bytes. Extracted from app.js as a pure move; the exports are
    called from boot() and handleFile(). */
 
-import { el, fmtBytes, row, API_ORIGIN } from './util.js';
+import { el, fmtBytes, row } from './util.js';
 
 // ---------- anonymous usage counters ----------
-// The only network calls this otherwise fully-local tool ever makes. They send
-// NOTHING about your file's contents or name - just the lowercase extension
-// string ("jpg") and an increment - to the stats Worker (worker/index.js). Every
+// The only network calls that say anything about a file. They send NOTHING about
+// its contents or name - just the lowercase extension string ("jpg") and an
+// increment - to the stats Worker (worker/index.js). Every
 // call is best-effort and swallowed, so a failure never touches analysis.
 // Details on /privacy.
 //
@@ -19,9 +19,8 @@ import { el, fmtBytes, row, API_ORIGIN } from './util.js';
 // re-sent the next time we're online - so a file analysed on a plane still gets
 // counted once connectivity returns. The queue holds only { ext, supported } -
 // the same two fields the live ping sends, never bytes or filenames.
-// Always same-origin (see API_ORIGIN in util.js). This is the only place a
-// file's extension leaves the device.
-const ANALYSED_EP = API_ORIGIN + '/api/analysed';
+// This is the only place a file's extension leaves the device.
+const ANALYSED_EP = '/api/analysed';
 const ANALYTICS_QUEUE_KEY = 'anr-analytics-queue';
 const ANALYTICS_QUEUE_MAX = 500;    // ~15 KB cap; oldest dropped past this
 
@@ -203,7 +202,7 @@ let _visitTotals: any = null;
 export async function recordVisit() {
   if (_visitTotals) return _visitTotals;
   try {
-    const resp = await fetch(API_ORIGIN + '/api/visit', {
+    const resp = await fetch('/api/visit', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: '{}',

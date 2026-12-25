@@ -2,7 +2,7 @@
    Precache the app shell; serve everything cache-first (version-epoched cache, so
    a hit needs no revalidation), falling back to the network only on a miss. */
 
-const VERSION = 'analyser-v368';
+const VERSION = 'analyser-v369';
 
 // Local dev (server.bat on localhost, or a LAN IP for phone testing) skips all
 // caching: the SW becomes a network pass-through so a single refresh shows the
@@ -43,6 +43,7 @@ const SHELL = [
   './assets/js/core/format-overlay.js',
   './assets/js/core/classify.js',
   './assets/js/renderers/photo.js',
+  './assets/js/renderers/media-ui.js',
   './assets/js/renderers/lottie.js',
   './assets/js/renderers/photo-convert.js',
   './assets/js/renderers/photo-recover.js',
@@ -339,6 +340,9 @@ self.addEventListener('fetch', (e) => {
   // a GET: left to the cache-first path below it would miss every time (the URL
   // carries a timestamp) and then store an opaque junk entry per launch.
   if (url.searchParams.has('_anrping')) return;
+  // The offline tiers' version refresh (core/offline-tiers.js) wants the file as it is
+  // on the server now. Every cache here may hold the copy it is about to replace.
+  if (req.headers.has('x-anr-refresh')) return;
   const isOrtRuntime = url.hostname === 'cdn.jsdelivr.net'
     && /\/npm\/onnxruntime-web@[^/]+\/dist\/ort[-.]/.test(url.pathname);
 

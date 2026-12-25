@@ -93,8 +93,7 @@ interface AseDoc {
 // A length-prefixed UTF-8 string: WORD length, then the bytes.
 function aseString(r: Reader) {
   const n = r.u16();
-  const bytes = r.bytes_(n);
-  try { return new TextDecoder().decode(bytes); } catch (_) { return ''; }
+  return new TextDecoder().decode(r.bytes_(n));
 }
 
 // One cel's pixels -> RGBA, using the document's colour depth and palette.
@@ -151,6 +150,7 @@ export async function parseAseprite(bytes: Uint8Array): Promise<AseDoc | null> {
   };
   // Decoded cel pixels held so far, against ASE_CEL_PIXEL_BUDGET.
   let celPixels = 0;
+  let newPalette = false;                   // a 0x2019 chunk has been read
   const bpp = depth === 32 ? 4 : depth === 16 ? 2 : 1;
   // A file with no palette chunk (RGBA sprites usually have none) still needs a
   // sane default, so opaque black rather than transparent nothing.
@@ -222,6 +222,7 @@ export async function parseAseprite(bytes: Uint8Array): Promise<AseDoc | null> {
         // celType 3 is a compressed tilemap - tileset rendering is not supported,
         // so the cel is skipped rather than drawn wrong.
       } else if (chunkType === 0x2019) {                // Palette
+        newPalette = true;
         const size = r.u32();
         const first = r.u32();
         const last = r.u32();
@@ -234,7 +235,7 @@ export async function parseAseprite(bytes: Uint8Array): Promise<AseDoc | null> {
           if (flags & 1) aseString(r);                  // entry name
         }
         if (size > doc.colorCount) doc.colorCount = size;
-      } else if (chunkType === 0x0004 || chunkType === 0x0011) {
+      } else if ((chunkType === 0x0004 || chunkType === 0x0011) && !newPalette) {
         // Old palette chunk - only read when no new-style one has been seen.
         const packets = r.u16();
         let idx = 0;
@@ -300,15 +301,19 @@ function blendChannel(mode: number, b: number, s: number) {
 }
 
 /** Composite one frame of the sprite into an RGBA buffer, bottom layer first.
-    Group layers hold no pixels; a hidden layer contributes nothing. */
+    Group layers hold no pixels; a hidden layer contributes nothing, and a hidden
+    group hides everything nested in it. */
 export function compositeFrame(doc: AseDoc, frameIndex: number) {
   const { width: W, height: H } = doc;
   const dst = new Uint8ClampedArray(W * H * 4);
   const frame = doc.frames[frameIndex];
   if (!frame) return dst;
 
+  let hiddenLevel = Infinity;               // childLevel of the hidden group we are inside
   for (let li = 0; li < doc.layers.length; li++) {
     const layer = doc.layers[li];
+    if (layer.childLevel > hiddenLevel) continue;
+    hiddenLevel = layer.group && !layer.visible ? layer.childLevel : Infinity;
     if (!layer.visible || layer.group) continue;
     // A linked cel means "the image from frame N" - follow it once.
     let cel = frame.cels.find((c) => c.layer === li);
@@ -334,7 +339,6 @@ export function compositeFrame(doc: AseDoc, frameIndex: number) {
         if (sa <= 0) continue;
         const da = dst[d + 3] / 255;
         const outA = sa + da * (1 - sa);
-        if (outA <= 0) { dst[d + 3] = 0; continue; }
         for (let ch = 0; ch < 3; ch++) {
           const bc = dst[d + ch], sc = cel.rgba[s + ch];
           // Blend against the backdrop only where it is opaque, per the standard
@@ -362,8 +366,7 @@ function pixelScale(w: number, h: number) {
 function rgbaToCanvas(rgba: Uint8ClampedArray, w: number, h: number) {
   const cv = document.createElement('canvas');
   cv.width = w; cv.height = h;
-  const data = new Uint8ClampedArray(rgba.buffer as ArrayBuffer, rgba.byteOffset, rgba.length);
-  cv.getContext('2d')!.putImageData(new ImageData(data, w, h), 0, 0);
+  cv.getContext('2d')!.putImageData(new ImageData(rgba as Uint8ClampedArray<ArrayBuffer>, w, h), 0, 0);
   return cv;
 }
 
@@ -405,9 +408,7 @@ function mountPlayer(sprite: AseDoc, file: File, resultsEl: HTMLElement) {
   const label = el('span', { class: 'anr-hint' }, '');
   function show(i: number) {
     current = ((i % frameCount) + frameCount) % frameCount;
-    const rgba = frameAt(current);
-    const data = new Uint8ClampedArray(rgba.buffer as ArrayBuffer, rgba.byteOffset, rgba.length);
-    ctx.putImageData(new ImageData(data, sprite.width, sprite.height), 0, 0);
+    ctx.putImageData(new ImageData(frameAt(current) as Uint8ClampedArray<ArrayBuffer>, sprite.width, sprite.height), 0, 0);
     label.textContent = 'Frame ' + (current + 1) + ' / ' + frameCount +
       ' · ' + sprite.frames[current].duration + ' ms';
   }

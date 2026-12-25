@@ -1,4 +1,4 @@
-/* Analyser - IFC / BIM models (.ifc, .ifczip)
+/* Analyser - IFC / BIM models (.ifc)
 
    An IFC file is a building described as a graph of objects. It is written in
    STEP syntax (ISO 10303-21): one numbered instance per line, each naming its
@@ -27,7 +27,10 @@
 
    Boolean results (a wall with an opening cut through it) are counted and named
    rather than evaluated: doing that properly means a CSG kernel, and drawing the
-   first operand unclipped would quietly show a wall with no window in it. */
+   first operand unclipped would quietly show a wall with no window in it. Holes
+   the file states apart from the shape - hollow profiles, inner face bounds,
+   opening elements - are not cut either: those shapes are drawn solid, and the
+   note under the viewer counts them. */
 
 import { el, row, rowHelp, h3help, errorCard, fmtBytes } from '../core/util.js';
 import { buildGeoFromIndexed, buildViewerCard, startViewer } from './stl.js';
@@ -116,7 +119,7 @@ export function parseStep(text: string) {
       if (text[i] === '(') {                    // typed value - keep the payload
         const t = text.slice(start, i).trim();
         const a = readList();
-        return { t, v: typeof a[0] === 'number' ? a[0] : a[0], a };
+        return { t, v: a[0], a };
       }
       i++;
     }
@@ -234,6 +237,29 @@ class Model {
       x[0], y[0], z[0], o[0],
       x[1], y[1], z[1], o[1],
       x[2], y[2], z[2], o[2],
+      0, 0, 0, 1,
+    ]);
+  }
+
+  // IfcCartesianTransformationOperator3D (Axis1, Axis2, LocalOrigin, Scale, Axis3,
+  // and Scale2/Scale3 on the nonUniform kind) -> a matrix, by the schema's
+  // IfcBaseAxis: Z from Axis3, X from Axis1 off Z, Y from Axis2 off both - so a
+  // reversed Axis2 mirrors, which a cross product would lose.
+  operatorMatrix(v: Val): Mat {
+    const e = this.get(v);
+    if (!e) return identity();
+    const off = (a: number[], b: number[]) => { const d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; return a.map((x, k) => x - d * b[k]); };
+    const unit = (a: number[], dflt: number[]) => { const l = Math.hypot(a[0], a[1], a[2]); return l < 1e-9 ? dflt : a.map((x) => x / l); };
+    const z = unit(this.dir(e.args[4], [0, 0, 1]), [0, 0, 1]);
+    const x = unit(off(this.dir(e.args[0], [1, 0, 0]), z), unit(off([0, 1, 0], z), [0, 0, 1]));
+    const right = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
+    const y = unit(off(off(this.dir(e.args[1], right), z), x), right);
+    const o = this.point(e.args[2]);
+    const s = num(e.args[3], 1), sy = num(e.args[5], s), sz = num(e.args[6], s);
+    return new Float64Array([
+      x[0] * s, y[0] * sy, z[0] * sz, o[0],
+      x[1] * s, y[1] * sy, z[1] * sz, o[1],
+      x[2] * s, y[2] * sy, z[2] * sz, o[2],
       0, 0, 0, 1,
     ]);
   }
@@ -380,7 +406,8 @@ function extrude(mesh: Mesh, outline: number[][], depth: number, dirv: number[],
   }
 }
 
-interface GeomStats { drawn: number; skipped: Record<string, number>; }
+// `solid` counts drawn shapes whose own holes were left out.
+interface GeomStats { drawn: number; solid: number; skipped: Record<string, number>; }
 
 const mappedStack = new Set<number>();
 
@@ -396,15 +423,17 @@ function shapeItem(m: Model, item: Val, world: Mat, mesh: Mesh, stats: GeomStats
       const local = e.args[1] ? m.axisMatrix(e.args[1]) : identity();
       const dir = m.dir(e.args[2], [0, 0, 1]);
       extrude(mesh, outline, num(e.args[3]), dir, matMul(world, local));
+      if (/HOLLOW|WITHVOIDS/.test(m.get(e.args[0])!.type)) stats.solid++;
       stats.drawn++;
       return;
     }
+    // An IfcAdvancedBrep is not in this case: its loops are edges on curved surfaces,
+    // not points, so it goes to the shapes that are named but not drawn.
     case 'IFCFACETEDBREP':
-    case 'IFCADVANCEDBREP':
     case 'IFCFACETEDBREPWITHVOIDS': {
       const shell = m.get(e.args[0]);
       if (!shell || !Array.isArray(shell.args[0])) return;
-      let any = false;
+      let any = false, holes = e.type === 'IFCFACETEDBREPWITHVOIDS';
       for (const faceRef of shell.args[0] as Val[]) {
         const face = m.get(faceRef);
         if (!face || !Array.isArray(face.args[0])) continue;
@@ -416,16 +445,16 @@ function shapeItem(m: Model, item: Val, world: Mat, mesh: Mesh, stats: GeomStats
           // one, so with several bounds the plain ones are holes and are
           // skipped. With only one it IS the outline, whichever class it uses -
           // and exporters differ on that.
-          if (bounds.length > 1 && bound.type === 'IFCFACEBOUND') continue;
+          if (bounds.length > 1 && bound.type === 'IFCFACEBOUND') { holes = true; continue; }
           const loop = m.get(bound.args[0]);
-          if (!loop || !Array.isArray(loop.args[0])) continue;
+          if (!loop || loop.type !== 'IFCPOLYLOOP' || !Array.isArray(loop.args[0])) continue;
           const pts = (loop.args[0] as Val[]).map((p) => { const c = m.point(p); return apply(world, c[0], c[1], c[2]); });
           if (pts.length < 3) continue;
           for (let k = 1; k + 1 < pts.length; k++) pushTri(mesh, pts[0], pts[k], pts[k + 1]);
           any = true;
         }
       }
-      if (any) stats.drawn++;
+      if (any) { stats.drawn++; if (holes) stats.solid++; }
       return;
     }
     case 'IFCPOLYGONALFACESET':
@@ -447,12 +476,15 @@ function shapeItem(m: Model, item: Val, world: Mat, mesh: Mesh, stats: GeomStats
       } else {
         const faces = e.args[2];
         if (!Array.isArray(faces)) return;
+        let holes = false;
         for (const fRef of faces as Val[]) {
           const face = m.get(fRef);
           if (!face || !Array.isArray(face.args[0])) continue;
+          if (face.type === 'IFCINDEXEDPOLYGONALFACEWITHVOIDS') holes = true;
           const pts = (face.args[0] as number[]).map((k) => coords[num(k) - 1]).filter(Boolean);
           for (let k = 1; k + 1 < pts.length; k++) pushTri(mesh, pts[0], pts[k], pts[k + 1]);
         }
+        if (holes) stats.solid++;
       }
       stats.drawn++;
       return;
@@ -463,13 +495,7 @@ function shapeItem(m: Model, item: Val, world: Mat, mesh: Mesh, stats: GeomStats
       const source = m.get(e.args[0]);
       if (!source) return;
       const origin = source.args[0] ? m.axisMatrix(source.args[0]) : identity();
-      const target = m.get(e.args[1]);
-      let op = identity();
-      if (target && target.args[2]) {
-        const loc = m.point(target.args[2]);
-        const scale = target.args[3] != null ? num(target.args[3], 1) : 1;
-        op = new Float64Array([scale, 0, 0, loc[0], 0, scale, 0, loc[1], 0, 0, scale, loc[2], 0, 0, 0, 1]);
-      }
+      const op = m.operatorMatrix(e.args[1]);
       const rep = m.get(source.args[1]);
       if (!rep || !Array.isArray(rep.args[3])) return;
       // A mapped item whose representation maps itself again is a loop, not a
@@ -507,8 +533,7 @@ interface Node {
 }
 
 const label = (e: Entity) => str(e.args[2]) || '';
-const pretty = (t: string) => t.replace(/^IFC/, '').replace(/STANDARDCASE$/, '')
-  .replace(/([a-z])([A-Z])/g, '$1 $2');
+const pretty = (t: string) => t.replace(/^IFC/, '').replace(/STANDARDCASE$/, '');
 
 export async function renderIfc(file: File, resultsEl: HTMLElement) {
   resultsEl.hidden = false;
@@ -550,8 +575,6 @@ export async function renderIfc(file: File, resultsEl: HTMLElement) {
   const aggregates: Record<number, number[]> = {};      // parent -> children
   const contained: Record<number, number[]> = {};       // storey -> elements
   const propsFor: Record<number, number[]> = {};        // object -> property-set ids
-  const materialFor: Record<number, number> = {};
-  const typeFor: Record<number, number> = {};
   let project = -1;
   for (const [id, e] of entities) {
     counts[e.type] = (counts[e.type] || 0) + 1;
@@ -573,24 +596,21 @@ export async function renderIfc(file: File, resultsEl: HTMLElement) {
       if (pset >= 0 && Array.isArray(e.args[4])) {
         for (const o of e.args[4] as Val[]) if (isRef(o)) (propsFor[o.r] || (propsFor[o.r] = [])).push(pset);
       }
-    } else if (e.type === 'IFCRELASSOCIATESMATERIAL') {
-      const mat = isRef(e.args[5]) ? e.args[5].r : -1;
-      if (mat >= 0 && Array.isArray(e.args[4])) for (const o of e.args[4] as Val[]) if (isRef(o)) materialFor[o.r] = mat;
-    } else if (e.type === 'IFCRELDEFINESBYTYPE') {
-      const t = isRef(e.args[5]) ? e.args[5].r : -1;
-      if (t >= 0 && Array.isArray(e.args[4])) for (const o of e.args[4] as Val[]) if (isRef(o)) typeFor[o.r] = t;
     }
   }
 
-  // The length unit, so the dimensions below can be stated in metres rather than
-  // in whatever the authoring tool happened to use.
+  // The length unit the project assigns. An imperial file also holds an SI metre, as
+  // what its foot is converted from, so the assignment is the only place to ask.
   let unit = '';
-  for (const e of entities.values()) {
-    if (e.type !== 'IFCSIUNIT') continue;
-    if (!e.args[1] || (e.args[1] as any).e !== 'LENGTHUNIT') continue;
-    const prefix = e.args[2] && (e.args[2] as any).e;
-    const name = e.args[3] && (e.args[3] as any).e;
-    unit = (prefix ? String(prefix).toLowerCase() : '') + String(name || 'metre').toLowerCase();
+  const proj = entities.get(project), assigned = proj && m.get(proj.args[8]);
+  for (const ref of (assigned && Array.isArray(assigned.args[0]) ? assigned.args[0] : []) as Val[]) {
+    const e = m.get(ref);
+    if (!e || !e.args[1] || (e.args[1] as any).e !== 'LENGTHUNIT') continue;
+    if (e.type === 'IFCSIUNIT') {
+      const prefix = e.args[2] && (e.args[2] as any).e;
+      const name = e.args[3] && (e.args[3] as any).e;
+      unit = (prefix ? String(prefix).toLowerCase() : '') + String(name || 'metre').toLowerCase();
+    } else unit = str(e.args[2]).toLowerCase();   // IFCCONVERSIONBASEDUNIT: 'FOOT', 'INCH'
     break;
   }
 
@@ -664,7 +684,7 @@ export async function renderIfc(file: File, resultsEl: HTMLElement) {
     const box = el('div', { class: 'anr-tree-children' });
     for (const c of node.children) box.appendChild(renderTreeNode(c, depth + 1));
     // Elements grouped by type: a storey with 900 walls is unreadable as 900
-    // rows and perfectly readable as one row saying "Wall - 900".
+    // rows and perfectly readable as one row saying "WALL 900".
     const byType: Record<string, { id: number; name: string }[]> = {};
     for (const x of node.elements) (byType[x.type] || (byType[x.type] = [])).push({ id: x.id, name: x.name });
     for (const [type, list] of Object.entries(byType).sort((a, b) => b[1].length - a[1].length)) {
@@ -704,18 +724,20 @@ export async function renderIfc(file: File, resultsEl: HTMLElement) {
 
   // ---- geometry ----
   const mesh: Mesh = { verts: [], tris: [] };
-  const stats: GeomStats = { drawn: 0, skipped: {} };
-  let products = 0;
-  try {
-    for (const e of entities.values()) {
-      if (mesh.tris.length / 3 >= IFC_TRI_MAX) break;
-      // Products carry placement at 5 and representation at 6. Openings and
-      // spaces are skipped: an opening is a hole rather than a thing, and a
-      // space is an invisible volume that would enclose everything else.
-      if (!/^IFC(WALL|SLAB|BEAM|COLUMN|DOOR|WINDOW|ROOF|STAIR|RAILING|COVERING|FURNITURE|PLATE|MEMBER|PILE|FOOTING|CURTAINWALL|FLOWTERMINAL|FLOWSEGMENT|FLOWFITTING|BUILDINGELEMENTPROXY|DISCRETEACCESSORY|MECHANICALFASTENER|CHIMNEY|SHADINGDEVICE|RAMP)/.test(e.type)) continue;
-      const rep = m.get(e.args[6]);
-      if (!rep || !Array.isArray(rep.args[2])) continue;
-      products++;
+  const stats: GeomStats = { drawn: 0, solid: 0, skipped: {} };
+  let products = 0, failed = 0;
+  const stopped = () => mesh.tris.length / 3 >= IFC_TRI_MAX || m.steps > IFC_WALK_MAX;
+  for (const e of entities.values()) {
+    if (stopped()) break;
+    // Any product: placement at 5, representation at 6. Openings and spaces are
+    // skipped: an opening is a hole rather than a thing, and a space is an invisible
+    // volume that would enclose everything else. So are the helpers with no body.
+    if (/^IFC(OPENING|SPACE|SPATIALZONE|EXTERNALSPATIAL|VIRTUALELEMENT|VOIDINGFEATURE|ANNOTATION|GRID|STRUCTURAL)/.test(e.type)) continue;
+    const rep = m.get(e.args[6]);
+    if (!rep || rep.type !== 'IFCPRODUCTDEFINITIONSHAPE' || !Array.isArray(rep.args[2])) continue;
+    products++;
+    // One broken element must not take the rest of the building with it.
+    try {
       const world = m.placement(e.args[5]);
       for (const rRef of rep.args[2] as Val[]) {
         const r = m.get(rRef);
@@ -726,14 +748,19 @@ export async function renderIfc(file: File, resultsEl: HTMLElement) {
         if (kind && kind !== 'Body') continue;
         for (const item of r.args[3] as Val[]) shapeItem(m, item, world, mesh, stats);
       }
-    }
-  } catch (_) { /* draw whatever was built */ }
+    } catch (_) { failed++; }
+  }
+  const openings = counts.IFCRELVOIDSELEMENT || 0;
+  const gaps = (stats.solid ? ' ' + stats.solid.toLocaleString() + ' of them have holes of their own that are not cut, so they look solid.' : '')
+    + (openings ? ' ' + openings.toLocaleString() + ' openings for doors, windows and stairs are not cut out of the walls and slabs.' : '');
+  const trouble = (failed ? ' ' + failed.toLocaleString() + ' elements could not be read.' : '')
+    + (stopped() ? ' Stopped after ' + Math.floor(mesh.tris.length / 3).toLocaleString() + ' triangles, so part of the model is missing.' : '');
 
   if (mesh.tris.length >= 3) {
     const geo = buildGeoFromIndexed(mesh.verts, mesh.tris, 'IFC');
     const { viewCard, viewer } = buildViewerCard(geo, 'Model', { zUp: true });
     const note = el('p', { class: 'anr-hint' },
-      stats.drawn.toLocaleString() + ' shapes drawn from ' + products.toLocaleString() + ' elements.' +
+      stats.drawn.toLocaleString() + ' shapes drawn from ' + products.toLocaleString() + ' elements.' + gaps + trouble +
       (Object.keys(stats.skipped).length
         ? ' Not drawn: ' + Object.entries(stats.skipped).sort((a, b) => b[1] - a[1]).slice(0, 5)
             .map(([k, v]) => v.toLocaleString() + ' ' + k).join(', ') +
@@ -748,7 +775,7 @@ export async function renderIfc(file: File, resultsEl: HTMLElement) {
       'Three kinds of shape are drawn: profiles extruded along a direction (which is what most walls, columns and slabs are), explicit meshes, and the mapped items that place a type\'s shape at each of its instances.');
     c.appendChild(gh); c.appendChild(ghelp);
     c.appendChild(el('p', { class: 'anr-hint' }, products
-      ? 'This model\'s ' + products.toLocaleString() + ' elements are built from shapes that need a solid-modelling kernel to evaluate - boolean cuts and swept surfaces - so there is nothing here that can be drawn honestly. The structure and properties above are complete.'
+      ? 'This model\'s ' + products.toLocaleString() + ' elements are built from shapes that need a solid-modelling kernel to evaluate - boolean cuts and swept surfaces - so there is nothing here that can be drawn honestly.' + trouble + ' The structure and properties above are complete.'
       : 'No product geometry found. This may be a model carrying only spatial structure and properties, which is a normal way to exchange a schedule or a quantity take-off.'));
     resultsEl.appendChild(c);
   }
@@ -769,12 +796,11 @@ export async function renderIfc(file: File, resultsEl: HTMLElement) {
   }
 
   // ---- property sets ----
-  const psetNames: Record<string, number> = {};
-  for (const [, e] of entities) {
-    if (e.type === 'IFCPROPERTYSET' || e.type === 'IFCELEMENTQUANTITY') {
-      const nm = str(e.args[2]) || '(unnamed)';
-      psetNames[nm] = (psetNames[nm] || 0) + 1;
-    }
+  const psetNames: Record<string, number> = {};   // name -> how many objects carry a set of that name
+  const psetName = (e?: Entity) => e && (e.type === 'IFCPROPERTYSET' || e.type === 'IFCELEMENTQUANTITY') ? str(e.args[2]) || '(unnamed)' : '';
+  for (const e of entities.values()) { const nm = psetName(e); if (nm) psetNames[nm] = 0; }
+  for (const ids of Object.values(propsFor)) {
+    for (const nm of new Set(ids.map((id) => psetName(entities.get(id))))) if (nm) psetNames[nm]++;
   }
   if (Object.keys(psetNames).length) {
     const c = el('div', { class: 'anr-card' });
@@ -784,7 +810,7 @@ export async function renderIfc(file: File, resultsEl: HTMLElement) {
     const t = el('table', { class: 'anr-readout' });
     t.appendChild(el('tr', {}, [el('th', {}, 'Property set'), el('th', {}, 'Attached to')]));
     for (const [nm, n] of Object.entries(psetNames).sort((a, b) => b[1] - a[1]).slice(0, 120)) {
-      t.appendChild(el('tr', {}, [el('td', {}, nm), el('td', {}, n.toLocaleString() + ' objects')]));
+      t.appendChild(el('tr', {}, [el('td', {}, nm), el('td', {}, n.toLocaleString() + (n === 1 ? ' object' : ' objects'))]));
     }
     c.appendChild(el('div', { class: 'anr-table-wrap' }, [t]));
     resultsEl.appendChild(c);

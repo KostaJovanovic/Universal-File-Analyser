@@ -7,12 +7,13 @@
 
    Adding a case here is step 2 of 5 when a format gets its own renderer - the
    whole checklist is at the ROUTES table in app.js. Two rules hold in this file:
-   the returned kind MUST exist in ROUTES (a typo routes to the hex dump with no
-   error anywhere), and nothing here may read the file's bytes. Content-based
+   the returned kind MUST exist in ROUTES (the return type
+   checks that), and nothing here may read the file's bytes. Content-based
    decisions belong in core/file-sniff.ts, which resolveKind() layers on top;
    keeping this function synchronous and name-only is what lets the folder scan
    classify thousands of entries without touching their contents. */
 
+import type { Kind } from './types.js';
 import { fileExt } from './util.js';
 import { PHOTO_EXTS, AUDIO_EXTS, VIDEO_EXTS, CSV_EXTS, SVG_EXTS } from './formats.js';
 import { isProprietaryExt } from '../renderers/proprietary.js';
@@ -71,7 +72,7 @@ const TRACKER_EXTS = new Set([
   'smod', 'st26', 'stk', 'stx', 'symmod', 'tcb', 'ult', 'unic', 'wow', 'xmf', 'xpk',
 ]);
 
-export function classifyFile(file: File) {
+export function classifyFile(file: File): Kind {
   const t = (file.type || '').toLowerCase();
   const ext = fileExt(file.name);
   // SVG before generic image/ MIME so it gets its own handler
@@ -114,8 +115,8 @@ export function classifyFile(file: File) {
   if (ext === 'mht' || ext === 'mhtml') return 'mhtml';
   if (ext === 'webarchive') return 'webarchive';
   if (MARKUP_EXTS.has(ext)) return 'markup';
-  // `.mod` collides: it is both a tracker/Amiga music module (handled as audio
-  // by proprietary.js) and a Go module manifest, which is always named exactly
+  // `.mod` collides: it is both a tracker/Amiga music module (the tracker
+  // viewer, through TRACKER_EXTS) and a Go module manifest, which is always named exactly
   // "go.mod". Route the Go file to the text viewer so it is not opened as sound.
   if (ext === 'mod' && file.name.toLowerCase() === 'go.mod') return 'markup';
   // Structured data / notebooks / email / diagrams - real viewers for what
@@ -295,6 +296,7 @@ export function classifyFile(file: File) {
   // Dockerfile, shell scripts with no suffix, ...). The magic-sniff and
   // suggestion-popup paths in handleFile still run for this kind, so an
   // extensionless PDF / PNG / git object opens as itself or offers a re-open.
+  if (/^(known_hosts|authorized_keys)$/i.test(file.name)) return 'proprietary';   // SSH key databases are named, not suffixed
   if (!ext) return 'extensionless';
   return 'unknown';
 }

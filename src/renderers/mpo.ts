@@ -75,10 +75,8 @@ export function parseMpfEntries(buf: ArrayBuffer) {
     const e = ifdPos + 2 + i * 12;
     if (e + 12 > n) return null;
     const tag = dv.getUint16(e, le);
-    const valCount = dv.getUint32(e + 4, le);
     if (tag === 0xB001) numImages = dv.getUint32(e + 8, le);          // NumberOfImages
     else if (tag === 0xB002) entryOffset = mpStart + dv.getUint32(e + 8, le); // MP Entry -> offset
-    void valCount;
   }
   if (entryOffset < 0) return null;
   if (!numImages || numImages > 64) numImages = 0;                    // sanity / unknown

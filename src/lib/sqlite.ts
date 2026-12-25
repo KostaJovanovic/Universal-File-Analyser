@@ -15,7 +15,7 @@ let _sqlPromise: Promise<any>|null = null;
 // object, or null if the library couldn't be loaded/initialised.
 export async function getSQL() {
   if (_sqlPromise) return _sqlPromise;
-  _sqlPromise = (async () => {
+  const p = _sqlPromise = (async () => {
     try {
       if (!window.initSqlJs) await loadScript('assets/vendor/sqljs/sql-wasm.js');
       if (!window.initSqlJs) return null;
@@ -27,7 +27,8 @@ export async function getSQL() {
       return null;
     }
   })();
-  return _sqlPromise;
+  p.then((SQL) => { if (!SQL) _sqlPromise = null; });   // a failed load may be retried
+  return p;
 }
 
 // Open a File as a SQLite database. Returns the opened db (caller must call

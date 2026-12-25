@@ -7,7 +7,8 @@
    hurt it; killing it pays out score + power-ups + a heal, and the first boss beaten
    unlocks the optional start-wave picker. Each boss is a set of hittable "nodes". */
 import { TAU, rand, pick, ARCHIVE_POOL, FILE_POOL, WAVE_GRACE, MAX_POWERUPS, MAX_LIVES, SHIELD_DUR, SPAWN_INVULN, NUKE_WHITE, NUKE_FADE, BOSS_COLOR, UFO_REWARD_COLOR, MONO, POWERUP_DEF, BOSS_UNLOCK_KEY } from './config.js';
-import { g, immortal, saveHi } from './state.js';
+import { g, immortal, addScore } from './state.js';
+import { wrap, wrapDelta, randomSpot } from './geometry.js';
 import { burst, makeAsteroid, makePowerup, spawnWave, resetShip, destroyAsteroid, loseLife } from './world.js';
 import { makeUfo } from './ufos.js';
 // Hoisted (restart() -> spawnWave() runs during init and must be able to call this).
@@ -170,10 +171,32 @@ export function ensureRamPickup() {
     pu.life = Infinity;
     g.powerups.push(pu);
 }
+// A boss is worth a heal (or a shield at full health) and three power-ups...
+function bossReward() {
+    const { cx, cy, HW, HH } = g;
+    if (g.lives < MAX_LIVES)
+        g.lives++;
+    else
+        g.shield = Math.max(g.shield, SHIELD_DUR);
+    for (let k = 0; k < 3; k++)
+        g.powerups.push(makePowerup(cx + rand(-HW, HW) * 0.5, cy + rand(-HH, HH) * 0.5));
+}
+// ...and the first one ever beaten unlocks the start-wave picker for good.
+function unlockStartPicker() {
+    if (g.bossEverBeaten)
+        return;
+    g.bossEverBeaten = true;
+    try {
+        localStorage.setItem(BOSS_UNLOCK_KEY, '1');
+    }
+    catch (_) { }
+    if (g.startToggleBtn)
+        g.startToggleBtn.style.display = '';
+}
 // Mega defeated: play a ~10s cinematic. Clear the stage, grant the rewards, then let
 // updateMegaOutro escalate the explosions before the next wave starts.
 export function startMegaOutro() {
-    const { cx, cy, HW, HH, ship } = g;
+    const { ship } = g;
     const b = g.boss;
     b.dying = true;
     b.outroT = 0;
@@ -197,23 +220,8 @@ export function startMegaOutro() {
     g.hideShip = true;
     ship.invuln = Math.max(ship.invuln, 12); // ship vanishes into the blast; returns next wave
     burst(ship.x, ship.y, '#fff', { count: 18, speed: 170, life: 0.7, lines: true });
-    if (!g.sandbox) {
-        g.score += 1500;
-        if (g.score > g.highScore) {
-            g.highScore = g.score;
-            g.newHigh = true;
-            saveHi();
-        }
-    }
-    if (!g.bossEverBeaten) {
-        g.bossEverBeaten = true;
-        try {
-            localStorage.setItem(BOSS_UNLOCK_KEY, '1');
-        }
-        catch (_) { }
-        if (g.startToggleBtn)
-            g.startToggleBtn.style.display = '';
-    }
+    addScore(1500);
+    unlockStartPicker();
     burst(b.x, b.y, '#fff', { count: 26, speed: 220, life: 0.9, lines: true });
 }
 export function updateMegaOutro(dt) {
@@ -250,16 +258,10 @@ export function updateMegaOutro(dt) {
         finishMegaOutro(); // flash matches a nuke's length; never sooner than 10s
 }
 export function finishMegaOutro() {
-    const { cx, cy, HW, HH } = g;
     g.boss = null; // clearing the boss releases the white walls / wrap
     g.hideShip = false;
     resetShip(SPAWN_INVULN); // ship returns fresh - no life lost
-    if (g.lives < MAX_LIVES)
-        g.lives++;
-    else
-        g.shield = Math.max(g.shield, SHIELD_DUR);
-    for (let k = 0; k < 3; k++)
-        g.powerups.push(makePowerup(cx + rand(-HW, HW) * 0.5, cy + rand(-HH, HH) * 0.5));
+    bossReward();
     spawnWave();
 }
 // The cinematic itself: shockwave rings, a building core glow, then a full detonation flash.
@@ -351,17 +353,13 @@ export function drawMegaMessage() {
 // One stray medium/large asteroid, dropped away from the ship with arrival grace (flagged
 // solo so it never triggers the wave banner). Keeps boss fights lively.
 export function spawnBossAsteroid() {
-    const { cx, cy, HW, HH, S, ship } = g;
+    const { S } = g;
     // The mega drips asteroids fast; in its sealed arena they can't wrap away, so hold a soft
     // cap (re-arm still ticks, it just waits for room) to keep the field busy but survivable.
     if (g.boss && g.boss.type === 'megastructure' && g.asteroids.length >= 12)
         return;
     const size = Math.random() < 0.5 ? 3 : 2;
-    let x, y, tries = 0;
-    do {
-        x = cx + rand(-HW, HW) * 0.92;
-        y = cy + rand(-HH, HH) * 0.92;
-    } while (Math.hypot(x - ship.x, y - ship.y) < 170 * S && ++tries < 30);
+    const [x, y] = randomSpot(0.92, 170 * S);
     const a = makeAsteroid(x, y, size, pick(size === 3 ? ARCHIVE_POOL : FILE_POOL));
     a.grace = WAVE_GRACE;
     a.solo = true;
@@ -369,14 +367,10 @@ export function spawnBossAsteroid() {
 }
 // A power-up somewhere around the arena (away from the ship), respecting the on-screen cap.
 export function spawnBossPowerup() {
-    const { cx, cy, HW, HH, S, ship } = g;
+    const { S } = g;
     if (g.puSpawnOff || g.powerups.length >= MAX_POWERUPS)
         return;
-    let x, y, tries = 0;
-    do {
-        x = cx + rand(-HW, HW) * 0.85;
-        y = cy + rand(-HH, HH) * 0.85;
-    } while (Math.hypot(x - ship.x, y - ship.y) < 120 * S && ++tries < 20);
+    const [x, y] = randomSpot(0.85, 120 * S);
     g.powerups.push(makePowerup(x, y));
 }
 export function spawnBoss(forcedType) {
@@ -411,7 +405,6 @@ export function spawnBoss(forcedType) {
         b.pings = [];
         b.pingCd = 0.5;
         b.sweepHitCd = 0; // radar attack once the core is exposed
-        b.coreReady = false;
         b.gunsKilled = false;
         b.dying = false;
         b.stage2T = 0; // ram-the-core endgame, then the cinematic outro
@@ -457,14 +450,14 @@ export function bossNodePos(b, n) {
     return _np;
 }
 // A node can be damaged unless dead - except the megastructure core, sealed until every
-// weak point is destroyed.
-export function bossNodeVulnerable(b, n) {
+// weak point is destroyed, and even then only the battering ram (byRam) can hurt it.
+export function bossNodeVulnerable(b, n, byRam) {
     if (n.dead || b.grace > 0)
         return false; // no hitbox while it's still the arrival outline
     if (n.kind === 'head')
         return false; // serpent head is invulnerable (but lethal to touch)
     if (n.kind === 'core' && b.type === 'megastructure')
-        return b.nodes.every((x) => x.kind !== 'weak' || x.dead); // core sealed until the rim is cleared
+        return !!byRam && b.nodes.every((x) => x.kind !== 'weak' || x.dead); // core sealed until the rim is cleared
     return true;
 }
 export function bossDead(b) {
@@ -494,8 +487,6 @@ export function hitBossAt(x, y, padR, dmg) {
     for (const n of boss.nodes) {
         if (!bossNodeVulnerable(boss, n))
             continue;
-        if (boss.type === 'megastructure' && n.kind === 'core')
-            continue; // bullets pass through the core (ram-only)
         const [nx, ny] = bossNodePos(boss, n);
         const rr = n.r + padR;
         if ((x - nx) * (x - nx) + (y - ny) * (y - ny) < rr * rr) {
@@ -508,39 +499,33 @@ export function hitBossAt(x, y, padR, dmg) {
 // Body chain follow: each segment trails the one ahead at fixed spacing via the shortest wrapped
 // delta, so it feeds cleanly through the toroidal seam. Shared by the live serpent and its death curl.
 function snakeFollow(b) {
-    const { cx, cy, HW, HH } = g;
-    const W = HW * 2, H2 = HH * 2;
     for (let i = 1; i < b.nodes.length; i++) {
         const p = b.nodes[i - 1], n = b.nodes[i];
-        let dx = n.ax - p.ax, dy = n.ay - p.ay;
-        if (dx > HW)
-            dx -= W;
-        else if (dx < -HW)
-            dx += W;
-        if (dy > HH)
-            dy -= H2;
-        else if (dy < -HH)
-            dy += H2;
+        const [dx, dy] = wrapDelta(p.ax, p.ay, n.ax, n.ay);
         const d = Math.hypot(dx, dy) || 1;
-        let nx = p.ax + (dx / d) * b.spacing, ny = p.ay + (dy / d) * b.spacing;
-        if (nx < cx - HW)
-            nx += W;
-        else if (nx > cx + HW)
-            nx -= W;
-        if (ny < cy - HH)
-            ny += H2;
-        else if (ny > cy + HH)
-            ny -= H2;
-        n.ax = nx;
-        n.ay = ny;
+        putNode(n, p.ax + (dx / d) * b.spacing, p.ay + (dy / d) * b.spacing);
     }
+}
+// Place a serpent node, wrapped back into the field.
+const _put = { x: 0, y: 0 };
+function putNode(n, x, y) {
+    _put.x = x;
+    _put.y = y;
+    wrap(_put);
+    n.ax = _put.x;
+    n.ay = _put.y;
+}
+// Drive the head forward along its heading; the body trails after it.
+function moveSnake(b, spd, dt) {
+    const head = b.nodes[0];
+    putNode(head, head.ax + Math.cos(b.headAngle) * spd * dt, head.ay + Math.sin(b.headAngle) * spd * dt);
+    snakeFollow(b);
 }
 // Serpent boss: head drives forward at constant speed and can only pivot; the body chain
 // follows via shortest-wrapped-delta so it feeds cleanly through the toroidal seam.
 export function updateSnake(b, dt) {
-    const { cx, cy, HW, HH, S } = g;
+    const { S } = g;
     const head = b.nodes[0];
-    const W = HW * 2, H2 = HH * 2;
     // Once it drops to 50% HP the serpent turns hunter: it steers straight, at the usual turn-rate
     // cap, at the nearest asteroid (red = a segment + power-up, white = 3% heal). Otherwise it wanders.
     let hp = 0, max = 0;
@@ -581,18 +566,7 @@ export function updateSnake(b, dt) {
     b.hpFrac = max > 0 ? hp / max : 1; // read by the drip timer (more food when it's low)
     const spd = 210 * S * (max > 0 && hp <= max * 0.1 ? 1.5 : 1); // frenzied 1.5x dash below 10% HP
     b.spd = spd; // shared with the hunt-path overlay so its predicted curve matches
-    let hx = head.ax + Math.cos(b.headAngle) * spd * dt, hy = head.ay + Math.sin(b.headAngle) * spd * dt;
-    if (hx < cx - HW)
-        hx += W;
-    else if (hx > cx + HW)
-        hx -= W;
-    if (hy < cy - HH)
-        hy += H2;
-    else if (hy > cy + HH)
-        hy -= H2;
-    head.ax = hx;
-    head.ay = hy;
-    snakeFollow(b);
+    moveSnake(b, spd, dt);
 }
 // The serpent feeds on what its head sweeps over: any asteroid is swallowed whole (removed, no
 // split, no score). A RED (archive, size-3) rock regrows one lost segment and coughs up a power-up
@@ -667,23 +641,8 @@ export function startSnakeOutro() {
     g.ufos.length = 0;
     g.missiles.length = 0;
     ship.invuln = Math.max(ship.invuln, 12); // safe through the whole cinematic
-    if (!g.sandbox) {
-        g.score += 1000;
-        if (g.score > g.highScore) {
-            g.highScore = g.score;
-            g.newHigh = true;
-            saveHi();
-        }
-    }
-    if (!g.bossEverBeaten) {
-        g.bossEverBeaten = true;
-        try {
-            localStorage.setItem(BOSS_UNLOCK_KEY, '1');
-        }
-        catch (_) { }
-        if (g.startToggleBtn)
-            g.startToggleBtn.style.display = '';
-    }
+    addScore(1000);
+    unlockStartPicker();
 }
 export function updateSnakeOutro(dt) {
     const b = g.boss;
@@ -691,33 +650,11 @@ export function updateSnakeOutro(dt) {
     if (!b.exploded) {
         // Carve a circle at the normal cruising speed and turn rate; the spine (every node position)
         // trails onto that ring. No hunting, no segment regrowth, no shake.
-        const { cx, cy, HW, HH, S } = g;
-        const W = HW * 2, H2 = HH * 2;
         const head = b.nodes[0];
         const px = head.ax, py = head.ay;
-        const spd = 210 * S;
         b.headAngle += b.turn * dt;
-        let hx = head.ax + Math.cos(b.headAngle) * spd * dt, hy = head.ay + Math.sin(b.headAngle) * spd * dt;
-        if (hx < cx - HW)
-            hx += W;
-        else if (hx > cx + HW)
-            hx -= W;
-        if (hy < cy - HH)
-            hy += H2;
-        else if (hy > cy + HH)
-            hy -= H2;
-        head.ax = hx;
-        head.ay = hy;
-        snakeFollow(b);
-        let dx = head.ax - px, dy = head.ay - py; // head travel this frame (unwrap the seam)
-        if (dx > HW)
-            dx -= W;
-        else if (dx < -HW)
-            dx += W;
-        if (dy > HH)
-            dy -= H2;
-        else if (dy < -HH)
-            dy += H2;
+        moveSnake(b, 210 * g.S, dt);
+        const [dx, dy] = wrapDelta(px, py, head.ax, head.ay); // head travel this frame, across the seam
         b.dieDist += Math.hypot(dx, dy);
         b.dieSpark -= dt;
         if (b.dieSpark <= 0) {
@@ -744,14 +681,8 @@ function snakeOutroExplode(b) {
     burst(head.ax, head.ay, g.ACCENT, { count: 40, speed: 260, life: 1.0 });
 }
 export function finishSnakeOutro() {
-    const { cx, cy, HW, HH } = g;
     g.boss = null;
-    for (let k = 0; k < 3; k++)
-        g.powerups.push(makePowerup(cx + rand(-HW, HW) * 0.5, cy + rand(-HH, HH) * 0.5));
-    if (g.lives < MAX_LIVES)
-        g.lives++;
-    else
-        g.shield = Math.max(g.shield, SHIELD_DUR);
+    bossReward();
     spawnWave();
 }
 export function updateBoss(dt) {
@@ -769,7 +700,7 @@ export function updateBoss(dt) {
         if (boss.type === 'megastructure')
             startMegaOutro(); // epic 10s+ send-off before the next wave
         else if (boss.type === 'segmented')
-            startSnakeOutro(); // coil-up, violent shake, then a big blast
+            startSnakeOutro(); // coils onto a circle, then a big blast
         else
             bossDefeated();
         return;
@@ -835,7 +766,6 @@ export function updateBoss(dt) {
         else if (b.rimState === 'sliding') {
             b.advance = Math.min(1, b.advance + dt / 4); // megaAnchor eases this out very slowly
             if (b.advance >= 1) {
-                b.coreReady = true;
                 updateMegaRadar(b, dt); // core fully exposed: the radar is live (its first sweep cuts the guns)
             }
         }
@@ -875,7 +805,7 @@ export function updateBoss(dt) {
             if (dx * dx + dy * dy >= rr * rr)
                 continue;
             if (ramming) {
-                if (g.ramHitCd <= 0 && bossNodeVulnerable(b, n) && ship.vx * dx + ship.vy * dy > 0) {
+                if (g.ramHitCd <= 0 && bossNodeVulnerable(b, n, true) && ship.vx * dx + ship.vy * dy > 0) {
                     damageBossNode(b, n, 2, nx, ny, true);
                     g.ramHitCd = 0.2;
                     ship.invuln = Math.max(ship.invuln, 0.2);
@@ -891,36 +821,15 @@ export function updateBoss(dt) {
     }
 }
 export function bossDefeated() {
-    const { cx, cy, HW, HH } = g;
     const b = g.boss;
     g.boss = null;
-    if (!g.sandbox) {
-        g.score += 1000;
-        if (g.score > g.highScore) {
-            g.highScore = g.score;
-            g.newHigh = true;
-            saveHi();
-        }
-    }
+    addScore(1000);
     for (const n of b.nodes) {
         const [nx, ny] = bossNodePos(b, n);
         burst(nx, ny, BOSS_COLOR, { count: 8, speed: 130, life: 0.6, lines: true });
     }
-    for (let k = 0; k < 3; k++)
-        g.powerups.push(makePowerup(cx + rand(-HW, HW) * 0.5, cy + rand(-HH, HH) * 0.5));
-    if (g.lives < MAX_LIVES)
-        g.lives++;
-    else
-        g.shield = Math.max(g.shield, SHIELD_DUR);
-    if (!g.bossEverBeaten) {
-        g.bossEverBeaten = true;
-        try {
-            localStorage.setItem(BOSS_UNLOCK_KEY, '1');
-        }
-        catch (_) { }
-        if (g.startToggleBtn)
-            g.startToggleBtn.style.display = '';
-    }
+    bossReward();
+    unlockStartPicker();
     spawnWave(); // advance to the next (normal) wave
 }
 // Arrival preview: the boss's silhouette as a dimmed, marching-dashed outline.
@@ -1084,6 +993,19 @@ function drawSerpentHunt(b) {
 function drawSnakeOutro(b) {
     if (b.exploded)
         return; // nothing left but the burst (drawn as particles)
+    const ctx = g.ctx;
+    ctx.save();
+    ctx.lineWidth = 2;
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = BOSS_COLOR;
+    ctx.shadowColor = BOSS_COLOR;
+    ctx.shadowBlur = 10;
+    drawSerpentBody(b, 1);
+    ctx.restore();
+}
+// The serpent itself: the spine through every node position, then the living nodes. Painted
+// again shifted by the field size for each edge it straddles, so it crosses seamlessly.
+function drawSerpentBody(b, spineAlpha) {
     const ctx = g.ctx, { cx, cy, HW, HH, S, MUTED } = g;
     const W = HW * 2, H2 = HH * 2, mg = b.r + 4 * S;
     let lx = false, rx = false, ty = false, by = false;
@@ -1107,35 +1029,23 @@ function drawSnakeOutro(b) {
         ys.push(H2);
     if (by)
         ys.push(-H2);
-    ctx.save();
-    ctx.lineWidth = 2;
-    ctx.lineJoin = 'round';
-    ctx.strokeStyle = BOSS_COLOR;
-    ctx.shadowColor = BOSS_COLOR;
-    ctx.shadowBlur = 10;
     for (const ox of xs)
         for (const oy of ys) {
             ctx.save();
             ctx.translate(ox, oy);
-            for (let i = 1; i < b.nodes.length; i++) { // spine line through every node position (shortest-wrapped, no streaks)
+            ctx.globalAlpha = spineAlpha;
+            for (let i = 1; i < b.nodes.length; i++) { // shortest-wrapped, so no streaks across the field
                 const a = b.nodes[i - 1], n = b.nodes[i];
-                let dx = n.ax - a.ax, dy = n.ay - a.ay;
-                if (dx > HW)
-                    dx -= W;
-                else if (dx < -HW)
-                    dx += W;
-                if (dy > HH)
-                    dy -= H2;
-                else if (dy < -HH)
-                    dy += H2;
+                const [dx, dy] = wrapDelta(a.ax, a.ay, n.ax, n.ay);
                 ctx.beginPath();
                 ctx.moveTo(a.ax, a.ay);
                 ctx.lineTo(a.ax + dx, a.ay + dy);
                 ctx.stroke();
             }
+            ctx.globalAlpha = 1;
             for (const n of b.nodes) {
                 if (n.dead)
-                    continue; // destroyed segments stay gone - never recovered for the death animation
+                    continue; // destroyed segments stay gone
                 ctx.strokeStyle = n.kind === 'head' ? MUTED : BOSS_COLOR;
                 ctx.beginPath();
                 ctx.arc(n.ax, n.ay, n.r, 0, TAU);
@@ -1149,13 +1059,12 @@ function drawSnakeOutro(b) {
             }
             ctx.restore();
         }
-    ctx.restore();
 }
 export function drawBoss() {
     const boss = g.boss;
     if (!boss)
         return;
-    const ctx = g.ctx, { cx, cy, HW, HH, S, MUTED } = g;
+    const ctx = g.ctx, { S, MUTED } = g;
     const b = boss;
     if (b.dying) {
         if (b.type === 'megastructure')
@@ -1175,67 +1084,8 @@ export function drawBoss() {
     ctx.shadowColor = BOSS_COLOR;
     ctx.shadowBlur = 10;
     if (b.type === 'segmented') {
-        const W = HW * 2, H2 = HH * 2, mg = b.r + 4 * S;
         drawSerpentHunt(b); // dotted intent path to the asteroid it's chasing (under the body)
-        let lx = false, rx = false, ty = false, by = false;
-        for (const n of b.nodes) {
-            if (n.ax < cx - HW + mg)
-                lx = true;
-            else if (n.ax > cx + HW - mg)
-                rx = true;
-            if (n.ay < cy - HH + mg)
-                ty = true;
-            else if (n.ay > cy + HH - mg)
-                by = true;
-        }
-        const xs = [0];
-        if (lx)
-            xs.push(W);
-        if (rx)
-            xs.push(-W);
-        const ys = [0];
-        if (ty)
-            ys.push(H2);
-        if (by)
-            ys.push(-H2);
-        for (const ox of xs)
-            for (const oy of ys) {
-                ctx.save();
-                ctx.translate(ox, oy);
-                ctx.globalAlpha = 0.4;
-                for (let i = 1; i < b.nodes.length; i++) {
-                    const a = b.nodes[i - 1], n = b.nodes[i];
-                    let dx = n.ax - a.ax, dy = n.ay - a.ay;
-                    if (dx > HW)
-                        dx -= W;
-                    else if (dx < -HW)
-                        dx += W;
-                    if (dy > HH)
-                        dy -= H2;
-                    else if (dy < -HH)
-                        dy += H2;
-                    ctx.beginPath();
-                    ctx.moveTo(a.ax, a.ay);
-                    ctx.lineTo(a.ax + dx, a.ay + dy);
-                    ctx.stroke();
-                }
-                ctx.globalAlpha = 1;
-                for (const n of b.nodes) {
-                    if (n.dead)
-                        continue;
-                    ctx.strokeStyle = n.kind === 'head' ? MUTED : BOSS_COLOR;
-                    ctx.beginPath();
-                    ctx.arc(n.ax, n.ay, n.r, 0, TAU);
-                    ctx.stroke();
-                    if (n.kind === 'head') {
-                        ctx.globalAlpha = 0.25;
-                        ctx.fillStyle = MUTED;
-                        ctx.fill();
-                        ctx.globalAlpha = 1;
-                    }
-                }
-                ctx.restore();
-            }
+        drawSerpentBody(b, 0.4);
     }
     else if (b.type === 'megastructure') {
         ctx.save();
@@ -1261,7 +1111,7 @@ export function drawBoss() {
         }
         const mcore = b.nodes.find((n) => n.kind === 'core');
         if (mcore && !mcore.dead && onField(b.x, b.y, mcore.r)) {
-            const exposed = bossNodeVulnerable(b, mcore);
+            const exposed = bossNodeVulnerable(b, mcore, true);
             ctx.strokeStyle = exposed ? BOSS_COLOR : MUTED;
             ctx.beginPath();
             ctx.arc(0, 0, mcore.r, 0, TAU);

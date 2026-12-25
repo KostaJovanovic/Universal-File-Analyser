@@ -50,14 +50,24 @@ class Wire {
     let shift = 0, v = 0;
     while (this.p < this.end) {
       const b = this.buf[this.p++];
-      // Above 2^53 a JS number stops being exact. Nothing here (field numbers,
-      // lengths, dimensions, versions) goes near that, and the alternative is a
-      // BigInt per varint, so the shift is done in floating point deliberately.
+      // Exact up to 2^53, which field numbers, lengths and versions never reach.
+      // A signed int64 value needs int64() below.
       v += (b & 0x7f) * Math.pow(2, shift);
       shift += 7;
       if (!(b & 0x80)) break;
     }
     return v;
+  }
+  // A signed int64: a negative one (axis=-1) is stored as its 64-bit two's complement.
+  int64(): bigint {
+    let shift = 0n, v = 0n;
+    while (this.p < this.end && shift < 70n) {
+      const b = this.buf[this.p++];
+      v |= BigInt(b & 0x7f) << shift;
+      shift += 7n;
+      if (!(b & 0x80)) break;
+    }
+    return BigInt.asIntN(64, v);
   }
   skip(wire: number) {
     if (wire === 0) this.varint();
@@ -99,7 +109,7 @@ const DTYPE: Record<number, string> = {
 };
 
 const dimProduct = (dims: (number|string)[]) =>
-  dims.every((d) => typeof d === 'number') ? (dims as number[]).reduce((a, b) => a * b, 1) : 0;
+  dims.every((d) => typeof d === 'number' && d >= 0) ? (dims as number[]).reduce((a, b) => a * b, 1) : 0;
 
 // ValueInfoProto: 1 name, 2 type. TypeProto: 1 tensor_type.
 // TypeProto.Tensor: 1 elem_type, 2 shape. TensorShapeProto: 1 dim.
@@ -117,7 +127,7 @@ function readValueInfo(w: Wire): OnnxTensor {
             each(sub(ttc), (sf, sw, sc) => {
               if (sf !== 1 || sw !== 2) return;
               each(sub(sc), (df, dw, dc) => {
-                if (df === 1 && dw === 0) { t.dims.push(dc.varint()); return true; }
+                if (df === 1 && dw === 0) { t.dims.push(Number(dc.int64())); return true; }
                 if (df === 2 && dw === 2) { t.dims.push(dc.str()); return true; }
               });
             });
@@ -136,10 +146,10 @@ function readValueInfo(w: Wire): OnnxTensor {
 function readTensor(w: Wire): OnnxTensor {
   const t: OnnxTensor = { name: '', dtype: '', dims: [], params: 0 };
   each(w, (f, wire, c) => {
-    if (f === 1 && wire === 0) { t.dims.push(c.varint()); return true; }
+    if (f === 1 && wire === 0) { t.dims.push(Number(c.int64())); return true; }
     if (f === 1 && wire === 2) {                 // packed dims
       const inner = sub(c);
-      while (!inner.atEnd()) t.dims.push(inner.varint());
+      while (!inner.atEnd()) t.dims.push(Number(inner.int64()));
       return true;
     }
     if (f === 2 && wire === 0) { t.dtype = DTYPE[c.varint()] || 'unknown'; return true; }
@@ -156,11 +166,11 @@ function readAttr(w: Wire): string {
   each(w, (f, wire, c) => {
     if (f === 1 && wire === 2) { name = c.str(); return true; }
     if (f === 2 && wire === 5) { value = String(Math.round(c.f32() * 1e6) / 1e6); return true; }
-    if (f === 3 && wire === 0) { value = String(c.varint()); return true; }
+    if (f === 3 && wire === 0) { value = String(c.int64()); return true; }
     if (f === 4 && wire === 2) { const s = c.str(); value = s.length < 40 ? s : s.slice(0, 40) + '…'; return true; }
     if (f === 8 && wire === 2) {
-      const inner = sub(c); const nums: number[] = [];
-      while (!inner.atEnd() && nums.length < 8) nums.push(inner.varint());
+      const inner = sub(c); const nums: bigint[] = [];
+      while (!inner.atEnd() && nums.length < 8) nums.push(inner.int64());
       value = '[' + nums.join(', ') + ']';
       return true;
     }

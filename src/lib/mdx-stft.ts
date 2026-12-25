@@ -165,7 +165,7 @@ export function makeStftEngine(nFft: number, hop: number) {
       for (let b = 0; b < nBins; b++) { stftRe[base + b] = spec.re[b]; stftIm[base + b] = spec.im[b]; }
     }
     // These arrays belong to the engine and are valid until its next stft call.
-    return { re: stftRe, im: stftIm, frames, bins: nBins };
+    return { re: stftRe, im: stftIm, frames };
   }
 
   function istft(re: FloatBuf, im: FloatBuf, frames: number, length: number) {
@@ -202,5 +202,5 @@ export function makeStftEngine(nFft: number, hop: number) {
     return istftSignal;
   }
 
-  return { stft, istft, nBins, nFft, hop, window };
+  return { stft, istft, nBins };
 }

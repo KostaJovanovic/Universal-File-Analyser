@@ -24,9 +24,8 @@
    create/modify dates), which is where the "made in After Effects 20XX" comes
    from. We show the project metadata, then each composition's layer timeline. */
 import { el, row, rowHelp, h3help, fmtBytes, integrityCard, errorCard, escHtml as esc } from '../core/util.js';
-import { TIMELINE_TICKS_MAX } from '../core/limits.js';
+import { TIMELINE_TICKS_MAX, AEP_READ_MAX } from '../core/limits.js';
 const SCALE = 30720; // default ticks-per-second; the real value is per-comp (cdta u32@8)
-const MAX_READ = 256 * 1024 * 1024; // guard: don't buffer absurdly large projects whole
 // AE's fixed 3D-view pseudo-layers, stored in every comp - not real timeline layers.
 const VIEW_NAMES = new Set(['Default', 'Front', 'Left', 'Top', 'Back', 'Right', 'Bottom',
     'Active Camera', 'Custom View 1', 'Custom View 2', 'Custom View 3', 'Markers']);
@@ -66,9 +65,13 @@ function parseAep(buf) {
     function walk(start, end, c) {
         let o = start;
         while (o + 8 <= end) {
-            const t = id(o), sz = u32(o + 4), ds = o + 8;
-            if (ds + sz > buf.length)
-                break;
+            const t = id(o), ds = o + 8;
+            let sz = u32(o + 4);
+            if (ds + sz > buf.length) {
+                if (t !== 'LIST')
+                    break;
+                sz = buf.length - ds; // cut off by AEP_READ_MAX: what is here still reads
+            }
             if (t === 'idta') {
                 c.lastType = u16(ds);
                 c.lastId = u32(ds + 16);
@@ -179,9 +182,9 @@ function parseAep(buf) {
 }
 // Pull the authoring app + dates from the trailing XMP packet (plain regex - the
 // packet is small UTF-8 and we only want a handful of fields).
-function parseXmp(buf) {
+async function parseXmp(file) {
     // Scan the tail (XMP sits near the end); decode that slice as latin1 for regex.
-    const tail = buf.subarray(Math.max(0, buf.length - 512 * 1024));
+    const tail = await file.slice(Math.max(0, file.size - 512 * 1024)).arrayBuffer();
     const xml = new TextDecoder('latin1').decode(tail);
     const start = xml.indexOf('<?xpacket');
     if (start < 0)
@@ -196,9 +199,10 @@ function parseXmp(buf) {
         lastAgent: agents.length ? agents[agents.length - 1] : '',
     };
 }
-const fmtTime = (s) => (s >= 60 ? Math.floor(s / 60) + ':' + String(Math.round(s % 60)).padStart(2, '0') : s.toFixed(s < 10 ? 2 : 1) + 's');
+const fmtMin = (s) => { s = Math.round(s); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+const fmtTime = (s) => (s >= 60 ? fmtMin(s) : s.toFixed(s < 10 ? 2 : 1) + 's');
 const LH = 24, TOP = 6, LABEL_W = 200; // row height, top pad, frozen label column
-const fmtTick = (t) => (t >= 60 ? Math.floor(t / 60) + ':' + String(Math.round(t % 60)).padStart(2, '0') : (Number.isInteger(t) ? t + 's' : t.toFixed(1) + 's'));
+const fmtTick = (t) => (t >= 60 ? fmtMin(t) : (Number.isInteger(t) ? t + 's' : t.toFixed(1) + 's'));
 // The frozen left column: one row per layer with its name (right-aligned).
 function aepLabelsSvg(real, H) {
     let s = '';
@@ -375,12 +379,7 @@ export async function renderAep(file, resultsEl) {
     resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading "${file.name}"…`));
     let buf;
     try {
-        if (file.size > MAX_READ) {
-            buf = new Uint8Array(await file.slice(0, MAX_READ).arrayBuffer());
-        }
-        else {
-            buf = new Uint8Array(await file.arrayBuffer());
-        }
+        buf = new Uint8Array(await file.slice(0, AEP_READ_MAX).arrayBuffer());
     }
     catch (e) {
         resultsEl.innerHTML = '';
@@ -397,7 +396,7 @@ export async function renderAep(file, resultsEl) {
     let data, xmp;
     try {
         data = parseAep(buf);
-        xmp = parseXmp(buf);
+        xmp = await parseXmp(file);
     }
     catch (e) {
         resultsEl.innerHTML = '';
@@ -420,6 +419,8 @@ export async function renderAep(file, resultsEl) {
     if (xmp && xmp.modified)
         tbl.appendChild(row('Modified', xmp.modified));
     tbl.appendChild(rowHelp('Compositions', String(data.comps.length), 'After Effects’ term for a timeline or scene - a canvas holding layers arranged over time. One project can hold several.'));
+    if (file.size > AEP_READ_MAX)
+        tbl.appendChild(row('Read', 'the first ' + fmtBytes(AEP_READ_MAX) + ' only - compositions stored after that are not shown'));
     tbl.appendChild(row('Size', fmtBytes(file.size)));
     meta.appendChild(tbl);
     resultsEl.appendChild(meta);

@@ -3,7 +3,7 @@
    table, with sheet tabs and document metadata. */
 
 import { el, row, rowHelp, fmtBytes, integrityCard, errorCard } from '../core/util.js';
-import { openZip } from './zip.js';
+import { openZip, resolveRel } from './zip.js';
 import { EXCEL_ROWS_MAX, EXCEL_COLS_MAX, SHEET_CELLS_MAX, SHEET_COLS_MAX } from '../core/limits.js';
 
 // "A1" -> { col: 0, row: 0 }; "BC12" -> { col: 54, row: 11 }. Anything outside
@@ -37,7 +37,7 @@ function stringItemText(si: Element) {
   return s;
 }
 
-function colName(n: number) {
+export function colName(n: number) {
   let s = '';
   n += 1;
   while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); }
@@ -46,14 +46,6 @@ function colName(n: number) {
 
 function parseXml(text: string|null) {
   return new DOMParser().parseFromString(text!, 'application/xml');
-}
-
-// Resolve a relationship Target (possibly '../') against the part it came from.
-function resolveRel(basePath: string|string[], target: string) {
-  const dir = basePath.slice(0, basePath.lastIndexOf('/') + 1);
-  const out = [];
-  for (const p of (dir + target).split('/')) { if (p === '..') out.pop(); else if (p !== '.' && p !== '') out.push(p); }
-  return out.join('/');
 }
 
 // Collect pivot-table definitions: name, target location, field counts, and the
@@ -111,7 +103,8 @@ const BUILTIN_FMT: Record<number, string> = {
 // Classify a format code string as 'date', 'currency', or '' (general).
 function classifyFmt(code: string) {
   if (!code) return '';
-  const c = code.toLowerCase();
+  // [$-409] / [$-F800] is a bare locale tag, common on dates; [$€-407] names a currency.
+  const c = code.toLowerCase().replace(/\[\$-[^\]]*\]/g, '');
   // strip quoted literals and bracketed sections so we only look at tokens
   const stripped = c.replace(/"[^"]*"/g, '').replace(/\[[^\]]*\]/g, '');
   if (/[$£€¥]|\\u00a3|\\u20ac/.test(c)) return 'currency';
@@ -119,7 +112,6 @@ function classifyFmt(code: string) {
     // looks date-ish (has d/m/y separators, no general numeric placeholders left)
     if (/\b(d|dd|m|mm|mmm|yy|yyyy|h|hh|ss)\b/.test(stripped) || /[dy]/.test(stripped)) return 'date';
   }
-  if (/[#0].*[#0]?\s*[$£€¥]|[$£€¥]\s*[#0]/.test(c)) return 'currency';
   return '';
 }
 
@@ -232,10 +224,9 @@ export async function renderXlsx(file: File, resultsEl: HTMLElement) {
   const sheetCard = el('div', { class: 'anr-card' });
   sheetCard.appendChild(el('h3', {}, 'Sheets'));
   const tabRow = el('div', { class: 'anr-xlsx-tabs' });
+  // tableWrap holds the notes about a sheet (clipped, unreadable), sheetExtra its
+  // table workbench and formula summary. Both are cleared on each sheet switch.
   const tableWrap = el('div', { class: 'anr-xlsx-table-wrap' });
-  // Controls (show more rows/columns) + the per-sheet formula summary live OUTSIDE
-  // the scrolling table box, so the buttons stay reachable without scrolling the
-  // (height-capped) grid. Cleared and refilled on each sheet switch.
   const sheetExtra = el('div');
   sheetCard.appendChild(tabRow);
   sheetCard.appendChild(tableWrap);
@@ -406,7 +397,7 @@ export async function renderXlsx(file: File, resultsEl: HTMLElement) {
     import('./tablekit.js').then(({ mountTableKit }) => {
       // A newer tab click already owns the workbench - don't mount a stale sheet.
       if (seq !== sheetSeq) return;
-      tkHandle = mountTableKit(tkHost, { headers: wbHeaders, rows: wbRows, totalRows: wbRows.length }, { sheetName: sheet.name });
+      tkHandle = mountTableKit(tkHost, { headers: wbHeaders, rows: wbRows }, { sheetName: sheet.name });
     }).catch(() => { /* workbench is additive - ignore load failure */ });
 
     // Formulas + format summary for this sheet (additive).

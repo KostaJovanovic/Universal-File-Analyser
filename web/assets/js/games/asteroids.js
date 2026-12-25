@@ -10,11 +10,11 @@
    the requestAnimationFrame loop, and teardown. All game logic lives in sibling modules that
    share the mutable state singleton `g` (state.js). Lazy-imported, so none of this loads
    until the code is entered. */
-import { rand, pick, ARCHIVE_POOL, FILE_POOL, WAVE_GRACE, POWERUP_TYPES, POWERUP_DEF, MONO, STARTWAVE_KEY, LAYOUT_HINT_KEY } from './config.js';
+import { pick, ARCHIVE_POOL, FILE_POOL, WAVE_GRACE, POWERUP_TYPES, POWERUP_DEF, MONO, STARTWAVE_KEY, LAYOUT_HINT_KEY } from './config.js';
 import { gameCss } from './style.js';
-import { g, initState, maxStartWave } from './state.js';
-import { layout } from './geometry.js';
-import { restart, spawnWave, makeAsteroid, makePowerup, applyPowerup, driftAsteroids, updateFlyers, updateWreck } from './world.js';
+import { g, initState, maxStartWave, releaseInput } from './state.js';
+import { layout, randomSpot } from './geometry.js';
+import { restart, clearField, dropBoss, spawnWave, makeAsteroid, makePowerup, applyPowerup, driftAsteroids, updateFlyers, updateWreck } from './world.js';
 import { addDrone } from './drones.js';
 import { makeUfo } from './ufos.js';
 import { spawnBoss } from './boss.js';
@@ -142,7 +142,6 @@ export function launchAsteroids() {
     // production - only on localhost, a private LAN IP (phone testing), or the :3000 dev server.
     const isDev = location.hostname === 'localhost' || location.hostname === '127.0.0.1' ||
         /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname) || location.port === '3000';
-    g.isDev = isDev;
     if (isDev) {
         const reloadBtn = document.createElement('button');
         reloadBtn.type = 'button';
@@ -293,21 +292,13 @@ export function launchAsteroids() {
     function buildSandbox() {
         const { BORDER, ON_DARK, MUTED, SURFACE } = g;
         const sbSpawnPowerup = (type) => {
-            let x, y, tries = 0;
-            do {
-                x = g.cx + rand(-g.HW, g.HW) * 0.8;
-                y = g.cy + rand(-g.HH, g.HH) * 0.8;
-            } while (Math.hypot(x - g.ship.x, y - g.ship.y) < 80 * g.S && ++tries < 20);
+            const [x, y] = randomSpot(0.8, 80 * g.S);
             g.powerups.push(makePowerup(x, y, type));
         };
         const sbSpawnAsteroid = () => {
             const size = 1 + ((Math.random() * 3) | 0); // 1..3
             const label = size === 3 ? pick(ARCHIVE_POOL) : pick(FILE_POOL);
-            let x, y, tries = 0;
-            do {
-                x = g.cx + rand(-g.HW, g.HW) * 0.9;
-                y = g.cy + rand(-g.HH, g.HH) * 0.9;
-            } while (Math.hypot(x - g.ship.x, y - g.ship.y) < 120 * g.S && ++tries < 20);
+            const [x, y] = randomSpot(0.9, 120 * g.S);
             const a = makeAsteroid(x, y, size, label);
             a.grace = WAVE_GRACE;
             a.solo = true; // solo: keep the spawn-grace but don't flash the wave number
@@ -394,9 +385,9 @@ export function launchAsteroids() {
         ]));
         panel.appendChild(head('BOSSES'));
         panel.appendChild(gridOf([
-            mkBtn('Mothership', () => { g.boss = null; spawnBoss('mothership'); }),
-            mkBtn('Mega', () => { g.boss = null; spawnBoss('megastructure'); }),
-            mkBtn('Serpent', () => { g.boss = null; spawnBoss('segmented'); })
+            mkBtn('Mothership', () => { dropBoss(); spawnBoss('mothership'); }),
+            mkBtn('Mega', () => { dropBoss(); spawnBoss('megastructure'); }),
+            mkBtn('Serpent', () => { dropBoss(); spawnBoss('segmented'); })
         ]));
         panel.appendChild(head('FIELD'));
         // Asteroid: tap spawns one; keep holding and after 1s it streams at 35/sec until released.
@@ -415,7 +406,7 @@ export function launchAsteroids() {
         ['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) => astBtn.addEventListener(ev, astStop));
         panel.appendChild(gridOf([
             astBtn,
-            mkBtn('Clear', () => { astStop(); g.asteroids.length = 0; g.bullets.length = 0; g.ufos.length = 0; g.powerups.length = 0; g.particles.length = 0; g.lasers.length = 0; g.missiles.length = 0; g.boss = null; })
+            mkBtn('Clear', () => { astStop(); clearField(); })
         ]));
         panel.appendChild(head('WAVE'));
         const waveInput = document.createElement('input');
@@ -428,14 +419,7 @@ export function launchAsteroids() {
         panel.appendChild(waveInput);
         panel.appendChild(mkBtn('Go to wave', () => {
             const n = Math.max(1, parseInt(waveInput.value, 10) || 1);
-            g.asteroids.length = 0;
-            g.bullets.length = 0;
-            g.ufos.length = 0;
-            g.powerups.length = 0;
-            g.particles.length = 0;
-            g.lasers.length = 0;
-            g.missiles.length = 0;
-            g.boss = null;
+            clearField();
             g.wave = n - 1;
             spawnWave(); // spawnWave bumps to n and spawns that wave's content
         }));
@@ -580,10 +564,9 @@ export function launchAsteroids() {
         active = false;
         window._anrAsteroidsActive = false;
         cancelAnimationFrame(raf);
-        if (keyHandlers) {
-            window.removeEventListener('keydown', keyHandlers.onKeyDown, true);
-            window.removeEventListener('keyup', keyHandlers.onKeyUp, true);
-        }
+        window.removeEventListener('keydown', keyHandlers.onKeyDown, true);
+        window.removeEventListener('keyup', keyHandlers.onKeyUp, true);
+        window.removeEventListener('blur', releaseInput);
         window.removeEventListener('resize', onResize);
         document.removeEventListener('fullscreenchange', onResize);
         document.removeEventListener('webkitfullscreenchange', onResize);

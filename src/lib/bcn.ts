@@ -24,7 +24,7 @@ export type BcKind = 'bc1' | 'bc2' | 'bc3' | 'bc4' | 'bc5';
 // palette and write the 16 texels into `dst` (RGBA) at the block origin.
 // `writeAlpha` controls whether BC1's 1-bit punch-through alpha is honoured
 // (true for standalone BC1; false when BC2/BC3 supply their own alpha).
-function decodeColorBlock(b: Uint8Array, off: number, dst: Uint8ClampedArray, dstW: number, dstH: number, bx: number, by: number, writeAlpha: boolean, alphaOut: boolean | null) {
+function decodeColorBlock(b: Uint8Array, off: number, dst: Uint8ClampedArray, dstW: number, dstH: number, bx: number, by: number, writeAlpha: boolean) {
   const c0 = b[off] | (b[off + 1] << 8);
   const c1 = b[off + 2] | (b[off + 3] << 8);
   const bits = b[off + 4] | (b[off + 5] << 8) | (b[off + 6] << 16) | (b[off + 7] << 24);
@@ -51,7 +51,6 @@ function decodeColorBlock(b: Uint8Array, off: number, dst: Uint8ClampedArray, ds
       const d = (y * dstW + x) * 4;
       dst[d] = pal[idx * 4]; dst[d + 1] = pal[idx * 4 + 1]; dst[d + 2] = pal[idx * 4 + 2];
       if (writeAlpha) dst[d + 3] = pal[idx * 4 + 3];
-      else if (alphaOut == null) dst[d + 3] = 255;
     }
   }
 }
@@ -91,22 +90,20 @@ export function bcnSurfaceBytes(width: number, height: number, kind: BcKind) {
 }
 
 // Decode a BCn-compressed surface (kind: bc1/bc2/bc3/bc4/bc5) into RGBA.
-export function decodeBcn(b: Uint8Array, off: number, width: number, height: number, kind: string) {
+export function decodeBcn(b: Uint8Array, off: number, width: number, height: number, kind: BcKind) {
   const px = width * height;
   if (px <= 0 || px > BCN_MAX_PIXELS) return null;
   const dst = new Uint8ClampedArray(px * 4);
   const blocksX = (width + 3) >> 2;
   const blocksY = (height + 3) >> 2;
-  const blockBytes = (kind === 'bc1' || kind === 'bc4') ? 8 : 16;
-  const need = blocksX * blocksY * blockBytes;
-  if (off + need > b.length) return null;
+  if (off + bcnSurfaceBytes(width, height, kind) > b.length) return null;
 
   let p = off;
   for (let byb = 0; byb < blocksY; byb++) {
     for (let bxb = 0; bxb < blocksX; bxb++) {
       const bx = bxb * 4, by = byb * 4;
       if (kind === 'bc1') {
-        decodeColorBlock(b, p, dst, width, height, bx, by, true, null);
+        decodeColorBlock(b, p, dst, width, height, bx, by, true);
         p += 8;
       } else if (kind === 'bc2') {
         // 8 bytes explicit 4-bit alpha, then a BC1 colour block.
@@ -120,12 +117,12 @@ export function decodeBcn(b: Uint8Array, off: number, width: number, height: num
             }
           }
         }
-        decodeColorBlock(b, p + 8, dst, width, height, bx, by, false, true);
+        decodeColorBlock(b, p + 8, dst, width, height, bx, by, false);
         p += 16;
       } else if (kind === 'bc3') {
         // BC4-style interpolated alpha, then a BC1 colour block.
         decodeAlphaBlock(b, p, bx, by, width, height, (x, y, v) => { dst[(y * width + x) * 4 + 3] = v; });
-        decodeColorBlock(b, p + 8, dst, width, height, bx, by, false, true);
+        decodeColorBlock(b, p + 8, dst, width, height, bx, by, false);
         p += 16;
       } else if (kind === 'bc4') {
         // Single channel -> grayscale, opaque.

@@ -124,7 +124,7 @@ export function makeDfnStft(fftSize = DFN.fftSize, hop = DFN.hop) {
         for (let i = 0; i < fftSize; i++)
             out[i] = rec.re[i] * win[i];
     }
-    return { nBins, fftSize, hop, win, wnorm, frameFwd, frameInv };
+    return { win, frameFwd, frameInv };
 }
 /* Per-frame feature extractor carrying the sequential normalisation state. One
    instance per channel per processing pass; the state is seeded from *_NORM_INIT

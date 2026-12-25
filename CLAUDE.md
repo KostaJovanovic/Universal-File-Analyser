@@ -175,7 +175,7 @@ you work in that tree.
 Renderers are dynamic imports with no shared module scope, so app.js publishes
 the pipeline entry points on `window` and renderers call back through them:
 `_anrHandleFile(file, {nested})` re-enters `handleFile` (`nested: true` keeps the
-Back-bar stack and skips the stats ping), `_anrPushNav(label, restore)` /
+Back-bar stack, `restore: true` skips the stats ping and the history), `_anrPushNav(label, restore)` /
 `_anrResetNav` drive the drill-down breadcrumb, `_anrClassify` /
 `_anrResolveContent` expose the routing decisions, and `_anrMediaStoppers`
 collects stop-callbacks for players that sound through raw Web Audio (an
@@ -321,8 +321,8 @@ The five things worth knowing before you touch anything:
 - **`desktop/router.mjs` is a port of `serve.py`'s `_route()`.** `serve.py`
   stays the spec - change one and change the other. Two deliberate differences:
   `/x.html` is served directly rather than redirected, and `/api/*` is proxied
-  to the live site from the main process (`API_ORIGIN` is `''` and the Worker
-  sets no CORS headers, so a renderer fetch would fail).
+  to the live site from the main process (the app fetches `/api/*` on its own
+  origin and the Worker sets no CORS headers, so a renderer fetch would fail).
 - **Every desktop-only branch in `src/` sits behind `window.anrDesktop`**, which
   a browser never defines - that is what keeps the website's behaviour
   unchanged. Today that is `popups.ts` (online probe + the Turnstile skip + hiding the green Get App chip - on Android it becomes an Update chip while `anrDesktop.onUpdate` reports a newer version),

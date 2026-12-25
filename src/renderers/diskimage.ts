@@ -23,7 +23,7 @@ import { salvageFullCanvas, emptyFraction } from './carve-gallery.js';
 import { CARVE_THUMB_EDGE, DISK_FAT_READ_MAX, DISK_CARVE_WINDOW } from '../core/limits.js';
 import {
   looksLikeFatBoot, parseFatVolumeAt, fileBlobFromChain, parseMbr, mbrSignatureDamaged, otherFsLabel,
-  FAT_PART_TYPES, PART_TYPE_NAMES, MAX_ENTRIES,
+  FAT_PART_TYPES, PART_TYPE_NAMES, MAX_ENTRIES, nextCluster, isEoc,
 } from './diskimage-fat.js';
 
 // The raw scan collects up to SCAN_CARVE hits (a used card is dominated by tiny
@@ -46,7 +46,7 @@ const CARVE_MIME: Record<string, string> = { jpeg: 'image/jpeg', png: 'image/png
 const CARVE_EXT: Record<string, string>  = { jpeg: 'jpg', png: 'png', gif: 'gif', webp: 'webp', bmp: 'bmp' };
 
 // ---------- main render ----------
-export async function renderDiskImage(file: File, resultsEl: HTMLElement, opts: any = {}) {
+export async function renderDiskImage(file: File, resultsEl: HTMLElement) {
   resultsEl.hidden = false;
   resultsEl.innerHTML = '';
   resultsEl.appendChild(el('div', { class: 'anr-info' }, `Reading disk image "${file.name}"…`));
@@ -65,14 +65,12 @@ export async function renderDiskImage(file: File, resultsEl: HTMLElement, opts: 
   // not there (blank, or overwritten with other data).
   let fatBootGone: { lba: number; blank: boolean } | null = null;
 
-  const read = async (n: number) => new Uint8Array(await file.slice(0, Math.min(file.size, n)).arrayBuffer());
-
   try {
     // The layout is decided by the first sector alone: a FAT boot sector at
     // offset 0 (superfloppy), or an MBR whose partition table tells us where the
-    // filesystems start. Settling this before reading anything substantial means
-    // an image with no FAT in it never gets pulled into memory just to find out.
-    img = await read(64 * 1024);
+    // filesystems start. The rest of the first MB is for the identification card
+    // (renderProprietary reads its own slices).
+    img = await readAt(0, 1024 * 1024);
     const bare = looksLikeFatBoot(img, 0);
     partitions = bare ? null : parseMbr(img);
     if (partitions) layout = 'MBR partition table (' + partitions.length + ' partition' + (partitions.length === 1 ? '' : 's') + ')'
@@ -87,10 +85,9 @@ export async function renderDiskImage(file: File, resultsEl: HTMLElement, opts: 
         if (start < file.size) { candidate = start; break; }   // the first FAT partition
       }
       // The table names a FAT partition, but is there a FAT boot sector where it
-      // points? On a wiped or overwritten card there isn't, and growing the prefix
-      // to find out would read the whole image for nothing.
+      // points? On a wiped or overwritten card there isn't.
       if (candidate > 0) {
-        const boot = new Uint8Array(await file.slice(candidate, candidate + 512).arrayBuffer());
+        const boot = await readAt(candidate, 512);
         if (!looksLikeFatBoot(boot, 0)) {
           fatBootGone = { lba: candidate / 512, blank: boot.every((x) => x === 0) };
           candidate = -1;
@@ -98,9 +95,6 @@ export async function renderDiskImage(file: File, resultsEl: HTMLElement, opts: 
       }
     }
 
-    // The identification card needs only the volume header (renderProprietary
-    // reads its own slices).
-    img = await read(1024 * 1024);
     if (candidate >= 0) {
       vol = await parseFatVolumeAt(readAt, candidate, DISK_FAT_READ_MAX);
       if (vol) volStart = candidate;
@@ -177,12 +171,8 @@ export async function renderDiskImage(file: File, resultsEl: HTMLElement, opts: 
     name: e.name,
     size: e.size,
     getBlob: () => fileBlobFromChain(file, v.geom, v.fat, e.startCl, e.size),
-    getBytes: async () => new Uint8Array(await fileBlobFromChain(file, v.geom, v.fat, e.startCl, e.size).arrayBuffer()),
   }));
-
-  // Synthetic libarchive-shaped handle so we can reuse the archive tree/treemap.
-  const handle = { entries, close() {} };
-  renderHandleTree(handle, entries, file, resultsEl, { label: 'Disk image', summaryRows });
+  renderHandleTree(entries, file, resultsEl, { label: 'Disk image', summaryRows });
 
   // Gallery of every image carved straight from the raw sectors - the live
   // photos above plus any deleted/orphaned ones the directory no longer lists.
@@ -219,7 +209,7 @@ function carvedImageGallery(file: File, resultsEl: HTMLElement, vol: any) {
 
   // Not automatic: the tree above already lists the live files; this recovers what
   // it doesn't (deleted / orphaned photos, MJPEG frames) but must read the entire
-  // image (up to ~1.5 GB) and carve every signature, so it runs only on request.
+  // image, whatever its size, and carve every signature, so it runs only on request.
   body.appendChild(el('p', { class: 'anr-hint', style: 'margin:0 0 12px;' },
     'Recover deleted and orphaned images from the raw sectors. It reads the whole image, so it can take a few seconds.'));
   const scanBtn = el('button', { type: 'button', class: 'anr-btn anr-btn--cta' }, 'Scan for images');
@@ -237,8 +227,8 @@ function carvedImageGallery(file: File, resultsEl: HTMLElement, vol: any) {
     // while the window is in memory; afterwards a carve is just an extent, read
     // again by slice when it is shown.
     let carved: any[] = [];
+    let pos = 0, readFailed = false;
     try {
-      let pos = 0;
       while (pos < file.size && carved.length < SCAN_CARVE) {
         const win = new Uint8Array(await file.slice(pos, Math.min(file.size, pos + DISK_CARVE_WINDOW + MAX_CARVE_BYTES)).arrayBuffer());
         const coreEnd = Math.min(win.length, DISK_CARVE_WINDOW);
@@ -264,6 +254,7 @@ function carvedImageGallery(file: File, resultsEl: HTMLElement, vol: any) {
         await new Promise((r) => setTimeout(r, 0));
       }
     } catch (_) {
+      readFailed = true;
       if (!carved.length) {
         body.innerHTML = '';
         body.appendChild(el('p', { class: 'anr-hint', style: 'margin:0;' }, 'Could not read the image to scan it for embedded pictures.'));
@@ -293,16 +284,15 @@ function carvedImageGallery(file: File, resultsEl: HTMLElement, vol: any) {
     const shown = Math.min(total, MAX_CARVE);
     const list = carved.slice(0, shown);
     const frameShown = list.filter((c) => c.frame).length;
-    // Publish this gallery as the current one so the lightbox arrows can step
-    // through it (only one disk image is open at a time).
-    _carveList = list; _carveFile = file; _carveVol = vol;
 
     // The EXIF capture dates were read during the scan.
     for (const c of list) { const raw = c._rawDate || null; c._dateFmt = fmtExifDate(raw); c._date = c._dateFmt ? raw : null; }
 
     body.appendChild(el('p', { class: 'anr-hint', style: 'margin:0 0 12px;' },
       'Found ' + total + (total >= SCAN_CARVE ? '+' : '') + ' image' + (total === 1 ? '' : 's')
-      + ' by scanning every sector for image signatures'
+      + (readFailed
+        ? ' in the first ' + Math.floor(pos / file.size * 100) + '% of the image - the scan stopped there because the rest could not be read'
+        : ' by scanning every sector for image signatures')
       + (total > shown ? ' - showing ' + shown + ': every photo, then the largest frames and thumbnails' : '')
       + '.'));
 
@@ -328,8 +318,8 @@ function carvedImageGallery(file: File, resultsEl: HTMLElement, vol: any) {
     }
 
     // Sort control: newest first (the default), oldest, or by file size. Re-orders
-    // the cells in place; the lightbox index is unaffected (it tracks _carveList,
-    // not the DOM order).
+    // the cells in place; the lightbox index is unaffected (it tracks `list`, not
+    // the DOM order).
     const sortSel = el('select', { class: 'anr-btn anr-btn-sm anr-select', 'aria-label': 'Sort images', style: 'margin:0;' }, [
       el('option', { value: 'newest' }, 'Newest first'),
       el('option', { value: 'oldest' }, 'Oldest first'),
@@ -377,7 +367,7 @@ function carvedImageGallery(file: File, resultsEl: HTMLElement, vol: any) {
     }, { rootMargin: '300px' });
 
     const cells: { c: any; cell: HTMLElement }[] = [];
-    for (let k = 0; k < list.length; k++) { const cell = carveCell(file, list[k], k, io, vol); cells.push({ c: list[k], cell }); grid.appendChild(cell); }
+    for (let k = 0; k < list.length; k++) { const cell = carveCell({ list, file, vol }, k, io); cells.push({ c: list[k], cell }); grid.appendChild(cell); }
 
     // Re-order the built cells for the chosen sort by moving the DOM nodes (a carve
     // with no EXIF date - a video frame, or a reset camera clock - sinks to the
@@ -400,21 +390,22 @@ function carvedImageGallery(file: File, resultsEl: HTMLElement, vol: any) {
   });
 }
 
-// Current gallery state, so the lightbox arrows / keyboard can step through it.
+/** One gallery: its carves in index order, and what their bytes are read from. */
+interface CarveSet { list: any[]; file: File; vol: any }
+
+// The object URL shown in the lightbox (there is only one lightbox).
 let _carveLbUrl: string|null = null;
-let _carveList: any[]|null = null, _carveFile: File|null = null, _carveVol: any = null;
 
 // Open carved image `pos` full-size in the shared photo lightbox, with prev/next
 // arrows (← / → keys too), Analyse and Download actions, and the alpha
 // checkerboard so a partly recovered image's transparent region shows. The
 // full-resolution blob is built on demand (thumbnails revoke theirs after
 // decoding) and only one lightbox URL is kept alive at a time.
-async function openCarveLightboxAt(pos: number) {
-  const list = _carveList;
-  if (!list || !list.length || !_carveFile) return;
+async function openCarveLightboxAt(set: CarveSet, pos: number) {
+  const { list, file, vol } = set;
   const n = list.length;
   pos = ((pos % n) + n) % n;                 // wrap around at the ends
-  const c = list[pos], file = _carveFile, vol = _carveVol;
+  const c = list[pos];
   const f = await carvedFile(file, c, pos, vol);
   // A carve the browser couldn't decode was shown from the salvage decoder; the
   // lightbox has to use that recovered raster too, or it would open blank. It is
@@ -427,15 +418,16 @@ async function openCarveLightboxAt(pos: number) {
     if (sc) {
       sc.toBlob((b) => {
         sc.width = sc.height = 0;
-        showCarveInLightbox(pos, n, c, f, file, vol, URL.createObjectURL(b || f));
+        showCarveInLightbox(set, pos, f, URL.createObjectURL(b || f));
       }, 'image/png');
       return;
     }
   }
-  showCarveInLightbox(pos, n, c, f, file, vol, URL.createObjectURL(f));
+  showCarveInLightbox(set, pos, f, URL.createObjectURL(f));
 }
 
-function showCarveInLightbox(pos: number, n: number, c: any, f: File, file: File, vol: any, url: string) {
+function showCarveInLightbox(set: CarveSet, pos: number, f: File, url: string) {
+  const { file, vol } = set, n = set.list.length, c = set.list[pos];
   const prevUrl = _carveLbUrl;
   _carveLbUrl = url;
   const dims = (c.width && c.height) ? c.width + ' × ' + c.height : '';
@@ -443,10 +435,10 @@ function showCarveInLightbox(pos: number, n: number, c: any, f: File, file: File
     + '  ·  ' + fmtBytes(f.size) + (c._thumb ? '  · embedded thumbnail (full image overwritten)' : c._corrupt ? '  · top strip real, rest corrupt' : c._salvaged ? '  · recovered (partial)' : c.recovered ? '  · reassembled' : c.complete ? '' : '  · partial');
   import('./photo.js').then(({ openLightbox, closeLightbox }) => {
     const nav = {
-      onPrev: () => openCarveLightboxAt(pos - 1),
-      onNext: () => openCarveLightboxAt(pos + 1),
-      onFirst: () => openCarveLightboxAt(0),
-      onLast: () => openCarveLightboxAt(n - 1),
+      onPrev: () => openCarveLightboxAt(set, pos - 1),
+      onNext: () => openCarveLightboxAt(set, pos + 1),
+      onFirst: () => openCarveLightboxAt(set, 0),
+      onLast: () => openCarveLightboxAt(set, n - 1),
       pos: [pos, n],
       checker: true,
       rawOrientation: true,        // show the stored raster, not the EXIF-rotated view
@@ -463,7 +455,7 @@ function showCarveInLightbox(pos: number, n: number, c: any, f: File, file: File
 // Run the full analysis on a carved region (registers a Back-nav restore first).
 async function analyseCarve(file: File, c: any, idx: number, vol: any) {
   const f = await carvedFile(file, c, idx, vol);
-  if (window._anrPushNav) window._anrPushNav(file.name || 'disk image', () => { if (window._anrHandleFile) window._anrHandleFile(file, {}); });
+  if (window._anrPushNav) window._anrPushNav(file.name || 'disk image', () => { if (window._anrHandleFile) window._anrHandleFile(file, { nested: true, restore: true }); });
   if (window._anrHandleFile) window._anrHandleFile(f, { nested: true });
 }
 
@@ -522,7 +514,6 @@ async function carveBytes(file: File, vol: any, c: any) {
 // what turns a fragmented-file carve from a garbled preview into the real image.
 async function recoverViaChain(file: File, vol: any, c: any) {
   const g = vol.geom;
-  if (!g || (g.type !== 'FAT12' && g.type !== 'FAT16' && g.type !== 'FAT32')) return null;
   const dataStart = g.partStart + g.firstDataSector * g.bps;
   if (c.start < dataStart) return null;
   const rel = c.start - dataStart;
@@ -531,21 +522,13 @@ async function recoverViaChain(file: File, vol: any, c: any) {
 
   // Walked through the FAT copy parseFatVolumeAt kept (indexed from 0).
   const fat: Uint8Array = vol.fat;
-  const next = (cl: number) => {
-    if (g.type === 'FAT16') { const o = cl * 2; return (o + 1 < fat.length) ? (fat[o] | (fat[o + 1] << 8)) : 0x0FFFFFFF; }
-    if (g.type === 'FAT32') { const o = cl * 4; return (o + 3 < fat.length) ? ((fat[o] | (fat[o + 1] << 8) | (fat[o + 2] << 16) | (fat[o + 3] << 24)) & 0x0FFFFFFF) : 0x0FFFFFFF; }
-    const o = Math.floor(cl * 3 / 2); if (o + 1 >= fat.length) return 0x0FFFFFFF;
-    const v = fat[o] | (fat[o + 1] << 8); return (cl & 1) ? (v >> 4) : (v & 0x0FFF);
-  };
-  const isEoc = (v: number) => g.type === 'FAT12' ? v >= 0x0FF8 : g.type === 'FAT16' ? v >= 0xFFF8 : v >= 0x0FFFFFF8;
 
   // Walk the chain: it must terminate cleanly in an EOC marker, be longer than
   // one cluster, and be non-contiguous (a contiguous chain equals the plain
   // carve, so there's nothing to gain). A cleared entry (0 = free) mid-chain, a
   // loop, or a runaway length means the map is gone - bail to contiguous.
   // The chain length is capped so the reassembled file stays within
-  // MAX_CARVE_BYTES, the same ceiling the contiguous carve is held to - a
-  // runaway chain otherwise asked readFileBytes for gigabytes.
+  // MAX_CARVE_BYTES, the same ceiling the contiguous carve is held to.
   const maxLen = Math.max(1, Math.floor(MAX_CARVE_BYTES / g.bytesPerCluster));
   const seen = new Set();
   let cur = startCl, len = 0, contiguous = true, prev = -1, terminated = false;
@@ -554,8 +537,8 @@ async function recoverViaChain(file: File, vol: any, c: any) {
     seen.add(cur);
     if (prev >= 0 && cur !== prev + 1) contiguous = false;
     prev = cur; len++;
-    const nx = next(cur);
-    if (isEoc(nx)) { terminated = true; break; }
+    const nx = nextCluster(fat, g.type, cur);
+    if (isEoc(g.type, nx)) { terminated = true; break; }
     if (nx < 2) return null;                               // free/bad -> deleted, chain lost
     cur = nx;
   }
@@ -573,7 +556,8 @@ async function recoverViaChain(file: File, vol: any, c: any) {
 // actions sit overlaid on the image and only appear on hover, matching the PDF
 // page previews. The caption lines go underneath. Clicking the thumbnail itself
 // opens the lightbox, so the buttons stop their click from reaching it.
-function carveCell(file: File, c: any, idx: number, io: IntersectionObserver, vol: any) {
+function carveCell(set: CarveSet, idx: number, io: IntersectionObserver) {
+  const { file, vol } = set, c = set.list[idx];
   const cell = el('div', { class: 'anr-carve-cell' });
   if (c.frame) cell.dataset.frame = '1';
 
@@ -582,7 +566,7 @@ function carveCell(file: File, c: any, idx: number, io: IntersectionObserver, vo
   thumb._carve = { file, c, vol };
   // Skip the lightbox for a carve that turned out undecodable - it would just be
   // an invisible transparent frame (renderCarveThumb sets the flag on decode).
-  thumb.addEventListener('click', () => { if (!c.undecodable) openCarveLightboxAt(idx); });
+  thumb.addEventListener('click', () => { if (!c.undecodable) openCarveLightboxAt(set, idx); });
   keyOpen(thumb, 'Open carved image ' + (idx + 1) + ' full-screen');
 
   const an = el('button', { type: 'button', class: 'anr-carve-btn' }, 'Analyse');
@@ -725,7 +709,7 @@ async function renderCarveThumb(thumbEl: HTMLElement) {
   // scattered photo previews correctly here instead of as garbage.
   const sub = await carveBytes(file, vol, c);
   return decodeCarveToCanvas(sub, c.format, CARVE_THUMB_EDGE).then(({ canvas, cat, salvaged, thumb, corrupt }) => {
-    c._cat = cat; c._decoded = cat !== 'none'; c.undecodable = cat === 'none'; c._salvaged = salvaged; c._thumb = thumb; c._corrupt = corrupt;
+    c.undecodable = cat === 'none'; c._salvaged = salvaged; c._thumb = thumb; c._corrupt = corrupt;
     if (!canvas) {
       // Nothing at all decodes - keep the text placeholder, but the cell stays in
       // the gallery; nothing is removed.

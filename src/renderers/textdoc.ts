@@ -16,11 +16,11 @@
    extractor is guarded so a malformed file degrades to a message.
    ============================================================================ */
 
-import { el, buildReadout, fmtBytes, rowHelp, integrityCard, errorCard } from '../core/util.js';
+import { el, buildReadout, fileExt, fmtBytes, rowHelp, integrityCard, errorCard } from '../core/util.js';
 // Saved web pages arrive as untrusted markup - sanitised with the shared rules.
 import { sanitizeHtml } from '../core/sanitize.js';
 import { buildOsintCard } from '../core/osint.js';
-import { SCAN_LARGE, HASH_FILE_MAX, TEXTDOC_READ_MAX, WEBARCHIVE_READ_MAX } from '../core/limits.js';
+import { SCAN_LARGE, TEXTDOC_READ_MAX, WEBARCHIVE_READ_MAX } from '../core/limits.js';
 import { parsePlist } from '../lib/plist.js';
 import { openZip } from './zip.js';
 import { buildEmbeddedImagesCard, type EmbeddedImageItem } from './embedded-images.js';
@@ -54,21 +54,30 @@ function stripRtf(rtf: string) {
   let ignore = false;
   // Destinations whose contents are not body text.
   const SKIP = new Set(['fonttbl', 'colortbl', 'stylesheet', 'info', 'pict', 'object',
-    'header', 'footer', 'headerl', 'headerr', 'footerl', 'footerr', 'footnote', 'field',
+    'header', 'footer', 'headerl', 'headerr', 'footerl', 'footerr', 'footnote',
     'generator', 'datastore', 'themedata', 'colorschememapping', 'latentstyles',
     'rsidtbl', 'listtable', 'listoverridetable', 'xmlnstbl', 'mmath', 'fldinst', 'filetbl']);
-  let guard = 0;
-  while (i < n && guard++ < 50_000_000) {
+  // \'xx escapes are bytes in the document's own code page.
+  const cp = (/\\ansicpg(\d+)/.exec(rtf.slice(0, 4096)) || [])[1] || '1252';
+  const NAMES: Record<string, string> = { 932: 'shift_jis', 936: 'gbk', 950: 'big5', 65001: 'utf-8' };
+  let ansi: TextDecoder;
+  try { ansi = new TextDecoder(NAMES[cp] || 'windows-' + cp); }
+  catch (_) { ansi = new TextDecoder('windows-1252'); }
+  while (i < n) {
     const c = rtf[i];
     if (c === '{') { stack.push(ignore); i++; continue; }
     if (c === '}') { ignore = stack.length ? stack.pop()! : false; i++; continue; }
     if (c === '\\') {
       const next = rtf[i + 1];
       if (next === '*') { ignore = true; i += 2; continue; }       // ignorable destination
-      if (next === "'") {                                          // \'xx hex byte (cp1252-ish)
-        const code = parseInt(rtf.substr(i + 2, 2), 16);
-        if (!ignore && !isNaN(code)) out += String.fromCharCode(code);
-        i += 4; continue;
+      if (next === "'") {                                          // a run of \'xx hex bytes
+        const run = [];
+        for (; rtf[i] === '\\' && rtf[i + 1] === "'"; i += 4) {
+          const code = parseInt(rtf.substr(i + 2, 2), 16);
+          if (!isNaN(code)) run.push(code);
+        }
+        if (!ignore) out += ansi.decode(new Uint8Array(run));
+        continue;
       }
       if (next === '\\' || next === '{' || next === '}') { if (!ignore) out += next; i += 2; continue; }
       if (next === '\n' || next === '\r' || next === '~') { if (!ignore) out += (next === '~' ? ' ' : '\n'); i += 2; continue; }
@@ -98,18 +107,25 @@ function stripRtf(rtf: string) {
 // ---------- AbiWord / HWPX (paragraph text from XML) ----------
 function paragraphsFromXml(doc: Document) {
   const paras = [];
-  for (const p of doc.getElementsByTagName('*')) {
-    if (p.localName === 'p') {
-      const t = p.textContent.replace(/\s+/g, ' ').trim();
-      paras.push(t);
+  // A paragraph can hold a table whose cells hold paragraphs of their own; those
+  // come up by themselves, so their text is left out of the outer one.
+  const ownText = (node: Node): string => {
+    let t = '';
+    for (const c of node.childNodes) {
+      if (c.nodeType === 3 || c.nodeType === 4) t += c.nodeValue;
+      else if (c.nodeType === 1 && (c as Element).localName !== 'p') t += ownText(c);
     }
+    return t;
+  };
+  for (const p of doc.getElementsByTagName('*')) {
+    if (p.localName === 'p') paras.push(ownText(p).replace(/\s+/g, ' ').trim());
   }
   return paras.join('\n');
 }
 
 async function extractHwpx(file: File) {
   const zip = await openZip(file, 64 * 1024 * 1024);
-  const sections = zip.match(/Contents\/section\d+\.xml$/i).sort((a, b) => a.name.localeCompare(b.name));
+  const sections = zip.match(/Contents\/section\d+\.xml$/i).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   let text = '';
   for (const s of sections) {
     const xml = await zip.text(s.name);
@@ -259,27 +275,32 @@ function flattenBlocks(root: Element, out: Element, depth: number) {
 }
 
 // ---------- main ----------
-export async function renderTextDoc(file: File, container: HTMLElement, kind: string, ext: string) {
+async function renderTextDoc(file: File, container: HTMLElement, kind: string) {
   container.hidden = false;
   container.innerHTML = '';
   // Ghost sheets stand in while the file is read, decoded and paginated.
   container.appendChild(pagePreviewSkeleton({ note: 'Reading document...' }));
 
   try {
-    ext = (ext || (file.name.split('.').pop() || '')).toLowerCase();
-    let pages, pageLabel = 'Page';
-    const label = LABELS[ext] || LABELS[kind] || 'Document';
+    let pages;
+    const label = LABELS[fileExt(file.name)] || LABELS[kind] || 'Document';
     // Whole-file reads are capped (TEXTDOC_READ_MAX): everything below turns the
     // text into DOM, and a multi-GB file with a .tex name would take the tab down.
     // A truncated FB2 / AbiWord no longer parses as XML - the FB2 path says so,
     // the AbiWord one falls back to showing the text.
-    let truncated = false;
+    let shownMax = Infinity;
     let extraRows: any[] = [];
     const imageItems: EmbeddedImageItem[] = [];
-    const readCapped = () => {
-      if (file.size <= TEXTDOC_READ_MAX) return file.text();
-      truncated = true;
-      return file.slice(0, TEXTDOC_READ_MAX).text();
+    const readCapped = (max = TEXTDOC_READ_MAX) => { shownMax = max; return file.slice(0, max).text(); };
+    // XML names its own encoding (many Russian FB2 books are windows-1251).
+    const readXml = async () => {
+      const head = await file.slice(0, 256).text();
+      const enc = /^\s*<\?xml[^>]*\bencoding\s*=\s*["']([\w.:-]+)["']/.exec(head);
+      if (!enc || /^utf-?(8|16)/i.test(enc[1])) return readCapped();
+      let dec;
+      try { dec = new TextDecoder(enc[1]); } catch (_) { return readCapped(); }
+      shownMax = TEXTDOC_READ_MAX;
+      return dec.decode(await file.slice(0, shownMax).arrayBuffer());
     };
 
     if (kind === 'hwpx') {
@@ -288,9 +309,7 @@ export async function renderTextDoc(file: File, container: HTMLElement, kind: st
     } else if (kind === 'mhtml') {
       // Cap the slice read: an adversarial multi-hundred-MB .mht would otherwise
       // be buffered whole and then regex-scanned on the main thread.
-      const MHTML_CAP = SCAN_LARGE;
-      const raw = await (file.size > MHTML_CAP ? file.slice(0, MHTML_CAP) : file).text();
-      const html = extractMhtmlHtml(raw);
+      const html = extractMhtmlHtml(await readCapped(SCAN_LARGE));
       if (html == null) { container.innerHTML = ''; container.appendChild(errorCard('Could not find an HTML part in this MHTML archive.')); return; }
       pages = paginateFlow(sanitizeHtml(html));
     } else if (kind === 'webarchive') {
@@ -334,11 +353,11 @@ export async function renderTextDoc(file: File, container: HTMLElement, kind: st
           label: type.slice(6).toUpperCase().replace('SVG+XML', 'SVG') });
       }
     } else if (kind === 'fb2') {
-      const doc = parseXml(await readCapped());
+      const doc = parseXml(await readXml());
       if (!doc) { container.innerHTML = ''; container.appendChild(errorCard('Could not parse this FictionBook file.')); return; }
       pages = paginateFlow(renderFb2Content(doc));
     } else if (kind === 'abw') {
-      const text = await readCapped();
+      const text = await readXml();
       const doc = parseXml(text);
       pages = paginateText(doc ? paragraphsFromXml(doc) : text);
     } else if (kind === 'rtf') {
@@ -356,7 +375,7 @@ export async function renderTextDoc(file: File, container: HTMLElement, kind: st
     info.appendChild(buildReadout([
       ['File', file.name],
       ['Size', fmtBytes(file.size)],
-      truncated && ['Shown', 'The first ' + fmtBytes(TEXTDOC_READ_MAX) + ' only'],
+      file.size > shownMax && ['Shown', 'The first ' + fmtBytes(shownMax) + ' only'],
       file.type && rowHelp('MIME', file.type, "The MIME type is a short standard label for what kind of file this is - for example image/jpeg for a photo or audio/mpeg for an MP3. The browser guesses it from the file's extension or from the operating system, so it's a hint about the format, not proof."),
       file.lastModified && ['Last modified', new Date(file.lastModified).toLocaleString()],
       ...extraRows,
@@ -364,8 +383,8 @@ export async function renderTextDoc(file: File, container: HTMLElement, kind: st
     container.appendChild(info);
 
     if (pages.length && pageTexts.some((t) => t.trim())) {
-      container.insertBefore(pagedPreviewCard(pages, { title: 'Page previews', label: pageLabel }), container.firstChild);
-      container.appendChild(pagedTextCard(pageTexts, { label: pageLabel }));
+      container.insertBefore(pagedPreviewCard(pages, { label: 'Page' }), container.firstChild);
+      container.appendChild(pagedTextCard(pageTexts, { label: 'Page' }));
     } else {
       container.appendChild(el('div', { class: 'anr-card' }, [
         el('h3', {}, 'Page previews'),
@@ -381,19 +400,20 @@ export async function renderTextDoc(file: File, container: HTMLElement, kind: st
     }
 
     // Network indicators (URLs / IPs / domains / emails) lifted from the source text.
-    try { const oc = buildOsintCard(pageTexts.join('\n'), { limit: 100 }); if (oc) container.appendChild(oc); } catch (_) { /* ignore */ }
+    const oc = buildOsintCard(pageTexts.join('\n'));
+    if (oc) container.appendChild(oc);
 
-    if (file.size <= HASH_FILE_MAX) container.appendChild(integrityCard(file));
+    container.appendChild(integrityCard(file));
   } catch (e) {
     container.innerHTML = '';
     container.appendChild(errorCard('Could not read document: ' + (e && e.message || 'unknown error')));
   }
 }
 
-export const renderRtf = (f: File, c: HTMLElement, ext: string) => renderTextDoc(f, c, 'rtf', ext || 'rtf');
-export const renderAbw = (f: File, c: HTMLElement, ext: string) => renderTextDoc(f, c, 'abw', ext || 'abw');
-export const renderFb2 = (f: File, c: HTMLElement, ext: string) => renderTextDoc(f, c, 'fb2', ext || 'fb2');
-export const renderHwpx = (f: File, c: HTMLElement, ext: string) => renderTextDoc(f, c, 'hwpx', ext || 'hwpx');
-export const renderMhtml = (f: File, c: HTMLElement, ext: string) => renderTextDoc(f, c, 'mhtml', ext || 'mht');
-export const renderWebarchive = (f: File, c: HTMLElement, ext: string) => renderTextDoc(f, c, 'webarchive', ext || 'webarchive');
-export const renderMarkup =(f: File, c: HTMLElement, ext: string) => renderTextDoc(f, c, 'markup', ext);
+export const renderRtf = (f: File, c: HTMLElement) => renderTextDoc(f, c, 'rtf');
+export const renderAbw = (f: File, c: HTMLElement) => renderTextDoc(f, c, 'abw');
+export const renderFb2 = (f: File, c: HTMLElement) => renderTextDoc(f, c, 'fb2');
+export const renderHwpx = (f: File, c: HTMLElement) => renderTextDoc(f, c, 'hwpx');
+export const renderMhtml = (f: File, c: HTMLElement) => renderTextDoc(f, c, 'mhtml');
+export const renderWebarchive = (f: File, c: HTMLElement) => renderTextDoc(f, c, 'webarchive');
+export const renderMarkup = (f: File, c: HTMLElement) => renderTextDoc(f, c, 'markup');

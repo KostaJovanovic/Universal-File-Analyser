@@ -99,8 +99,6 @@ export function findLightningTarget() {
 // Fire the current weapon and set the cooldown to its cadence.
 export function fireWeapon() {
     const { ship, S } = g;
-    if (g.weapon === 'ram')
-        return; // contact weapon - no shot
     if (g.weapon === 'laser') {
         fireLaser();
         g.fireCd = 0.18 / 0.25;
@@ -120,10 +118,10 @@ export function fireWeapon() {
         return;
     }
     if (g.weapon === 'sniper') {
-        spawnBullet(ship.angle, 1080 * S, Infinity, true, 1);
+        spawnBullet(ship.angle, 1080 * S, 3, true, 1);
         g.fireCd = 0.4;
         return;
-    } // punches through one into a second
+    } // punches through one into a second; 3 s, so misses don't fill the bullet cap
     spawnBullet(ship.angle, 540 * S, 0.9, false);
     g.fireCd = 0.18; // normal
 }
@@ -168,8 +166,6 @@ export function nearestSeekTarget(x, y) {
         for (const n of boss.nodes) {
             if (!bossNodeVulnerable(boss, n))
                 continue;
-            if (boss.type === 'megastructure' && n.kind === 'core')
-                continue; // core is ram-only
             const [nx, ny] = bossNodePos(boss, n);
             const [dx, dy] = wrapDelta(x, y, nx, ny);
             const d = dx * dx + dy * dy;
@@ -200,7 +196,7 @@ function targetAlive(t) {
         return t.kind === 'reward' && t.appear >= 1 && t.hp > 0;
     const boss = g.boss;
     if (boss && boss.nodes.includes(t))
-        return bossNodeVulnerable(boss, t) && !(boss.type === 'megastructure' && t.kind === 'core');
+        return bossNodeVulnerable(boss, t);
     return false;
 }
 // Current position of a target (boss nodes ride the boss body, so recompute).
@@ -228,8 +224,6 @@ function collectTargets() {
         for (const n of boss.nodes) {
             if (!bossNodeVulnerable(boss, n))
                 continue;
-            if (boss.type === 'megastructure' && n.kind === 'core')
-                continue; // core is ram-only
             const [nx, ny] = bossNodePos(boss, n);
             out.push({ obj: n, need: Math.max(1, Math.ceil(n.hp)), x: nx, y: ny, boss: true });
         }

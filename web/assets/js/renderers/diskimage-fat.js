@@ -1,12 +1,10 @@
 /* Analyser - FAT filesystem + MBR parser (pure, no DOM)
    The byte-level half of the disk-image browser (diskimage.js). Kept DOM-free and
-   dependency-free so the exact code that runs in the browser also runs under a
-   Node test harness against a real image - the same split photo-recover.js and
-   video-recover.js use.
+   dependency-free - the same split photo-recover.js and video-recover.js use.
 
-   parseFatVolume() mounts a FAT12/16/32 volume that begins at a byte offset in an
-   in-memory image and returns a descriptor plus a flat entry list
-   ([{ name, size, getBytes }]) where each file's bytes are sliced out lazily.
+   parseFatVolumeAt() mounts a FAT12/16/32 volume that begins at a byte offset in
+   the image, through ranged reads, and returns a descriptor plus a flat entry
+   list; fileBlobFromChain() turns one entry into a Blob of slices.
    Everything is defensive - cluster-chain loop guards, entry / depth caps,
    bounds-checked reads - because a common reason to open a disk image is that it
    is damaged. */
@@ -46,39 +44,28 @@ export function looksLikeFatBoot(b, o) {
     return true;
 }
 // ---------- FAT next-cluster lookup ----------
-// `st` is an optional { short } flag the caller passes in to learn whether a read
-// fell outside the buffer. That is how the browser can hand this parser only the
-// front of a huge image and find out whether the directory walk actually needed
-// more, instead of reading half a gigabyte up front on the off-chance.
-function nextCluster(img, fatStart, type, cl, st) {
+// `fat` holds the FAT bytes from entry 0. An entry past its end reads as the end
+// of a chain.
+export function nextCluster(fat, type, cl) {
     if (type === 'FAT12') {
-        const o = fatStart + Math.floor(cl * 3 / 2);
-        if (o + 1 >= img.length) {
-            if (st)
-                st.short = true;
+        const o = Math.floor(cl * 3 / 2);
+        if (o + 1 >= fat.length)
             return 0x0FFFFFFF;
-        }
-        const v = img[o] | (img[o + 1] << 8);
+        const v = fat[o] | (fat[o + 1] << 8);
         return (cl & 1) ? (v >> 4) : (v & 0x0FFF);
     }
     if (type === 'FAT16') {
-        const o = fatStart + cl * 2;
-        if (o + 1 >= img.length) {
-            if (st)
-                st.short = true;
+        const o = cl * 2;
+        if (o + 1 >= fat.length)
             return 0x0FFFFFFF;
-        }
-        return img[o] | (img[o + 1] << 8);
+        return fat[o] | (fat[o + 1] << 8);
     }
-    const o = fatStart + cl * 4;
-    if (o + 3 >= img.length) {
-        if (st)
-            st.short = true;
+    const o = cl * 4;
+    if (o + 3 >= fat.length)
         return 0x0FFFFFFF;
-    }
-    return (img[o] | (img[o + 1] << 8) | (img[o + 2] << 16) | (img[o + 3] << 24)) & 0x0FFFFFFF;
+    return (fat[o] | (fat[o + 1] << 8) | (fat[o + 2] << 16) | (fat[o + 3] << 24)) & 0x0FFFFFFF;
 }
-function isEoc(type, v) {
+export function isEoc(type, v) {
     if (type === 'FAT12')
         return v >= 0x0FF8;
     if (type === 'FAT16')
@@ -87,7 +74,7 @@ function isEoc(type, v) {
 }
 // Follow a cluster chain into an array of cluster numbers, guarding against the
 // loops and runaway chains a corrupt FAT can produce.
-function chain(img, fatStart, type, first, maxClusters, st) {
+function chain(fat, type, first, maxClusters) {
     const out = [];
     const seen = new Set();
     let cl = first;
@@ -96,7 +83,7 @@ function chain(img, fatStart, type, first, maxClusters, st) {
             break; // loop in the FAT
         seen.add(cl);
         out.push(cl);
-        const nxt = nextCluster(img, fatStart, type, cl, st);
+        const nxt = nextCluster(fat, type, cl);
         if (nxt < 2 || nxt === cl || nxt === 0x0FFFFFFF)
             break;
         cl = nxt;
@@ -170,191 +157,15 @@ function readDir(raw) {
     }
     return { files, dirs, volumeLabel };
 }
-// Parse a FAT volume that begins at byte `partStart`. Returns a descriptor plus a
-// flat entry list ([{ name, size, getBytes }]) ready for renderHandleTree, or null
-// when the boot sector isn't a FAT we can read.
-export function parseFatVolume(img, partStart) {
-    if (!looksLikeFatBoot(img, partStart))
-        return null;
-    const bps = u16(img, partStart + 0x0B);
-    const spc = img[partStart + 0x0D];
-    const reserved = u16(img, partStart + 0x0E);
-    const numFats = img[partStart + 0x10];
-    const rootEntries = u16(img, partStart + 0x11);
-    const totalSectors = u16(img, partStart + 0x13) || u32(img, partStart + 0x20);
-    let fatSize = u16(img, partStart + 0x16);
-    let rootCluster = 0;
-    const isFat32 = fatSize === 0;
-    if (isFat32) {
-        fatSize = u32(img, partStart + 0x24);
-        rootCluster = u32(img, partStart + 0x2C);
-    }
-    if (!fatSize || !numFats || !totalSectors)
-        return null;
-    const bytesPerCluster = bps * spc;
-    const rootDirSectors = Math.ceil((rootEntries * 32) / bps);
-    const firstDataSector = reserved + numFats * fatSize + rootDirSectors;
-    const dataSectors = totalSectors - firstDataSector;
-    const countOfClusters = Math.max(0, Math.floor(dataSectors / spc));
-    const type = isFat32 ? 'FAT32' : (countOfClusters < 4085 ? 'FAT12' : 'FAT16');
-    const fatStart = partStart + reserved * bps;
-    const clusterOffset = (cl) => partStart + (firstDataSector + (cl - 2) * spc) * bps;
-    const maxClusters = countOfClusters + 2;
-    // Set true as soon as any read lands past the end of `img`. When the caller
-    // supplied only a prefix of the image, that is the signal to fetch more.
-    const st = { short: false };
-    // Everything needed to locate a file's bytes in a *different* buffer later -
-    // the browser parses the tree from a small prefix, then reads file contents out
-    // of the full image once it has it. See readFileBytes below.
-    const geom = { partStart, bps, spc, reserved, numFats, fatSize, rootEntries, firstDataSector, bytesPerCluster, fatStart, type, maxClusters };
-    // A FAT directory holds at most 65,536 32-byte entries (2 MB), so a directory
-    // chain longer than that many clusters is corrupt - reading it would only
-    // allocate from a runaway chain.
-    const dirMaxClusters = Math.min(maxClusters, Math.ceil(65536 * 32 / bytesPerCluster));
-    // Gather a cluster chain's raw bytes (directories are small; a cap keeps a
-    // corrupt chain bounded). The buffer is sized to what the image can supply.
-    function clustersToBytes(clusters) {
-        const out = new Uint8Array(Math.min(clusters.length * bytesPerCluster, img.length));
-        let off = 0;
-        for (const cl of clusters) {
-            const start = clusterOffset(cl);
-            if (start < 0 || start >= img.length) {
-                st.short = true;
-                break;
-            }
-            if (start + bytesPerCluster > img.length)
-                st.short = true;
-            if (off + bytesPerCluster > out.length)
-                break;
-            const slice = img.subarray(start, Math.min(start + bytesPerCluster, img.length));
-            out.set(slice, off);
-            off += bytesPerCluster;
-        }
-        return out.subarray(0, off);
-    }
-    // Root directory bytes: a fixed region on FAT12/16, a cluster chain on FAT32.
-    let rootRaw;
-    if (isFat32) {
-        rootRaw = clustersToBytes(chain(img, fatStart, type, rootCluster, dirMaxClusters, st));
-    }
-    else {
-        const rootStart = partStart + (reserved + numFats * fatSize) * bps;
-        if (rootStart + rootEntries * 32 > img.length)
-            st.short = true;
-        rootRaw = img.subarray(rootStart, Math.min(rootStart + rootEntries * 32, img.length));
-    }
-    const entries = [];
-    let fileCount = 0, dirCount = 0, truncated = false;
-    const visitedDirs = new Set();
-    let volumeLabel = '';
-    function walk(raw, path, depth) {
-        if (depth > MAX_DEPTH || entries.length >= MAX_ENTRIES) {
-            truncated = truncated || entries.length >= MAX_ENTRIES;
-            return;
-        }
-        const { files, dirs, volumeLabel: vl } = readDir(raw);
-        if (depth === 0 && vl)
-            volumeLabel = vl;
-        for (const f of files) {
-            if (entries.length >= MAX_ENTRIES) {
-                truncated = true;
-                return;
-            }
-            fileCount++;
-            const startCl = f.startCl, size = f.size, name = path ? path + '/' + f.name : f.name;
-            // startCl is kept on the entry so the caller can re-read the bytes from a
-            // fuller buffer later (readFileBytes); getBytes stays as the default for
-            // callers - and the Node harness - that hold the whole image already.
-            entries.push({ name, size, startCl, getBytes: async () => readFileBytes(img, geom, startCl, size) });
-        }
-        for (const d of dirs) {
-            if (d.startCl < 2 || visitedDirs.has(d.startCl))
-                continue; // loop / bad-pointer guard
-            visitedDirs.add(d.startCl);
-            dirCount++;
-            const sub = clustersToBytes(chain(img, fatStart, type, d.startCl, dirMaxClusters, st));
-            walk(sub, path ? path + '/' + d.name : d.name, depth + 1);
-        }
-    }
-    walk(rootRaw, '', 0);
-    // Snapshot now: the lazy getBytes closures share `st` and would otherwise keep
-    // flipping this long after the caller has decided how much to read.
-    const shortRead = st.short;
-    // Boot-sector volume label as a fallback when there's no label directory entry.
-    if (!volumeLabel)
-        volumeLabel = trimAscii(img, partStart + (isFat32 ? 0x47 : 0x2B), 11);
-    const oem = trimAscii(img, partStart + 0x03, 8);
-    // Free space: count zero (unallocated) entries across the valid cluster range.
-    // Counted off the FAT only, which sits at the front of the volume - so this
-    // stays correct on a prefix, and flags a short read if the FAT is cut off.
-    // Bounded twice: by the entries the FAT region actually holds (countOfClusters
-    // comes from a 32-bit sector count and can claim ~4 billion clusters), and by
-    // the buffer - the first entry past its end sets the short flag and stops.
-    const fatBytes = fatSize * bps;
-    const fatEntries = type === 'FAT12' ? Math.floor(fatBytes * 2 / 3) : type === 'FAT16' ? Math.floor(fatBytes / 2) : Math.floor(fatBytes / 4);
-    const lastCl = Math.min(countOfClusters + 2, fatEntries);
-    const stFree = { short: false };
-    let freeClusters = 0;
-    for (let cl = 2; cl < lastCl; cl++) {
-        if (nextCluster(img, fatStart, type, cl, stFree) === 0)
-            freeClusters++;
-        if (stFree.short) {
-            st.short = true;
-            break;
-        }
-    }
-    return {
-        type, oem, volumeLabel, bytesPerCluster,
-        volumeBytes: totalSectors * bps,
-        capacityBytes: countOfClusters * bytesPerCluster,
-        freeBytes: freeClusters * bytesPerCluster,
-        fileCount, dirCount, truncated,
-        // True when the walk (or the free-space count) ran past the end of `img`,
-        // i.e. the caller passed a prefix that wasn't big enough.
-        shortRead: shortRead || st.short,
-        geom,
-        entries,
-    };
-}
-// Read one file's bytes out of `img` using the geometry from parseFatVolume.
-// Split out so the tree can be parsed from a small prefix and the contents read
-// later from the full image, without re-parsing anything.
-export function readFileBytes(img, geom, startCl, size) {
-    if (!size || startCl < 2)
-        return new Uint8Array(0);
-    const { partStart, bps, spc, firstDataSector, bytesPerCluster, fatStart, type, maxClusters } = geom;
-    const need = Math.ceil(size / bytesPerCluster) + 1;
-    const clusters = chain(img, fatStart, type, startCl, Math.min(need, maxClusters));
-    // The directory's 32-bit size is only a claim: allocate no more than the
-    // chain covers and the image holds, so a lying size cannot throw a RangeError.
-    const avail = Math.min(size, clusters.length * bytesPerCluster, img.length);
-    const out = new Uint8Array(avail);
-    size = avail;
-    let off = 0;
-    for (const cl of clusters) {
-        if (off >= size)
-            break;
-        const start = partStart + (firstDataSector + (cl - 2) * spc) * bps;
-        if (start < 0 || start >= img.length)
-            break;
-        const n = Math.min(bytesPerCluster, size - off);
-        out.set(img.subarray(start, Math.min(start + n, img.length)), off);
-        off += n;
-    }
-    return out;
-}
-// ---------- the same volume, read without holding the image ----------
+// ---------- the volume, read without holding the image ----------
 //
-// parseFatVolume() needs the image (or a big enough prefix of it) in memory,
-// which put a 2 GB wall on disk images - and an SD card's directories can sit
-// anywhere on it, so a prefix alone often wasn't enough. This reads only what
-// the tree needs through `read(offset, length)`: the boot sector, the first FAT
-// copy (kept, since every chain walk needs it), and each directory's own
-// clusters. A 128 GB card then costs its FAT (16 MB at 32 KB clusters) plus its
-// directories. The result has the same shape as parseFatVolume's, plus `fat` -
-// the FAT bytes, indexed from 0 - which fileBlobFromChain() and the disk-image
-// carver walk chains through. Null when there is no FAT here, or its FAT is
-// larger than `fatMax`.
+// Reads only what the tree needs through `read(offset, length)`: the boot
+// sector, the first FAT copy (kept, since every chain walk needs it), and each
+// directory's own clusters. A 128 GB card then costs its FAT (16 MB at 32 KB
+// clusters) plus its directories. Returns a descriptor, a flat entry list
+// ([{ name, size, startCl }]) and `fat` - the FAT bytes, indexed from 0 - which
+// fileBlobFromChain() and the disk-image carver walk chains through. Null when
+// there is no FAT here, or its FAT is larger than `fatMax`.
 export async function parseFatVolumeAt(read, partStart, fatMax) {
     const boot = await read(partStart, 512);
     if (!looksLikeFatBoot(boot, 0))
@@ -385,6 +196,9 @@ export async function parseFatVolumeAt(read, partStart, fatMax) {
     const maxClusters = countOfClusters + 2;
     const geom = { partStart, bps, spc, reserved, numFats, fatSize, rootEntries, firstDataSector, bytesPerCluster, fatStart, type, maxClusters };
     const fat = await read(fatStart, fatSize * bps);
+    // A FAT directory holds at most 65,536 32-byte entries (2 MB), so a directory
+    // chain longer than that many clusters is corrupt - reading it would only
+    // allocate from a runaway chain.
     const dirMaxClusters = Math.min(maxClusters, Math.ceil(65536 * 32 / bytesPerCluster));
     // A directory's clusters, contiguous runs read as one slice each.
     async function clustersToBytes(clusters) {
@@ -411,10 +225,10 @@ export async function parseFatVolumeAt(read, partStart, fatMax) {
         return out;
     }
     const rootRaw = isFat32
-        ? await clustersToBytes(chain(fat, 0, type, rootCluster, dirMaxClusters))
+        ? await clustersToBytes(chain(fat, type, rootCluster, dirMaxClusters))
         : await read(partStart + (reserved + numFats * fatSize) * bps, rootEntries * 32);
     const entries = [];
-    let fileCount = 0, dirCount = 0, truncated = false;
+    let truncated = false;
     const visitedDirs = new Set();
     let volumeLabel = '';
     async function walk(raw, path, depth) {
@@ -430,15 +244,13 @@ export async function parseFatVolumeAt(read, partStart, fatMax) {
                 truncated = true;
                 return;
             }
-            fileCount++;
             entries.push({ name: path ? path + '/' + f.name : f.name, size: f.size, startCl: f.startCl });
         }
         for (const d of dirs) {
             if (d.startCl < 2 || visitedDirs.has(d.startCl))
                 continue; // loop / bad-pointer guard
             visitedDirs.add(d.startCl);
-            dirCount++;
-            await walk(await clustersToBytes(chain(fat, 0, type, d.startCl, dirMaxClusters)), path ? path + '/' + d.name : d.name, depth + 1);
+            await walk(await clustersToBytes(chain(fat, type, d.startCl, dirMaxClusters)), path ? path + '/' + d.name : d.name, depth + 1);
         }
     }
     await walk(rootRaw, '', 0);
@@ -449,16 +261,13 @@ export async function parseFatVolumeAt(read, partStart, fatMax) {
     const lastCl = Math.min(countOfClusters + 2, fatEntries);
     let freeClusters = 0;
     for (let cl = 2; cl < lastCl; cl++)
-        if (nextCluster(fat, 0, type, cl, null) === 0)
+        if (nextCluster(fat, type, cl) === 0)
             freeClusters++;
     return {
         type, oem, volumeLabel, bytesPerCluster,
-        volumeBytes: totalSectors * bps,
         capacityBytes: countOfClusters * bytesPerCluster,
         freeBytes: freeClusters * bytesPerCluster,
-        fileCount, dirCount, truncated,
-        shortRead: false,
-        geom, fat, entries,
+        truncated, geom, fat, entries,
     };
 }
 // One file's bytes as a Blob built from slices of the image along its cluster
@@ -468,7 +277,7 @@ export function fileBlobFromChain(file, geom, fat, startCl, size) {
     if (!size || startCl < 2)
         return new Blob([]);
     const { partStart, bps, spc, firstDataSector, bytesPerCluster, type, maxClusters } = geom;
-    const clusters = chain(fat, 0, type, startCl, Math.min(Math.ceil(size / bytesPerCluster) + 1, maxClusters));
+    const clusters = chain(fat, type, startCl, Math.min(Math.ceil(size / bytesPerCluster) + 1, maxClusters));
     let left = Math.min(size, clusters.length * bytesPerCluster);
     const parts = [];
     for (let i = 0; i < clusters.length && left > 0;) {

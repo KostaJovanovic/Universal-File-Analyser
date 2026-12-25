@@ -4,23 +4,14 @@
 
 import { el, row, rowHelp, fmtBytes, integrityCard, errorCard } from '../core/util.js';
 import { sanitizeDoc, ID_PREFIX } from '../core/sanitize.js';
-import { openZip } from './zip.js';
+import { openZip, resolveRel } from './zip.js';
 
 function parseXml(text: string|null) {
   return new DOMParser().parseFromString(text!, 'application/xml');
 }
 
-// Resolve an href relative to the OPF directory.
-function resolvePath(opfPath: string|string[], href: string) {
-  const dir = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1) : '';
-  const combined = (dir + href).split('/');
-  const out = [];
-  for (const part of combined) {
-    if (part === '..') out.pop();
-    else if (part !== '.' && part !== '') out.push(part);
-  }
-  return out.join('/');
-}
+// The two standard font-obfuscation algorithms (IDPF and Adobe).
+const FONT_OBFUSCATION = new Set(['http://www.idpf.org/2008/embedding', 'http://ns.adobe.com/pdf/enc#RC']);
 
 // Strip scripts/handlers from a chapter's body so it can be shown inline. The
 // rules live in core/sanitize.js, shared with the email, MHTML and SVG viewers -
@@ -61,6 +52,14 @@ export async function renderEpub(file: File, resultsEl: HTMLElement) {
     resultsEl.appendChild(errorCard('Could not find the EPUB package document.'));
     return;
   }
+
+  // Hrefs are URLs, so "chapter%201.xhtml" names "chapter 1.xhtml" in the zip. A
+  // book whose zip really holds the encoded name keeps it.
+  const resolvePath = (basePath: string, href: string) => {
+    const raw = resolveRel(basePath, href);
+    if (zip.has(raw)) return raw;
+    try { return resolveRel(basePath, decodeURIComponent(href)); } catch (_) { return raw; }
+  };
 
   const opf = parseXml(await zip.text(opfPath));
 
@@ -115,14 +114,23 @@ export async function renderEpub(file: File, resultsEl: HTMLElement) {
     if (series) metaTbl.appendChild(row('Series', series + (seriesIdx ? ' #' + seriesIdx : '')));
   } catch (_) { /* ignore */ }
   try {
-    const dir = pkg ? (pkg.getAttribute('page-progression-direction') || '') : '';
+    const spineTag = opf.getElementsByTagName('spine')[0];
+    const dir = spineTag ? (spineTag.getAttribute('page-progression-direction') || '') : '';
     if (dir) metaTbl.appendChild(row('Reading direction', dir === 'rtl' ? 'Right to left' : (dir === 'ltr' ? 'Left to right' : dir)));
   } catch (_) { /* ignore */ }
 
   // --- DRM / encryption detection (additive) ---
   try {
-    if (zip.has('META-INF/encryption.xml') || zip.has('META-INF/rights.xml')) {
-      metaTbl.appendChild(rowHelp('DRM', '⚠ Encryption present (META-INF/' + (zip.has('META-INF/encryption.xml') ? 'encryption.xml' : 'rights.xml') + ')', 'DRM (digital rights management) is copy protection. This book carries encrypted content, so it is locked to the shop or app you bought it from, and other readers may refuse to open it or show only a free sample.'));
+    // encryption.xml also lists fonts that were only obfuscated, which publishing
+    // tools do in books with no copy protection at all.
+    const hasEnc = zip.has('META-INF/encryption.xml');
+    const algorithms = hasEnc
+      ? [...parseXml(await zip.text('META-INF/encryption.xml')).getElementsByTagNameNS('*', 'EncryptionMethod')].map((m) => m.getAttribute('Algorithm') || '') : [];
+    const fontsOnly = algorithms.length > 0 && algorithms.every((a) => FONT_OBFUSCATION.has(a));
+    if (fontsOnly && !zip.has('META-INF/rights.xml')) {
+      metaTbl.appendChild(rowHelp('Obfuscated fonts', String(algorithms.length), 'The book’s fonts are lightly scrambled so they cannot simply be copied out of the file. This is not copy protection: the book itself is not locked.'));
+    } else if (hasEnc || zip.has('META-INF/rights.xml')) {
+      metaTbl.appendChild(rowHelp('DRM', '⚠ Encryption present (META-INF/' + (hasEnc && !fontsOnly ? 'encryption.xml' : 'rights.xml') + ')', 'DRM (digital rights management) is copy protection. This book carries encrypted content, so it is locked to the shop or app you bought it from, and other readers may refuse to open it or show only a free sample.'));
     }
   } catch (_) { /* ignore */ }
 
@@ -365,9 +373,7 @@ export async function renderEpub(file: File, resultsEl: HTMLElement) {
       scrollToFragment(frag.startsWith(ID_PREFIX) ? frag.slice(ID_PREFIX.length) : frag);
       return;
     }
-    let decoded = path;
-    try { decoded = decodeURIComponent(path); } catch (_) {}
-    const idx = spine.indexOf(resolvePath(spine[current], decoded));
+    const idx = spine.indexOf(resolvePath(spine[current], path));
     if (idx >= 0) showChapter(idx, frag);
   });
   prevBtn.addEventListener('click', () => showChapter(current - 1));

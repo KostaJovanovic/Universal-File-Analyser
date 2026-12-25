@@ -922,33 +922,6 @@ button.nav-link {
   transition: background-color var(--dur-slow) ease, color var(--dur-slow) ease,
               border-color var(--dur-slow) ease, opacity var(--dur-snappy) ease;
 }
-/* Inverted palette - applied ONLY when all three hold:
-     body.anr-has-file   a file has been loaded,
-     body.anr-nav-stuck  the bar is pinned to the top of the viewport,
-     body.anr-nav-live   at least one section link is still live (a non-media file
-                         greys every link, and a bar of dimmed text shouldn't flip).
-   Re-pointing the six --nav-* variables flips the entire bar at once. The values
-   are spelled out per theme (a near-black bar in light mode, near-white in dark)
-   - including --nav-seam, so the bottom divider inverts with everything else
-   instead of being left behind as a stray line. */
-body.anr-has-file.anr-nav-stuck.anr-nav-live .site-nav {
-  --nav-bg:   #0a0a0a;
-  --nav-fg:   #f4f4f4;
-  --nav-line: #383838;
-  --nav-seam: #383838;
-  --nav-soft: #1f1f1f;
-  --nav-dim:  #9a9a9a;
-}
-:root[data-theme="dark"] body.anr-has-file.anr-nav-stuck.anr-nav-live .site-nav {
-  --nav-bg:   #e8e8e8;
-  --nav-fg:   #0a0a0a;
-  --nav-line: #c2c2c2;
-  /* Bottom seam stays the dark-mode hairline grey (#333, as when not stuck) so
-     the white pinned bar reads against the dark page instead of blending out. */
-  --nav-seam: #333;
-  --nav-soft: #d2d2d2;
-  --nav-dim:  #5a5a5a;
-}
 /* Format landing + hub navs (prev / lucky / next) keep 3 equal columns. */
 body:has(.about-page) .site-nav.format-nav { grid-template-columns: repeat(3, 1fr); }
 /* About page primary nav has 5 section links (Why / Where / What / How / FAQ) and
@@ -981,13 +954,6 @@ body:not(.anr-has-file) .nav-link:last-of-type { border-right: 1px solid var(--n
 .nav-link:hover { background-color: var(--nav-soft); color: var(--nav-fg); }
 .nav-link.is-active { background-color: var(--nav-fg); color: var(--nav-bg); }
 .nav-link.is-active .nav-num { color: var(--nav-bg); opacity: 0.5; }
-/* Greyed-out + unresponsive when the link's section isn't on the page (e.g. the
-   analysed file isn't photo/audio/video). Home and Search are separate controls. */
-.nav-link.is-disabled {
-  opacity: 0.35;
-  pointer-events: none;
-  cursor: default;
-}
 .nav-link.has-data::after {
   content: '';
   width: 6px;
@@ -2873,11 +2839,9 @@ select.anr-select option { background: var(--bg); color: var(--fg); }
 .anr-spec-card:-webkit-full-screen .anr-spec-canvas-wrap { flex: 1 1 0; min-height: 0; }
 .anr-spec-card:fullscreen .anr-spec-canvas-wrap > .anr-spec-canvas,
 .anr-spec-card:-webkit-full-screen .anr-spec-canvas-wrap > .anr-spec-canvas { height: 100%; }
-/* Height stays usable in fullscreen on the file spectrogram (it gains a "Fill"
-   option there). Elsewhere - e.g. the live spectrogram, whose fullscreen always
-   auto-fills - the control is inert in fullscreen, so keep hiding it. */
-.anr-spec-card:not(.anr-spec-fillable):fullscreen .anr-ctl-height,
-.anr-spec-card:not(.anr-spec-fillable):-webkit-full-screen .anr-ctl-height { display: none; }
+/* Fullscreen fills the screen, so the Height control does nothing there. */
+.anr-spec-card:fullscreen .anr-ctl-height,
+.anr-spec-card:-webkit-full-screen .anr-ctl-height { display: none; }
 
 /* Floating exit-fullscreen button (top-right), only shown while fullscreen. */
 .anr-spec-fs-close { display: none; }
@@ -2906,15 +2870,6 @@ select.anr-select option { background: var(--bg); color: var(--fg); }
   flex: 1 1 auto;
   min-height: 0;
   border-color: var(--hairline-on-dark);
-}
-/* Fullscreen Height set to a fixed pixel value (not "Fill"): size the whole
-   spectrogram box to it instead of filling the screen. The canvas-wrap still grows
-   inside this fixed box, so the canvas and y-axis resize together and stay aligned;
-   the empty space lands below. Higher specificity than the rule above, so it wins. */
-.anr-spec-card.is-spec-fixed-h:fullscreen .anr-spec-wrap,
-.anr-spec-card.is-spec-fixed-h:-webkit-full-screen .anr-spec-wrap {
-  flex: 0 0 auto;
-  height: var(--spec-fixed-h, 320px);
 }
 .anr-spec-card:fullscreen .anr-spec-hint,
 .anr-spec-card:-webkit-full-screen .anr-spec-hint { color: var(--muted-on-dark); }
@@ -3044,24 +2999,6 @@ select.anr-select option { background: var(--bg); color: var(--fg); }
   background: rgba(230, 0, 35, 0.14);
   border-top: 1px dashed var(--accent);
   border-bottom: 1px dashed var(--accent);
-}
-/* Karaoke (Remove vocals) is a stereo centre-cancel with no single band, but the
-   removed energy that matters is the vocal, so we draw the deadzone over the vocal
-   range (top/height set in JS) using the same "cut" treatment as a band. */
-.anr-spec-karaoke {
-  position: absolute;
-  left: 0;
-  right: 0;
-  box-sizing: border-box;
-  pointer-events: none;
-  background: repeating-linear-gradient(
-    -45deg,
-    rgba(230, 0, 35, 0.16) 0, rgba(230, 0, 35, 0.16) 6px,
-    rgba(0, 0, 0, 0.28) 6px, rgba(0, 0, 0, 0.28) 12px);
-  border-top: 1px solid var(--accent);
-  border-bottom: 1px solid var(--accent);
-  backdrop-filter: saturate(0.12) brightness(0.55);
-  -webkit-backdrop-filter: saturate(0.12) brightness(0.55);
 }
 .anr-spec-canvas-wrap.anr-spec-isolating { touch-action: none; }
 .anr-spec-isolating .anr-spec-canvas { cursor: ns-resize; }

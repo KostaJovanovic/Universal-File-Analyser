@@ -1,13 +1,12 @@
 /* Analyser - Asteroids easter egg: end-of-game leaderboard (DOM, overlaid on canvas).
    The name-entry / top-5 panel, the client-side rate limiting (one submit per minute,
    15 per device per day, remembered name kept forever), and the /api score endpoints.
-   Best-effort client-side only. The canvas-drawn left-margin board + GAME OVER fallback
-   live in render.js. */
+   Best-effort client-side only. The canvas-drawn left-margin board lives
+   in render.js. */
 
 import { NAME_KEY, SUBMIT_KEY, DAY_MS, MIN_MS, MAX_PER_DAY, POWERUP_DEF, STARTWAVE_KEY } from './config.js';
 import { g, maxStartWave } from './state.js';
 import { restart } from './world.js';
-import { API_ORIGIN } from '../core/util.js';
 
 export function clearEndPanel() {
   if (g.endPanel) { g.endPanel.remove(); g.endPanel = null; }
@@ -22,7 +21,7 @@ export function rememberedName() {
   return '';
 }
 export function rememberName(name: string) {
-  try { localStorage.setItem(NAME_KEY, JSON.stringify({ name, ts: Date.now() })); } catch (_) {}
+  try { localStorage.setItem(NAME_KEY, JSON.stringify({ name })); } catch (_) {}
 }
 const dayBucket = () => Math.floor(Date.now() / DAY_MS);
 function submitRecord() {
@@ -114,31 +113,34 @@ function showLeaderboardView(top: any[], mineName: string|null) {
 // Fetch the current top 5 into g.leaderboard (drawn in the left margin).
 export async function loadLeaderboard() {
   try {
-    const resp = await fetch(API_ORIGIN + '/api/leaderboard', { headers: { accept: 'application/json' } });
+    const resp = await fetch('/api/leaderboard', { headers: { accept: 'application/json' } });
     const data = await resp.json().catch(() => ({}));
     if (data && Array.isArray(data.top)) g.leaderboard = data.top;
   } catch (_) {}
 }
 
-// Skip submitting: just fetch and show the current board.
+// Skip submitting: show the board loaded at launch, then the current one once it
+// arrives - unless the panel has gone or changed by then.
 async function skipToLeaderboard() {
+  const panel = g.endPanel;
+  showLeaderboardView(g.leaderboard, null);
   await loadLeaderboard();
-  if (g.endPanel) showLeaderboardView(g.leaderboard, null);
+  if (g.endPanel === panel) showLeaderboardView(g.leaderboard, null);
 }
 
 // POST this run's score under `name`, then show the returned board.
 async function submitScore(name: string, msgEl: HTMLDivElement, submitBtn: HTMLButtonElement) {
-  if (submitBtn) submitBtn.disabled = true;
-  if (msgEl) { msgEl.className = 'anr-score-msg'; msgEl.textContent = 'Sending...'; }
+  submitBtn.disabled = true;
+  msgEl.className = 'anr-score-msg'; msgEl.textContent = 'Sending...';
   try {
-    const resp = await fetch(API_ORIGIN + '/api/score', {
+    const resp = await fetch('/api/score', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, score: g.score, wave: g.wave, cause: g.cause })
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || !data.ok) {
-      if (msgEl) { msgEl.className = 'anr-score-msg err'; msgEl.textContent = data.error || 'Could not send score.'; }
-      if (submitBtn) submitBtn.disabled = false;
+      msgEl.className = 'anr-score-msg err'; msgEl.textContent = data.error || 'Could not send score.';
+      submitBtn.disabled = false;
       return;
     }
     g.scoreDone = true;
@@ -147,8 +149,8 @@ async function submitScore(name: string, msgEl: HTMLDivElement, submitBtn: HTMLB
     g.leaderboard = data.top || g.leaderboard;
     showLeaderboardView(data.top, name);
   } catch (_) {
-    if (msgEl) { msgEl.className = 'anr-score-msg err'; msgEl.textContent = 'Offline - score not sent.'; }
-    if (submitBtn) submitBtn.disabled = false;
+    msgEl.className = 'anr-score-msg err'; msgEl.textContent = 'Offline - score not sent.';
+    submitBtn.disabled = false;
   }
 }
 

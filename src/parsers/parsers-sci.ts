@@ -7,60 +7,18 @@
    `_previewNode` for a decoded preview. Return null to fall back to the generic
    identification card. Dependency-free: only the shared toolkit. */
 
-import { el, row, fmtBytes, preBlock, readSlice } from '../core/util.js';
+import { fmtBytes, preBlock, readSlice, readText } from '../core/util.js';
 import { Reader, ascii, findBytes, matchMagic, startsWithAscii, latin1, gunzip } from '../core/binutil.js';
 import { SCI_FRAME_MAX, NIFTI_READ_MAX, NIFTI_SLICE_MAX, PARSE_TEXT_MAX } from '../core/limits.js';
+import { canvasFromRGBA, tarStr } from './parser-util.js';
 import type { Row, ParseFn } from '../core/types.js';
 
-// ---------- small helpers ----------
-
-// Read up to maxBytes of a File as text (UTF-8, lossy).
-async function readText(file: File, maxBytes = 2_000_000) {
-  const slice = file.size > maxBytes ? file.slice(0, maxBytes) : file;
-  try { return await slice.text(); } catch (_) { return null; }
+// A fixed-width ASCII field, up to its first NUL.
+function nulStr(b: Uint8Array, off: number, len: number) {
+  return new Reader(b.subarray(off, off + len), true).cstr().trim();
 }
 
-// ---------- pixel preview helpers (dependency-free <canvas>) ----------
-const PREVIEW_MAX_EDGE = 768;   // cap longest edge of a decoded science preview
-
-// Build a <canvas> from an RGBA Uint8ClampedArray, scaling down (nearest) so the
-// longest edge is <= PREVIEW_MAX_EDGE. Returns a wrapped node (with caption) or null.
-function canvasFromRGBA(rgba: Uint8ClampedArray, w: number, h: number, caption?: string | null) {
-  if (!w || !h || w < 1 || h < 1) return null;
-  if (rgba.length < w * h * 4) return null;
-  let dw = w, dh = h;
-  const longest = Math.max(w, h);
-  if (longest > PREVIEW_MAX_EDGE) {
-    const s = PREVIEW_MAX_EDGE / longest;
-    dw = Math.max(1, Math.round(w * s));
-    dh = Math.max(1, Math.round(h * s));
-  }
-  try {
-    const img = new ImageData(new Uint8ClampedArray(rgba.buffer as ArrayBuffer, rgba.byteOffset, w * h * 4), w, h);
-    let c;
-    if (dw === w && dh === h) {
-      c = el('canvas');
-      c.width = w; c.height = h;
-      c.getContext('2d')!.putImageData(img, 0, 0);
-    } else {
-      const off = document.createElement('canvas');
-      off.width = w; off.height = h;
-      off.getContext('2d')!.putImageData(img, 0, 0);
-      c = el('canvas');
-      c.width = dw; c.height = dh;
-      c.getContext('2d')!.drawImage(off, 0, 0, dw, dh);
-    }
-    c.style.maxWidth = '100%';
-    c.style.height = 'auto';
-    c.style.imageRendering = 'auto';
-    c.style.background = '#000';
-    const children: (HTMLElement | null)[] = [c];
-    if (caption) children.push(el('div', { style: 'font-size:11px;opacity:.6;margin-top:4px;' }, caption));
-    return el('div', { class: 'anr-img-preview', style: 'margin-top:12px;' }, children);
-  } catch (_) {
-    return null;
-  }
-}
+// ---------- pixel preview helpers ----------
 
 // Pack a grayscale Float64/typed array (length w*h) into RGBA using a window/level.
 // `lo`/`hi` map to 0/255; values are clamped. `invert` flips (MONOCHROME1).
@@ -190,14 +148,13 @@ async function parseDicom(file: File) {
   let little = true;
   let metaEnd = Infinity;    // switch after group 0002
   let pixelDataOffset = -1;  // file offset of (7FE0,0010) value
-  let pixelDataLen = 0;
   let datasetLittle = true;  // endianness of the dataset (post-meta)
 
   try {
     while (pos + 8 <= buf.length) {
       if (pos >= metaEnd) {
         // Determine dataset encoding from the transfer syntax we captured.
-        const ts = (found.TransferSyntaxUID || '').replace(/\0+$/, '').trim();
+        const ts = found.TransferSyntaxUID;
         if (ts === '1.2.840.10008.1.2') { explicit = false; little = true; }
         else if (ts === '1.2.840.10008.1.2.2') { explicit = true; little = false; }
         else { explicit = true; little = true; }
@@ -240,7 +197,10 @@ async function parseDicom(file: File) {
         pos = after;
         continue;
       }
-      if (len < 0 || pos + len > buf.length + 4) break;
+      // Pixel data (7FE0,0010): record where its value starts in the file and
+      // stop. Before the bounds check, as it usually runs past this 1 MB head.
+      if (group === 0x7fe0 && elem === 0x0010) { pixelDataOffset = pos; break; }
+      if (pos + len > buf.length + 4) break;
       const want = DICOM_TAGS[tag];
       if (want) {
         if (want === 'Rows' || want === 'Columns' || want === 'BitsAllocated' ||
@@ -251,15 +211,6 @@ async function parseDicom(file: File) {
           const raw = ascii(buf, pos, Math.min(len, 96)).trim();
           found[want] = raw;
         }
-      }
-      // Stop once we hit pixel data (7FE0,0010) - record where it lives and stop.
-      if (group === 0x7fe0 && elem === 0x0010) {
-        // `pos` is the byte offset of the pixel data value within the file
-        // (buf starts at file offset 0). len may be the full frame size, or
-        // 0xffffffff (handled above) for encapsulated/compressed data.
-        pixelDataOffset = pos;
-        pixelDataLen = len;
-        break;
       }
       pos += len;
       if (pos <= 0) break;
@@ -277,7 +228,7 @@ async function parseDicom(file: File) {
   if (found.SamplesPerPixel != null) out['Samples per pixel'] = found.SamplesPerPixel;
   if (found.PhotometricInterpretation) out['Photometric'] = found.PhotometricInterpretation;
   if (found.TransferSyntaxUID) {
-    const ts = found.TransferSyntaxUID.replace(/\0+$/, '').trim();
+    const ts = found.TransferSyntaxUID;
     out['Transfer syntax'] = (TRANSFER_SYNTAX[ts] || 'unknown') + ' (' + ts + ')';
   }
   // Patient fields: redacted, presence only.
@@ -289,7 +240,7 @@ async function parseDicom(file: File) {
   if (pii.length) out['⚠ Patient data present'] = pii.join(', ') + ' (redacted)';
 
   // ---- pixel preview (uncompressed transfer syntaxes only) ----
-  const tsClean = (found.TransferSyntaxUID || '').replace(/\0+$/, '').trim();
+  const tsClean = found.TransferSyntaxUID || '';
   const uncompressed = tsClean === '' || tsClean === '1.2.840.10008.1.2' ||
     tsClean === '1.2.840.10008.1.2.1' || tsClean === '1.2.840.10008.1.2.2';
   if (!uncompressed) {
@@ -298,7 +249,7 @@ async function parseDicom(file: File) {
     out['Pixel data'] = 'uncompressed';
     try {
       const node = await renderDicomPreview(file, found, {
-        offset: pixelDataOffset, len: pixelDataLen, little: datasetLittle,
+        offset: pixelDataOffset, little: datasetLittle,
       });
       if (node) out._previewNode = node;
     } catch (_) { /* fall back to metadata only */ }
@@ -307,7 +258,7 @@ async function parseDicom(file: File) {
 }
 
 // Decode the first frame of an uncompressed DICOM image to a <canvas>.
-async function renderDicomPreview(file: File, found: any, px: { offset: number; len: number; little: boolean }) {
+async function renderDicomPreview(file: File, found: any, px: { offset: number; little: boolean }) {
   const cols = found.Columns | 0, rows = found.Rows | 0;
   if (!cols || !rows || cols > 20000 || rows > 20000) return null;
   if (px.offset < 0 || px.offset > file.size) return null;
@@ -411,7 +362,7 @@ function parseFit(head: Uint8Array, file: File) {
     'Data records size': fmtBytes(dataSize),
   };
   if (headerCrc != null) out['Header CRC'] = '0x' + headerCrc.toString(16).padStart(4, '0');
-  out['Note'] = 'GPS track / HR / power decode is a future map render dep';
+  out['Note'] = 'The track, heart rate and power records are not read';
   return out;
 }
 
@@ -421,7 +372,6 @@ function parseFit(head: Uint8Array, file: File) {
 function fitsCards(buf: Uint8Array) {
   // Cards are 80-byte fixed records of "KEYWORD = value / comment".
   const cards: any = {};
-  const order = [];
   const limit = Math.min(buf.length, 2880 * 36);
   for (let off = 0; off + 80 <= limit; off += 80) {
     const card = ascii(buf, off, 80);
@@ -434,7 +384,7 @@ function fitsCards(buf: Uint8Array) {
       const q = rest.match(/^\s*'((?:[^']|'')*)'/);
       if (q) val = q[1].replace(/''/g, "'").trim();   // quoted string: '/' inside is not a comment
       else val = rest.split('/')[0].trim();
-      if (!(key in cards)) { cards[key] = val; order.push(key); }
+      if (!(key in cards)) cards[key] = val;
     }
   }
   return cards;
@@ -454,17 +404,16 @@ async function parseFits(head: Uint8Array, file: File) {
   if (!startsWithAscii(head, 'SIMPLE')) return null;
   // A header can run to many 2880-byte blocks; when END is not in the head we
   // were handed, read up to 36 blocks so the cards and the data offset are found.
-  if (file && fitsHeaderBytes(head) < 0 && file.size > head.length) head = await readSlice(file, 0, 2880 * 36);
+  if (fitsHeaderBytes(head) < 0 && file.size > head.length) head = await readSlice(file, 0, 2880 * 36);
   const c = fitsCards(head);
   if (!('SIMPLE' in c)) return null;
   const out: Row = { 'Format': 'FITS (Flexible Image Transport System)' };
   out['SIMPLE'] = c.SIMPLE;
   if (c.BITPIX) {
-    const bp = parseInt(c.BITPIX, 10);
     const map: Record<string, string> = { 8: 'uint8', 16: 'int16', 32: 'int32', 64: 'int64', '-32': 'float32', '-64': 'float64' };
     out['BITPIX'] = c.BITPIX + (map[c.BITPIX] ? ' (' + map[c.BITPIX] + ')' : '');
   }
-  const naxis = parseInt(c.NAXIS || '0', 10);
+  const naxis = Math.min(999, parseInt(c.NAXIS || '0', 10));   // FITS allows at most 999
   if (c.NAXIS) {
     const dims = [];
     for (let i = 1; i <= naxis; i++) if (c['NAXIS' + i]) dims.push(c['NAXIS' + i]);
@@ -484,8 +433,8 @@ async function parseFits(head: Uint8Array, file: File) {
   const bscale = c.BSCALE != null ? parseFloat(c.BSCALE) : 1;
   const FITS_BPV: Record<number, number> = { 8: 1, 16: 2, 32: 4, '-32': 4, 64: 8, '-64': 8 };
   const bpv = FITS_BPV[bitpix];
-  const hdrBytes = file ? fitsHeaderBytes(head) : -1;
-  if (file && bpv && naxis >= 2 && nx > 0 && ny > 0 && nx <= 16384 && ny <= 16384 && hdrBytes > 0) {
+  const hdrBytes = fitsHeaderBytes(head);
+  if (bpv && naxis >= 2 && nx > 0 && ny > 0 && nx <= 16384 && ny <= 16384 && hdrBytes > 0) {
     out['Pixel data'] = 'uncompressed primary image';
     try {
       const node = await renderFitsImage(file, {
@@ -516,11 +465,9 @@ async function renderFitsImage(file: File, h: any) {
       case 32:  return (o: number) => dv.getInt32(o, false);
       case 64:  return (o: number) => Number(dv.getBigInt64(o, false));
       case -32: return (o: number) => dv.getFloat32(o, false);
-      case -64: return (o: number) => dv.getFloat64(o, false);
-      default:  return null;
+      default:  return (o: number) => dv.getFloat64(o, false);   // -64
     }
   })();
-  if (!read) return null;
   for (let i = 0; i < px; i++) samples[i] = read(i * h.bpv) * h.bscale + h.bzero;
   const [lo, hi] = percentileBounds(samples, px);
   // FITS images are stored bottom-up (first row = bottom); flip vertically.
@@ -544,9 +491,12 @@ async function parseTcx(file: File) {
   const sport = (text.match(/<Activity[^>]*\bSport="([^"]+)"/i) || [])[1];
   const laps = (text.match(/<Lap\b/gi) || []).length;
   const trackpoints = (text.match(/<Trackpoint\b/gi) || []).length;
+  // Lap totals only: every trackpoint also carries a DistanceMeters, and that
+  // one is cumulative.
+  const lapText = text.replace(/<Track\b[\s\S]*?(?:<\/Track>|$)/gi, '');
   const sum = (re: RegExp) => {
     let total = 0, any = false;
-    for (const m of text.matchAll(re)) { const v = parseFloat(m[1]); if (!isNaN(v)) { total += v; any = true; } }
+    for (const m of lapText.matchAll(re)) { const v = parseFloat(m[1]); if (!isNaN(v)) { total += v; any = true; } }
     return any ? total : null;
   };
   const dist = sum(/<DistanceMeters>([\d.]+)<\/DistanceMeters>/gi);
@@ -571,7 +521,7 @@ async function parseTcx(file: File) {
   if (cals != null) out['Calories'] = cals.toLocaleString();
   if (hr) out['Heart rate'] = hr[0] + '–' + hr[1] + ' bpm';
   if (cad) out['Cadence'] = cad[0] + '–' + cad[1];
-  out['Note'] = 'GPS track plot is a future map render dep';
+  out['Note'] = 'The GPS track is not drawn';
   return out;
 }
 
@@ -592,9 +542,10 @@ function guessSeqType(seq: string) {
   return 'unknown';
 }
 
+const SEQ_SAMPLE = 4_000_000;   // bytes of a FASTA / FASTQ file that are counted
+
 async function parseFasta(file: File) {
-  const text = await readText(file, 4_000_000);
-  if (!text) return null;
+  const text = await readText(file, SEQ_SAMPLE);
   const trimmed = text.replace(/^\s+/, '');
   if (trimmed[0] !== '>' && trimmed[0] !== ';') return null;
   const lines = text.split(/\r?\n/);
@@ -619,19 +570,18 @@ async function parseFasta(file: File) {
   flush();
   if (!records) return null;
   const out: Row = {
-    'Format': 'FASTA sequence',
+    'Format': 'FASTA sequence' + (file.size > SEQ_SAMPLE ? ' (first 4 MB sampled)' : ''),
     'Records': records.toLocaleString(),
     'Total length': totalLen.toLocaleString() + ' residues',
-    'Mean length': records ? Math.round(totalLen / records).toLocaleString() : '-',
+    'Mean length': Math.round(totalLen / records).toLocaleString(),
   };
-  out['Sequence type'] = guessSeqType(curSeq || text.replace(/^>.*$/gm, ''));
+  out['Sequence type'] = guessSeqType(text.replace(/^>.*$/gm, ''));
   if (atgc > 0) out['GC content'] = (100 * gc / atgc).toFixed(1) + '%';
   return out;
 }
 
 async function parseFastq(file: File) {
-  const text = await readText(file, 4_000_000);
-  if (!text) return null;
+  const text = await readText(file, SEQ_SAMPLE);
   if (text.replace(/^\s+/, '')[0] !== '@') return null;
   const lines = text.split(/\r?\n/);
   let records = 0, totalLen = 0, gc = 0, atgc = 0;
@@ -666,144 +616,13 @@ async function parseFastq(file: File) {
     else encoding = 'Phred+33';
   }
   const out: Row = {
-    'Format': 'FASTQ sequencing reads',
+    'Format': 'FASTQ sequencing reads' + (file.size > SEQ_SAMPLE ? ' (first 4 MB sampled)' : ''),
     'Reads': records.toLocaleString(),
     'Total bases': totalLen.toLocaleString(),
     'Read length': (minLen === maxLen ? String(minLen) : minLen + '–' + maxLen) + ' bp',
   };
   if (atgc > 0) out['GC content'] = (100 * gc / atgc).toFixed(1) + '%';
   out['Quality encoding'] = encoding + (qMax >= 0 ? ' (ASCII ' + qMin + '–' + qMax + ')' : '');
-  return out;
-}
-
-// ============================================================================
-// Chemistry: MOL / SDF / MOL2
-// ============================================================================
-async function parseMol(file: File, ext: string) {
-  const text = await readText(file, 4_000_000);
-  if (!text) return null;
-  if (ext === 'mol2') return parseMol2(text);
-  // MDL Molfile: line1=name, line2=program, line3=comment, line4=counts.
-  const lines = text.split(/\r?\n/);
-  if (lines.length < 4) return null;
-  const counts = lines[3];
-  // V2000 counts line: aaabbb...; V3000 uses "V30 COUNTS".
-  const v2 = counts.match(/^\s*(\d+)\s*(\d+).*(V2000|V3000)?\s*$/);
-  const out: Row = { 'Format': ext === 'sdf' ? 'SDF chemical structure (MDL)' : 'MOL chemical structure (MDL)' };
-  const name = lines[0].trim();
-  if (name) out['Molecule name'] = name.slice(0, 80);
-  const prog = lines[1].trim();
-  if (prog) out['Program/header'] = prog.slice(0, 80);
-  if (/V3000/.test(counts)) {
-    const cm = text.match(/M\s+V30\s+COUNTS\s+(\d+)\s+(\d+)/);
-    if (cm) { out['Atoms'] = parseInt(cm[1], 10); out['Bonds'] = parseInt(cm[2], 10); }
-    out['CTAB version'] = 'V3000';
-  } else if (v2) {
-    out['Atoms'] = parseInt(v2[1], 10);
-    out['Bonds'] = parseInt(v2[2], 10);
-    out['CTAB version'] = 'V2000';
-  }
-  if (ext === 'sdf') {
-    const mols = (text.match(/^\$\$\$\$\s*$/gm) || []).length;
-    out['Molecules (SDF)'] = mols || 1;
-    const tags = Array.from(text.matchAll(/^>\s*<([^>]+)>/gm)).map((m) => m[1]);
-    if (tags.length) {
-      const uniq = Array.from(new Set(tags));
-      out['Property tags'] = uniq.length;
-      out._sections = [{ title: 'Property tags', node: preBlock(uniq.slice(0, 100).join('\n')) }];
-    }
-  }
-  return out;
-}
-
-function parseMol2(text: string) {
-  const out: Row = { 'Format': 'MOL2 chemical structure (Tripos)' };
-  const nameM = text.match(/@<TRIPOS>MOLECULE\s*\r?\n([^\r\n]*)/);
-  if (nameM && nameM[1].trim()) out['Molecule name'] = nameM[1].trim().slice(0, 80);
-  // The line after the name holds: num_atoms num_bonds ...
-  const block = text.match(/@<TRIPOS>MOLECULE\s*\r?\n[^\r\n]*\r?\n\s*(\d+)\s+(\d+)/);
-  if (block) { out['Atoms'] = parseInt(block[1], 10); out['Bonds'] = parseInt(block[2], 10); }
-  const mols = (text.match(/@<TRIPOS>MOLECULE/g) || []).length;
-  out['Molecules'] = mols || 1;
-  return out;
-}
-
-// ============================================================================
-// Chemistry: CIF / mmCIF
-// ============================================================================
-async function parseCif(file: File) {
-  const text = await readText(file, 4_000_000);
-  if (!text || !/^\s*data_/m.test(text)) return null;
-  const out: Row = { 'Format': 'Crystallographic Information File (CIF)' };
-  const dataBlock = (text.match(/^\s*data_(\S+)/m) || [])[1];
-  if (dataBlock) out['Data block'] = dataBlock;
-  const grab = (key: string) => {
-    const m = text.match(new RegExp('^\\s*' + key.replace(/[.[\]]/g, '\\$&') + "\\s+(?:'([^']*)'|\"([^\"]*)\"|(\\S+))", 'm'));
-    return m ? (m[1] || m[2] || m[3]) : null;
-  };
-  const formula = grab('_chemical_formula_sum') || grab('_chemical_formula_structural');
-  if (formula) out['Chemical formula'] = formula;
-  const a = grab('_cell_length_a'), b = grab('_cell_length_b'), c = grab('_cell_length_c');
-  if (a || b || c) out['Cell lengths'] = [a, b, c].filter(Boolean).join(', ') + ' Å';
-  const sg = grab('_space_group_name_H-M_alt') || grab('_symmetry_space_group_name_H-M') || grab('_space_group_IT_number');
-  if (sg) out['Space group'] = sg;
-  // atom_site count: data rows under the _atom_site loop.
-  let atoms = 0;
-  const aIdx = text.indexOf('_atom_site');
-  if (aIdx >= 0) {
-    // Count data lines after the atom_site loop header that start with a label.
-    const after = text.slice(aIdx).split(/\r?\n/);
-    let inData = false;
-    for (const l of after) {
-      const t = l.trim();
-      if (/^_atom_site/.test(t)) { continue; }
-      if (/^loop_|^data_|^_/.test(t)) { if (inData) break; continue; }
-      if (!t || t.startsWith('#')) { if (inData) break; continue; }
-      inData = true; atoms++;
-    }
-  }
-  if (atoms) out['Atom sites'] = atoms.toLocaleString();
-  return out;
-}
-
-// ============================================================================
-// Chemistry: XYZ (sniff + null fallback for the ambiguous .xyz extension)
-// ============================================================================
-async function parseXyz(file: File) {
-  const text = await readText(file, 1_000_000);
-  if (!text) return null;
-  const lines = text.split(/\r?\n/);
-  if (lines.length < 3) return null;
-  const n = parseInt(lines[0].trim(), 10);
-  // Molecular XYZ: first line is the atom count, second is a comment, then N
-  // lines of "Element x y z". Anything else (LiDAR XYZ, point clouds) -> null.
-  if (!Number.isInteger(n) || n <= 0 || n > 1_000_000) return null;
-  const atomLine = /^\s*([A-Za-z]{1,3})\s+[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?\s+[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?\s+[-+]?\d*\.?\d+/;
-  // Validate the first few coordinate lines look molecular.
-  let checked = 0, ok = 0;
-  for (let i = 2; i < lines.length && checked < Math.min(n, 8); i++) {
-    if (!lines[i].trim()) continue;
-    checked++;
-    if (atomLine.test(lines[i])) ok++;
-  }
-  if (checked === 0 || ok < checked) return null; // not molecular form
-  // Tally element composition.
-  const comp: any = {};
-  let total = 0;
-  for (let i = 2; i < lines.length && total < n; i++) {
-    const m = lines[i].match(/^\s*([A-Za-z]{1,3})\s/);
-    if (!m) continue;
-    const el2 = m[1][0].toUpperCase() + m[1].slice(1).toLowerCase();
-    comp[el2] = (comp[el2] || 0) + 1; total++;
-  }
-  const formula = Object.keys(comp).sort().map((k) => k + (comp[k] > 1 ? comp[k] : '')).join('');
-  const out = {
-    'Format': 'XYZ molecular coordinates',
-    'Atoms': n,
-    'Comment': (lines[1] || '').trim().slice(0, 120) || '-',
-    'Formula': formula || '-',
-    'Elements': Object.keys(comp).length,
-  };
   return out;
 }
 
@@ -871,13 +690,13 @@ async function parseSpice(file: File) {
   const text = await readText(file, 2_000_000);
   if (!text) return null;
   const lines = text.split(/\r?\n/);
-  if (!lines.length) return null;
-  // First non-blank line is conventionally the title.
-  const title = (lines.find((l) => l.trim()) || '').trim();
+  // First non-blank line is the title, never a component.
+  const titleAt = lines.findIndex((l) => l.trim());
+  const title = (lines[titleAt] || '').trim();
   const compTypes: Record<string, string> = { R: 'Resistors', C: 'Capacitors', L: 'Inductors', D: 'Diodes', Q: 'BJTs', M: 'MOSFETs', V: 'Voltage sources', I: 'Current sources', X: 'Subckt instances', E: 'VCVS', G: 'VCCS', J: 'JFETs', K: 'Coupled inductors' };
   const counts: any = {};
   let any = false;
-  for (const l of lines) {
+  for (const l of lines.slice(titleAt + 1)) {
     const c = l.trim()[0];
     if (!c) continue;
     const u = c.toUpperCase();
@@ -903,7 +722,7 @@ async function parseSpice(file: File) {
 // ============================================================================
 // Biosignals: EDF / BDF (ASCII header)
 // ============================================================================
-async function parseEdf(file: File, ext: string) {
+async function parseEdf(file: File) {
   const buf = await readSlice(file, 0, 256);
   if (buf.length < 256) return null;
   // EDF version field: "0       "; BDF: byte0=0xFF then "BIOSEMI".
@@ -917,7 +736,6 @@ async function parseEdf(file: File, ext: string) {
   const recording = ascii(buf, 88, 80).trim();
   const startDate = ascii(buf, 168, 8).trim();
   const startTime = ascii(buf, 176, 8).trim();
-  const headerBytes = parseInt(ascii(buf, 184, 8).trim(), 10);
   const reserved = ascii(buf, 192, 44).trim();
   const numRecords = parseInt(ascii(buf, 236, 8).trim(), 10);
   const recDur = parseFloat(ascii(buf, 244, 8).trim());
@@ -938,7 +756,7 @@ async function parseEdf(file: File, ext: string) {
     }
     if (labels.length) out._sections = [{ title: 'Signal labels (' + labels.length + ')', node: preBlock(labels.join('\n')) }];
   }
-  out['Note'] = 'Channel waveform plot is a future render dep';
+  out['Note'] = 'The channel waveforms are not drawn';
   return out;
 }
 
@@ -964,7 +782,7 @@ async function parseJcamp(file: File) {
   if (inst) out['Instrument/origin'] = inst;
   const blocks = (text.match(/##TITLE\s*=/gi) || []).length;
   if (blocks > 1) out['Spectra (blocks)'] = blocks;
-  out['Note'] = 'Spectrum plot is a future render dep';
+  out['Note'] = 'The spectrum is not drawn';
   return out;
 }
 
@@ -974,13 +792,15 @@ async function parseJcamp(file: File) {
 async function parseSav(file: File) {
   const buf = await readSlice(file, 0, 200_000);
   if (ascii(buf, 0, 4) !== '$FL2' && ascii(buf, 0, 4) !== '$FL3') return null;
-  const r = new Reader(buf, true);
-  r.seek(4);
+  if (buf.length < 176) return null;
   const productName = ascii(buf, 4, 60).trim();
   // SPSS header layout (after 60-char product): layout_code(i32), nominal_case_size(i32),
   // compression(i32), weight_index(i32), ncases(i32), bias(f64), creation date(9), time(8), label(64)
-  r.seek(64);
-  const layoutCode = r.i32();
+  // The layout code is 2 or 3; read in the wrong byte order it is a huge number,
+  // which is how a file from a big-endian machine is told apart.
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const little = dv.getInt32(64, true) === 2 || dv.getInt32(64, true) === 3;
+  const r = new Reader(buf, little).seek(68);
   const caseSize = r.i32();        // nominal number of variables (incl. continuation)
   const compression = r.i32();
   r.i32();                          // weight index
@@ -1000,24 +820,19 @@ async function parseSav(file: File) {
   const names = [];
   // The 176-byte header ends after the 64-byte label (@109) and 3 padding bytes.
   let pos = 176;
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let guard = 0;
   while (pos + 4 <= buf.length && guard++ < 5000) {
-    const rt = dv.getInt32(pos, true);
-    if (rt === 2) {
-      // rec_type(4) type(4) has_var_label(4) n_missing(4) print(4) write(4) name(8)
-      if (pos + 32 > buf.length) break;
-      const varType = dv.getInt32(pos + 4, true);
-      const hasLabel = dv.getInt32(pos + 8, true);
-      let nMissing = dv.getInt32(pos + 12, true);
-      if (varType !== -1) names.push(ascii(buf, pos + 24, 8).trim()); // -1 = string continuation
-      pos += 32;
-      if (hasLabel === 1 && pos + 4 <= buf.length) { const ll = dv.getInt32(pos, true) >>> 0; pos += 4 + (Math.ceil(ll / 4) * 4); }
-      if (nMissing > 3 || nMissing < -3) nMissing = 0;
-      pos += Math.abs(nMissing) * 8;
-    } else if (rt === 3 || rt === 6 || rt === 7) {
-      break; // value labels / docs / extension - stop name harvest
-    } else { break; }
+    if (dv.getInt32(pos, little) !== 2) break; // value labels / docs / extension - stop name harvest
+    // rec_type(4) type(4) has_var_label(4) n_missing(4) print(4) write(4) name(8)
+    if (pos + 32 > buf.length) break;
+    const varType = dv.getInt32(pos + 4, little);
+    const hasLabel = dv.getInt32(pos + 8, little);
+    let nMissing = dv.getInt32(pos + 12, little);
+    if (varType !== -1) names.push(ascii(buf, pos + 24, 8).trim()); // -1 = string continuation
+    pos += 32;
+    if (hasLabel === 1 && pos + 4 <= buf.length) { const ll = dv.getUint32(pos, little); pos += 4 + (Math.ceil(ll / 4) * 4); }
+    if (nMissing > 3 || nMissing < -3) nMissing = 0;
+    pos += Math.abs(nMissing) * 8;
   }
   if (names.length) {
     out['Variable names found'] = names.length;
@@ -1050,10 +865,19 @@ async function parseDta(file: File) {
       const nobs = release && parseInt(release, 10) >= 118 ? Number(dv.getBigUint64(nIdx + 3, little)) : dv.getUint32(nIdx + 3, little);
       out['Observations'] = nobs.toLocaleString();
     }
-    const labelM = text.match(/<label>(?:[\s\S]{1,3})?([ -~]{2,80})<\/label>/);
-    if (labelM) out['Dataset label'] = labelM[1].trim();
-    const tsM = text.match(/<timestamp>(?:[\s\S]{1,2})?([ -~]{5,40})<\/timestamp>/);
-    if (tsM) out['Timestamp'] = tsM[1].trim();
+    // Length-prefixed text: the label's prefix is 1 byte in release 117 and 2
+    // from 118 on, the timestamp's always 1. `text` is latin1, so its indices are
+    // byte offsets.
+    const prefixed = (tag: string, wide: boolean) => {
+      const p = text.indexOf(tag) + tag.length;
+      if (p < tag.length || p + 2 > buf.length) return '';
+      const n = wide ? new DataView(buf.buffer, buf.byteOffset).getUint16(p, little) : buf[p];
+      return wide ? tarStr(buf, p + 2, n) : nulStr(buf, p + 1, n);   // UTF-8 from release 118 on
+    };
+    const label = prefixed('<label>', parseInt(release || '0', 10) >= 118);
+    if (label) out['Dataset label'] = label;
+    const stamp = prefixed('<timestamp>', false);
+    if (stamp) out['Timestamp'] = stamp;
     return out;
   }
   // Old format: first byte = release code (113,114,115), byteorder, filetype.
@@ -1072,7 +896,7 @@ async function parseDta(file: File) {
     'Variables': nvar,
     'Observations': nobs.toLocaleString(),
   };
-  const label = ascii(buf, 10, release === 0x69 ? 32 : 81).replace(/\0.*$/, '').trim();
+  const label = nulStr(buf, 10, release === 0x69 ? 32 : 81);
   if (label) out['Dataset label'] = label;
   return out;
 }
@@ -1087,19 +911,18 @@ async function parseSas(file: File) {
   // alignment + endianness flags
   const a1 = buf[32] === 0x33 ? 4 : 0;   // u64 alignment
   const a2 = buf[35] === 0x33 ? 4 : 0;
-  const little = buf[37] === 0x01;
   const out: Row = { 'Format': 'SAS dataset (.sas7bdat)' };
   // Dataset name at offset 92 (64 bytes), file type at 156 (8 bytes).
-  const dsName = ascii(buf, 92, 64).replace(/\0.*$/, '').trim();
+  const dsName = nulStr(buf, 92, 64);
   if (dsName) out['Dataset name'] = dsName;
-  const fileType = ascii(buf, 156, 8).replace(/\0.*$/, '').trim();
+  const fileType = nulStr(buf, 156, 8);
   if (fileType) out['File type'] = fileType;
   // SAS release and host follow the page count, shifted by BOTH alignment pads.
-  const release = ascii(buf, 216 + a1 + a2, 8).replace(/\0.*$/, '').trim();
+  const release = nulStr(buf, 216 + a1 + a2, 8);
   if (release) out['SAS release'] = release;
-  const host = ascii(buf, 224 + a1 + a2, 16).replace(/\0.*$/, '').trim();
+  const host = nulStr(buf, 224 + a1 + a2, 16);
   if (host) out['Host/OS'] = host;
-  out['Note'] = 'Column/row counts need full page-table parse (future)';
+  out['Note'] = 'Row and column counts are not read';
   return out;
 }
 
@@ -1108,7 +931,6 @@ async function parseSas(file: File) {
 // ============================================================================
 async function parseVtk(file: File, ext: string) {
   const text = await readText(file, 1_000_000);
-  if (!text) return null;
   if (ext === 'vtk') {
     if (!/^#\s*vtk DataFile Version/i.test(text)) return null;
     const lines = text.split(/\r?\n/);
@@ -1138,6 +960,7 @@ async function parseVtk(file: File, ext: string) {
   if (nc) out['Cells'] = nc.toLocaleString();
   const compress = text.match(/compressor="([^"]+)"/i);
   if (compress) out['Compressor'] = compress[1];
+  if (file.size > 1_000_000) out['Note'] = 'counts from first 1 MB';
   return out;
 }
 
@@ -1166,11 +989,9 @@ async function parseNifti(file: File) {
     if (dvLE.getInt32(0, false) === 348) little = false;
     else return null;
   }
+  // NIfTI-1 magic is "ni1\0" or "n+1\0".
   const magic = ascii(buf, 344, 4);
-  if (!/^n[i+]1/.test(magic) && magic !== 'ni1' && magic !== 'n+1') {
-    // NIfTI-1 magic is "ni1\0" or "n+1\0".
-    if (!(magic[0] === 'n' && (magic[1] === 'i' || magic[1] === '+'))) return null;
-  }
+  if (!(magic[0] === 'n' && (magic[1] === 'i' || magic[1] === '+'))) return null;
   const r = new Reader(buf, little);
   const dim = [];
   r.seek(40);
@@ -1189,7 +1010,7 @@ async function parseNifti(file: File) {
   const shape = dim.slice(0, Math.max(0, Math.min(ndim, 7)));
   const out: Row = {
     'Format': 'NIfTI neuroimaging (' + (magic[1] === '+' ? 'single-file' : 'paired') + ')',
-    'Magic': magic.replace(/\0+$/, ''),
+    'Magic': magic,
     'Dimensions': ndim + 'D (' + shape.join(' × ') + ')',
     'Datatype': (NIFTI_DTYPES[datatype] || 'code ' + datatype) + ' / ' + bitpix + ' bpp',
     'Voxel size': pixdim.slice(1, 1 + Math.min(ndim, 3)).map((v) => +v.toFixed(4)).join(' × '),
@@ -1216,8 +1037,8 @@ async function parseNifti(file: File) {
 
 // Datatypes we can render: bytes-per-voxel + reader.
 const NIFTI_RENDER_DTYPES: Record<string, { bpv: number; read: (dv: DataView, o: number, le: boolean) => number }> = {
-  2:   { bpv: 1, read: (dv, o, le) => dv.getUint8(o) },         // uint8
-  256: { bpv: 1, read: (dv, o, le) => dv.getInt8(o) },          // int8
+  2:   { bpv: 1, read: (dv, o) => dv.getUint8(o) },             // uint8
+  256: { bpv: 1, read: (dv, o) => dv.getInt8(o) },              // int8
   4:   { bpv: 2, read: (dv, o, le) => dv.getInt16(o, le) },     // int16
   512: { bpv: 2, read: (dv, o, le) => dv.getUint16(o, le) },    // uint16
   8:   { bpv: 4, read: (dv, o, le) => dv.getInt32(o, le) },     // int32
@@ -1264,8 +1085,6 @@ async function renderNiftiSlice(file: File, h: any) {
 // ============================================================================
 // Identification-only (rare AND hard) - {Format, Note}
 // ============================================================================
-function idOnly(format: string, note: string) { return () => ({ 'Format': format, 'Note': note }); }
-
 async function parseSegy(file: File) {
   // EBCDIC 3200-byte textual header + 400-byte binary header. Just identify.
   const buf = await readSlice(file, 3200, 60);
@@ -1280,21 +1099,22 @@ async function parseSegy(file: File) {
     const fmts: Record<number, string> = { 1: 'IBM float', 2: 'int32', 3: 'int16', 5: 'IEEE float', 8: 'int8' };
     if (fmtCode && fmts[fmtCode]) out['Data format'] = fmts[fmtCode];
   }
-  out['Note'] = 'EBCDIC header + trace decode not implemented (seismic render dep)';
+  out['Note'] = 'The text header and the traces are not shown';
   return out;
 }
 
 async function parseSamVcf(file: File, ext: string) {
+  // BAM = gzip(BGZF) then "BAM\1"; BCF = "BCF\2". Just identify.
   if (ext === 'bam' || ext === 'bcf') {
-    const buf = await readSlice(file, 0, 8);
-    // BAM = gzip(BGZF) then "BAM\1"; BCF = "BCF\2". Just identify.
-    return { 'Format': ext === 'bam' ? 'BAM genomics alignment' : 'BCF genomics variants', 'Note': 'BGZF-compressed; record decode not implemented (genomics dep)' };
+    return { 'Format': ext === 'bam' ? 'BAM genomics alignment' : 'BCF genomics variants', 'Note': 'BGZF-compressed; the records are not read' };
   }
   const text = await readText(file, 500_000);
-  if (!text) return null;
+  // Only a header longer than the cap makes the counts partial.
+  const partial = (last: number) => file.size > 500_000 && last < 0 ? ' (counts from the first 500 KB)' : '';
   if (ext === 'vcf') {
     if (!/^##fileformat=VCF/m.test(text)) return null;
-    const out: Row = { 'Format': 'VCF genomics variants' };
+    // The catalogue names .vcf a vCard; the email chunk hands these files here.
+    const out: Row = { _app: 'Genomics VCF', 'Format': 'VCF genomics variants' };
     const ver = (text.match(/^##fileformat=(VCFv[\d.]+)/m) || [])[1];
     if (ver) out['Version'] = ver;
     out['Contigs'] = (text.match(/^##contig=/gm) || []).length;
@@ -1303,7 +1123,7 @@ async function parseSamVcf(file: File, ext: string) {
     const headerLine = (text.match(/^#CHROM.*$/m) || [''])[0];
     const cols = headerLine.split('\t');
     if (cols.length > 9) out['Samples'] = cols.length - 9;
-    out['Note'] = 'Variant records not fully parsed (genomics dep)';
+    out['Note'] = 'Header only, the variant records are not read' + partial(text.search(/^#CHROM/m));
     return out;
   }
   // SAM is TSV text with @HD/@SQ header lines.
@@ -1312,7 +1132,7 @@ async function parseSamVcf(file: File, ext: string) {
   out['Reference sequences'] = (text.match(/^@SQ\t/gm) || []).length;
   out['Read groups'] = (text.match(/^@RG\t/gm) || []).length;
   out['Programs'] = (text.match(/^@PG\t/gm) || []).length;
-  out['Note'] = 'Alignment records not fully parsed (genomics dep)';
+  out['Note'] = 'Header only, the alignment records are not read' + partial(text.search(/^[^@\s]/m));
   return out;
 }
 
@@ -1328,7 +1148,7 @@ async function parseHea(file: File) {
   out['Signals'] = parseInt(m[2], 10);
   if (m[3]) out['Sampling frequency'] = m[3] + ' Hz';
   if (m[4]) out['Samples per signal'] = parseInt(m[4], 10).toLocaleString();
-  out['Note'] = 'Waveform plot needs companion .dat (biosignal dep)';
+  out['Note'] = 'The waveform is in the companion .dat file';
   return out;
 }
 
@@ -1365,8 +1185,8 @@ async function parseRds(file: File, ext: string) {
   if (compression !== 'none') out['Compression'] = compression;
   let fmt = null, off = 0;
   if (buf) {
-    const head = ascii(buf, 0, 5);
-    if (/^RDX[23]\n/.test(head)) { out['Workspace header'] = head.slice(0, 4); off = head.indexOf('\n') + 1; }
+    const head = ascii(buf, 0, 4);
+    if (/^RDX[23]$/.test(head) && buf[4] === 0x0a) { out['Workspace header'] = head; off = 5; }
     const c = buf[off];
     if (c === 0x58) fmt = 'XDR binary';            // 'X'
     else if (c === 0x41) fmt = 'ASCII';            // 'A'
@@ -1392,7 +1212,7 @@ async function parseRds(file: File, ext: string) {
       }
     }
   }
-  out['Note'] = 'Object graph decode is a future R dep';
+  out['Note'] = 'The stored objects are not listed';
   return out;
 }
 
@@ -1400,7 +1220,7 @@ async function parseRds(file: File, ext: string) {
 // ABIF / AB1 sequencing trace (Applied Biosystems)
 // ============================================================================
 async function parseAb1(file: File) {
-  const buf = await readSlice(file, 0, Math.min(file.size, 131072));
+  const buf = await readSlice(file, 0, 128);
   if (buf.length < 128 || ascii(buf, 0, 4) !== 'ABIF') return null;
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const version = dv.getUint16(4, false);  // big-endian throughout
@@ -1411,41 +1231,39 @@ async function parseAb1(file: File) {
   const out: Row = { 'Format': 'ABIF sequencing trace (AB1)' };
   out['Version'] = (version / 100).toFixed(2);
   out['Directory entries'] = dirEntries;
-  // ABIF string values: pString = len byte + chars; cString = NUL-terminated.
-  const readVal = (off: number, type: number, size: number) => {
-    if (off < 0 || off + size > buf.length) return null;
-    if (type === 18) return ascii(buf, off + 1, Math.max(0, size - 1)).replace(/\0+$/, ''); // pString
-    if (type === 19) return ascii(buf, off, size).replace(/\0+$/, '');                       // cString
-    if (type === 2) return ascii(buf, off, size).replace(/\0+$/, '');                        // char array
+  // The element types the wanted tags use. pString = length byte + chars.
+  const readVal = (v: Uint8Array, type: number) => {
+    if (type === 18) return ascii(v, 1, v.length - 1);
+    if (type === 19 || type === 2) return ascii(v, 0, v.length);   // cString, char array
+    const p2 = (n: number) => String(n).padStart(2, '0');
+    if (type === 10 && v.length >= 4) return ((v[0] << 8) | v[1]) + '-' + p2(v[2]) + '-' + p2(v[3]);   // year, month, day
+    if (type === 11 && v.length >= 3) return [v[0], v[1], v[2]].map(p2).join(':');   // hour, minute, second, hundredths
     return null;
   };
-  const want: Record<string, string | null> = {
+  const want: Record<string, string> = {
     SMPL1: 'Sample name', MCHN1: 'Machine', MODL1: 'Instrument model',
-    DySN1: 'Dye set', RUND1: 'Run date', RUNT1: 'Run time', PBAS2: null,
+    DySN1: 'Dye set', RUND1: 'Run date', RUNT1: 'Run time',
   };
   let basesLen = null;
   if (dirEntries > 0 && dirEntries < 5000 && dirOffset > 0) {
-    for (let i = 0; i < dirEntries; i++) {
-      const e = dirOffset + i * 28;
-      if (e + 28 > buf.length) break;
-      const name = ascii(buf, e, 4);
-      const num = dv.getInt32(e + 4, false);
-      const etype = dv.getUint16(e + 8, false);
-      const esize = dv.getUint16(e + 10, false);
-      const nelem = dv.getInt32(e + 12, false);
-      const dsize = dv.getInt32(e + 16, false);
+    // The directory is usually at the end of the file, so read it by its offset.
+    const dir = await readSlice(file, dirOffset, dirEntries * 28);
+    const dd = new DataView(dir.buffer, dir.byteOffset, dir.byteLength);
+    for (let e = 0; e + 28 <= dir.length; e += 28) {
+      const key = ascii(dir, e, 4) + dd.getInt32(e + 4, false);
+      if (key === 'PBAS2') { basesLen = dd.getInt32(e + 12, false); continue; }
+      if (!Object.hasOwn(want, key)) continue;
+      const dsize = dd.getInt32(e + 16, false);
+      if (dsize <= 0) continue;
       // For data <= 4 bytes the value is inline at offset 20; else it's a pointer.
-      const doff = dsize <= 4 ? e + 20 : dv.getInt32(e + 20, false);
-      const key = name + num;
-      if (key === 'PBAS2') { basesLen = nelem; continue; }
-      if (key in want && want[key]) {
-        const v = readVal(doff, etype, dsize);
-        if (v && v.trim()) out[want[key]] = v.trim().slice(0, 80);
-      }
+      const bytes = dsize <= 4 ? dir.subarray(e + 20, e + 20 + dsize)
+        : await readSlice(file, dd.getInt32(e + 20, false), Math.min(dsize, 256));
+      const v = (readVal(bytes, dd.getUint16(e + 8, false)) || '').trim();
+      if (v) out[want[key]] = v.slice(0, 80);
     }
   }
   if (basesLen != null) out['Base-called length'] = basesLen.toLocaleString() + ' bp';
-  out['Note'] = '4-colour chromatogram render is a future trace dep';
+  out['Note'] = 'The chromatogram is not drawn';
   return out;
 }
 
@@ -1531,7 +1349,9 @@ async function parseXsf(file: File) {
     const at = text.match(/^\s*ATOMS\b[\s\S]*?(?=^\s*[A-Z_]{4,}|$(?![\s\S]))/m);
     if (at) out['Atom lines'] = (at[0].match(/^\s*\d+\s+[-\d.]/gm) || []).length;
   }
-  const grids = (text.match(/BEGIN_DATAGRID_3D|BEGIN_BLOCK_DATAGRID_3D/g) || []).length;
+  // One block can hold several grids. Each opens with BEGIN_DATAGRID_3D or, from
+  // some writers, a bare DATAGRID_3D_<name>; the block line is not a grid.
+  const grids = (text.match(/^\s*(?:BEGIN_)?DATAGRID_3D/gm) || []).length;
   if (grids) out['3D datagrids'] = grids;
   return out;
 }
@@ -1556,7 +1376,7 @@ async function parseCdx(file: File, ext: string) {
   if (ascii(buf, 0, 8) !== 'VjCD0100') return null;
   const out: Row = { 'Format': 'ChemDraw binary (CDX)' };
   out['Signature'] = 'VjCD0100';
-  out['Note'] = 'Object-tree decode is a future ChemDraw dep';
+  out['Note'] = 'The structure itself is not read';
   return out;
 }
 
@@ -1572,12 +1392,10 @@ async function parseAbf(file: File) {
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const out: Row = { 'Format': 'Axon Binary File (pCLAMP)' };
   if (sig === 'ABF2') {
-    // ABF2: 'ABF2', then version as 4 bytes (mantissa/build) at offset 4.
+    // ABF2: 'ABF2', then the version as four bytes: build, bugfix, minor, major.
     out['Format version'] = 'ABF2';
-    const vMinor = dv.getUint16(4, true);
-    const vMajor = dv.getUint16(6, true);
-    if (vMajor) out['File version'] = vMajor + '.' + vMinor;
-    out['Note'] = 'Section table / sweep decode is a future electrophysiology dep';
+    if (buf[7]) out['File version'] = buf[7] + '.' + buf[6];
+    out['Note'] = 'The section table and sweeps are not read';
     return out;
   }
   // ABF1: 'ABF ' then f32 version at offset 4. Many fields are i16/i32/f32.
@@ -1587,7 +1405,7 @@ async function parseAbf(file: File) {
   if (ABF_OP_MODES[opMode]) out['Acquisition mode'] = ABF_OP_MODES[opMode];
   const adcChannels = dv.getInt16(120, true);
   if (adcChannels > 0 && adcChannels < 64) out['ADC channels'] = adcChannels;
-  out['Note'] = 'Sweep waveform render is a future electrophysiology dep';
+  out['Note'] = 'The sweeps are not drawn';
   return out;
 }
 
@@ -1617,7 +1435,7 @@ async function parseTdms(file: File) {
   if (flags.length) out['Segment contains'] = flags.join(', ');
   const nextSeg = Number(dv.getBigUint64(12, le));
   if (Number.isFinite(nextSeg) && nextSeg > 0) out['First segment'] = fmtBytes(nextSeg + 28);
-  out['Note'] = 'Group/channel + property decode is a future TDMS dep';
+  out['Note'] = 'Groups, channels and properties are not read';
   return out;
 }
 
@@ -1671,11 +1489,11 @@ async function parseEeg(file: File, ext: string) {
     if (!/^Version 3\.\d/.test(head)) return null;
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     const out: Row = { 'Format': 'Neuroscan continuous EEG (.cnt)' };
-    out['Header tag'] = head.replace(/\0+$/, '').trim();
+    out['Header tag'] = head.trim();
     // Channel count is a u16 at offset 370 in the Neuroscan SETUP structure.
     const nchan = dv.getUint16(370, true);
     if (nchan > 0 && nchan < 1024) out['Channels'] = nchan;
-    out['Note'] = 'Continuous-data decode is a future Neuroscan dep';
+    out['Note'] = 'The EEG traces are not drawn';
     return out;
   }
   // Bare .eeg: BrainVision binary data file (paired with .vhdr) - no own header.
@@ -1702,10 +1520,10 @@ async function parseEeglabSet(file: File) {
   const out: Row = { 'Format': 'EEGLAB dataset (.set)' };
   out['Container'] = isHdf5 ? 'HDF5 (MAT v7.3)' : 'MAT-file v5';
   if (isMat5) {
-    const desc = ascii(buf, 0, 116).replace(/\0+$/, '').trim();
+    const desc = ascii(buf, 0, 116).trim();
     if (desc) out['Header'] = desc.slice(0, 100);
   }
-  out['Note'] = 'EEG struct (channels/srate/events) needs a MAT-file dep';
+  out['Note'] = 'Channels, sampling rate and events are not read from the EEG structure';
   return out;
 }
 
@@ -1797,13 +1615,13 @@ async function parseWfm(file: File) {
   // start with ':WFM#003' or 0x0F0F (endian) marker. Keep it identify-only.
   const head = ascii(buf, 0, 8);
   const out: Row = { 'Format': 'Oscilloscope waveform (.wfm)' };
-  if (/^:WFM/.test(head) || head.startsWith(':WFM#')) {
-    out['Signature'] = head.replace(/[^\x20-\x7e]/g, '').slice(0, 8);
+  if (head.startsWith(':WFM')) {
+    out['Signature'] = head;
     out['Vendor'] = 'Tektronix';
   } else {
     out['Vendor'] = 'unknown (vendor-specific binary)';
   }
-  out['Note'] = 'Sample decode varies by scope vendor (future waveform dep)';
+  out['Note'] = 'The samples are not decoded, their layout differs by scope vendor';
   return out;
 }
 
@@ -1826,13 +1644,6 @@ export const PARSERS: Record<string, ParseFn> = {
   faa: (c) => parseFasta(c.file),
   fastq: (c) => parseFastq(c.file),
   fq: (c) => parseFastq(c.file),
-  // Chemistry
-  mol: (c) => parseMol(c.file, c.ext),
-  sdf: (c) => parseMol(c.file, c.ext),
-  mol2: (c) => parseMol(c.file, c.ext),
-  cif: (c) => parseCif(c.file),
-  mmcif: (c) => parseCif(c.file),
-  xyz: (c) => parseXyz(c.file),
   // EDA / PCB
   gbr: (c) => parseGerber(c.file),
   gbl: (c) => parseGerber(c.file),
@@ -1845,8 +1656,8 @@ export const PARSERS: Record<string, ParseFn> = {
   spi: (c) => parseSpice(c.file),
   spice: (c) => parseSpice(c.file),
   // Biosignals
-  edf: (c) => parseEdf(c.file, c.ext),
-  bdf: (c) => parseEdf(c.file, c.ext),
+  edf: (c) => parseEdf(c.file),
+  bdf: (c) => parseEdf(c.file),
   // Spectroscopy
   jdx: (c) => parseJcamp(c.file),
   dx: (c) => parseJcamp(c.file),

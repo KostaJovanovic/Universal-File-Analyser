@@ -158,6 +158,9 @@ js/
       sonify.js is the inverse of spectrogram.js (image → sound, oscillator-bank
       or Griffin-Lim) - not a top-level type but lazy-imported by photo.js's
       "Sonify" button, so it lives in renderers/ and ships in sw.js SHELL.
+      media-ui.js holds the small helpers photo, video and audio share: IS_IOS,
+      gcd, aspectRatio, advPanel (one part of an Advanced card), progressBlock
+      (ASCII bar + caption).
       embedded-images.js is the shared grid for "this file contains pictures",
       and it is no longer only an image-format thing: dwg.js (AutoCAD saved
       preview), model3d.js (3MF package thumbnails, slicer plate renders,

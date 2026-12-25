@@ -80,9 +80,11 @@ function formatFor(ext) {
 }
 // SDF records are separated by a line of "$$$$", and each carries its own tagged
 // data fields (`> <NAME>` then the value) after the connection table. That is
-// where a downloaded compound keeps its identifiers, so it is worth reading.
+// where a downloaded compound keeps its identifiers, so it is worth reading. The
+// format goes by line number and the first line, the title, is often blank, so
+// nothing is trimmed off the start.
 function splitSdf(text) {
-    return text.split(/^\$\$\$\$\s*$/m).map((r) => r.trim()).filter(Boolean);
+    return text.split(/^\$\$\$\$[ \t]*(?:\r?\n|$)/m).map((r) => r.trimEnd()).filter(Boolean);
 }
 function sdfFields(record) {
     const out = [];
@@ -210,7 +212,7 @@ export async function renderMolecule(file, resultsEl) {
         const byElement = colour === 'element';
         const scheme = byElement ? {} : { colorscheme: colour === 'chain' ? 'chain' : 'ssJmol' };
         if (style === 'cartoon') {
-            viewer.setStyle({}, { cartoon: colour === 'element' ? { color: 'spectrum' } : { colorscheme: colour === 'chain' ? 'chain' : 'ssJmol' } });
+            viewer.setStyle({}, { cartoon: byElement ? { color: 'spectrum' } : scheme });
             // Ligands and ions are not part of any ribbon, so they would simply
             // vanish - draw them as sticks so a bound drug is still visible.
             viewer.setStyle({ hetflag: true }, { stick: { radius: 0.16 }, sphere: { scale: 0.22 } });
@@ -278,13 +280,13 @@ export async function renderMolecule(file, resultsEl) {
             return;
         }
         atoms = model.selectedAtoms({}) || [];
+        isMacro = atoms.some((a) => AMINO.has(String(a.resn || '').toUpperCase()) || NUCLEIC.has(String(a.resn || '').toUpperCase()));
         if (atoms.length > MOLECULE_ATOM_MAX) {
             // Past this the browser is drawing more geometry than it can turn round in
-            // a frame. The cartoon is far cheaper than per-atom spheres, so a very
-            // large structure gets it whether or not it is a protein.
-            style = 'cartoon';
+            // a frame. The cartoon is far cheaper than per-atom spheres; with no chain for
+            // a ribbon to follow, plain lines are the cheapest style there is.
+            style = isMacro ? 'cartoon' : 'line';
         }
-        isMacro = atoms.some((a) => AMINO.has(String(a.resn || '').toUpperCase()) || NUCLEIC.has(String(a.resn || '').toUpperCase()));
         if (!style)
             style = isMacro ? 'cartoon' : 'ball';
         applyStyle();
@@ -377,33 +379,27 @@ export async function renderMolecule(file, resultsEl) {
         }
     };
     // ---- controls ----
-    const styleBtn = (key, label) => {
-        const b = el('button', { class: 'anr-seg-btn', type: 'button' }, label);
-        b.dataset.style = key;
-        b.addEventListener('click', () => { style = key; applyStyle(); });
+    const segBtn = (kind, key, label) => {
+        const b = el('button', { class: 'anr-seg-btn', type: 'button', ['data-' + kind]: key }, label);
+        b.addEventListener('click', () => { if (kind === 'style')
+            style = key;
+        else
+            colour = key; applyStyle(); });
         controls.appendChild(b);
-        return b;
-    };
-    const colourBtn = (key, label) => {
-        const b = el('button', { class: 'anr-seg-btn', type: 'button' }, label);
-        b.dataset.colour = key;
-        b.addEventListener('click', () => { colour = key; applyStyle(); });
-        controls.appendChild(b);
-        return b;
     };
     loadRecord(0);
     controls.appendChild(el('span', { class: 'anr-daw-zoomlabel' }, 'Style'));
-    styleBtn('ball', 'Ball and stick');
-    styleBtn('stick', 'Sticks');
-    styleBtn('sphere', 'Spheres');
-    styleBtn('line', 'Wireframe');
+    segBtn('style', 'ball', 'Ball and stick');
+    segBtn('style', 'stick', 'Sticks');
+    segBtn('style', 'sphere', 'Spheres');
+    segBtn('style', 'line', 'Wireframe');
     if (isMacro)
-        styleBtn('cartoon', 'Cartoon');
+        segBtn('style', 'cartoon', 'Cartoon');
     controls.appendChild(el('span', { class: 'anr-daw-zoomlabel' }, 'Colour'));
-    colourBtn('element', 'Element');
+    segBtn('colour', 'element', 'Element');
     if (isMacro) {
-        colourBtn('chain', 'Chain');
-        colourBtn('ss', 'Structure');
+        segBtn('colour', 'chain', 'Chain');
+        segBtn('colour', 'ss', 'Structure');
     }
     const spinBtn = el('button', { class: 'anr-btn anr-btn-sm', type: 'button' }, 'Spin');
     spinBtn.addEventListener('click', () => {

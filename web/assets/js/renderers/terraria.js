@@ -154,7 +154,7 @@ function parseHeader(r) {
         return null;
     return {
         version, name, seed, width, height, gameMode,
-        sectionPointers, important, tilesOffset: sectionPointers[1],
+        important, tilesOffset: sectionPointers[1],
     };
 }
 // Terraria strings are .NET length-prefixed: a 7-bit encoded length, then UTF-8.

@@ -22,9 +22,8 @@ import {
   longAverageSpectrum, detectKey, loudnessR128, truePeakDb, signalHealth, detectDtmf
 } from './audio-forensics.js';
 
-// Channel-merged signal, byte-for-byte identical to getMono() in audio.js -
-// same accumulate-then-scale order, so the numbers below match the ones the
-// main thread computed for Peak/RMS/Total samples. Rebuilt here rather than
+// Channel-merged signal, the same mix getMonoCoop() in audio.js makes on the main
+// thread (up to Float32 rounding with three or more channels). Rebuilt here rather than
 // copied across the worker boundary: it is one cheap linear pass, and sending
 // it would add another full copy of the audio to the transfer.
 function mergeMono(channels: Float32Array[]) {
@@ -43,8 +42,8 @@ function mergeMono(channels: Float32Array[]) {
 // hot loops; it only actually hands the thread back once ~24 ms of work has accrued,
 // so the added wall-time stays small while the page keeps painting. When no onTick is
 // given - the worker path, where blocking the worker thread is fine - it's null and
-// the passes run straight through. Exported so the passes share exactly one throttle.
-export function makeTick(onTick?: (() => void | Promise<void>) | null) {
+// the passes run straight through.
+function makeTick(onTick?: (() => void | Promise<void>) | null) {
   if (typeof onTick !== 'function') return null;
   let t = performance.now();
   return async () => {
@@ -66,8 +65,6 @@ export function makeTick(onTick?: (() => void | Promise<void>) | null) {
  *   passes it straight in, so only the worker (which is sent the channels
  *   alone) pays to rebuild it. onTick, when given, is the main-thread yield.
  */
-// The worker passes neither `mono` (it derives one) nor `onTick` (nothing to
-// yield to on a dedicated thread), so both are optional.
 export async function* audioDspPasses({ channels, mono, sampleRate, needBpm, onTick }: {
   channels: Float32Array[]; sampleRate: number; needBpm?: boolean;
   mono?: Float32Array | null; onTick?: (() => void | Promise<void>) | null;
@@ -76,7 +73,7 @@ export async function* audioDspPasses({ channels, mono, sampleRate, needBpm, onT
   if (!mono) mono = mergeMono(channels);
 
   let spec = null;
-  try { spec = await longAverageSpectrum(mono, sampleRate, { tick }); } catch (_) {}
+  try { spec = await longAverageSpectrum(mono, sampleRate, tick); } catch (_) {}
   yield ['spec', spec];
 
   let health = null;
@@ -92,7 +89,7 @@ export async function* audioDspPasses({ channels, mono, sampleRate, needBpm, onT
   yield ['r128', r128];
 
   let tpDb = null;
-  try { tpDb = await truePeakDb(channels, sampleRate, tick); } catch (_) {}
+  try { tpDb = await truePeakDb(channels, tick); } catch (_) {}
   yield ['truePeak', tpDb];
 
   let dtmf = null;

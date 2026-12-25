@@ -17,16 +17,14 @@ import { el, row, rowHelp, h3help, fmtBytes, integrityCard, errorCard, wheelZoom
 import { hexByte } from '../core/binutil.js';
 const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 const to255 = (v) => Math.round(clamp01(v) * 255);
-const hex2 = hexByte;
-const rgbHex = (r, g, b) => '#' + hex2(to255(r)) + hex2(to255(g)) + hex2(to255(b));
+const rgbHex = (r, g, b) => '#' + hexByte(to255(r)) + hexByte(to255(g)) + hexByte(to255(b));
 const rgbCss = (r, g, b) => `rgb(${to255(r)},${to255(g)},${to255(b)})`;
 // ---- parse a .cube file ------------------------------------------------------
 function parseCubeLut(text) {
-    // The head is read from the .cube preamble; the tail is filled in once the
-    // data rows have been counted, so it stays optional.
-    const lut = { title: '', type: null, size: 0, domainMin: [0, 0, 0], domainMax: [1, 1, 1], comments: [], data: null };
-    const rows = [];
-    let expected = 0;
+    let title = '', size1 = 0, size3 = 0;
+    let domainMin = [0, 0, 0], domainMax = [1, 1, 1];
+    const range = {}; // LUT_1D_INPUT_RANGE / LUT_3D_INPUT_RANGE
+    const comments = [], rows = [];
     const lines = text.split(/\r?\n/);
     for (let raw of lines) {
         const line = raw.trim();
@@ -35,39 +33,33 @@ function parseCubeLut(text) {
         if (line[0] === '#') {
             const c = line.slice(1).trim();
             if (c)
-                lut.comments.push(c);
+                comments.push(c);
             continue;
         }
         const up = line.toUpperCase();
         if (up.startsWith('TITLE')) {
             const m = line.match(/"([^"]*)"/);
-            lut.title = m ? m[1] : line.slice(5).trim();
+            title = m ? m[1] : line.slice(5).trim();
             continue;
         }
         if (up.startsWith('LUT_3D_SIZE')) {
-            lut.type = '3D';
-            lut.size = parseInt(line.split(/\s+/)[1], 10);
-            expected = lut.size ** 3;
+            size3 = parseInt(line.split(/\s+/)[1], 10);
             continue;
         }
         if (up.startsWith('LUT_1D_SIZE')) {
-            lut.type = '1D';
-            lut.size = parseInt(line.split(/\s+/)[1], 10);
-            expected = lut.size;
+            size1 = parseInt(line.split(/\s+/)[1], 10);
             continue;
         }
         if (up.startsWith('DOMAIN_MIN')) {
-            lut.domainMin = line.split(/\s+/).slice(1, 4).map(Number);
+            domainMin = line.split(/\s+/).slice(1, 4).map(Number);
             continue;
         }
         if (up.startsWith('DOMAIN_MAX')) {
-            lut.domainMax = line.split(/\s+/).slice(1, 4).map(Number);
+            domainMax = line.split(/\s+/).slice(1, 4).map(Number);
             continue;
         }
-        if (up.startsWith('LUT_3D_INPUT_RANGE') || up.startsWith('LUT_1D_INPUT_RANGE')) {
-            const p = line.split(/\s+/).map(Number);
-            lut.domainMin = [p[1], p[1], p[1]];
-            lut.domainMax = [p[2], p[2], p[2]];
+        if (/^LUT_[13]D_INPUT_RANGE/.test(up)) {
+            range[up.slice(4, 6)] = line.split(/\s+/).slice(1, 3).map(Number);
             continue;
         }
         // A data row: three numbers (allow negatives / scientific / values >1).
@@ -78,22 +70,30 @@ function parseCubeLut(text) {
                 rows.push(r, g, b);
         }
     }
-    if (!lut.type || !(lut.size > 1))
-        return null; // not a LUT (Gaussian cube, etc.)
-    lut.expected = expected;
-    lut.count = rows.length / 3;
-    lut.data = new Float32Array(rows);
-    lut.complete = lut.count === expected;
-    // Detect values outside the unit cube (extended-range LUT).
-    let mn = Infinity, mx = -Infinity;
-    for (let i = 0; i < rows.length; i++) {
-        if (rows[i] < mn)
-            mn = rows[i];
-        if (rows[i] > mx)
-            mx = rows[i];
-    }
-    lut.range = [mn, mx];
-    return lut;
+    const table = (type, size, data) => {
+        const expected = type === '3D' ? size ** 3 : size, count = data.length / 3;
+        // Detect values outside the unit cube (extended-range LUT).
+        let mn = Infinity, mx = -Infinity;
+        for (let i = 0; i < data.length; i++) {
+            if (data[i] < mn)
+                mn = data[i];
+            if (data[i] > mx)
+                mx = data[i];
+        }
+        const r = range[type];
+        return {
+            title, type, size, comments, data, expected, count, complete: count >= expected, range: [mn, mx],
+            domainMin: r ? [r[0], r[0], r[0]] : domainMin, domainMax: r ? [r[1], r[1], r[1]] : domainMax,
+        };
+    };
+    const data = new Float32Array(rows);
+    if (!(size3 > 1))
+        return size1 > 1 ? table('1D', size1, data) : null; // neither: not a LUT (Gaussian cube, etc.)
+    if (!(size1 > 1))
+        return table('3D', size3, data);
+    // Resolve can put both in one file: the 1D rows come first, and that table is a
+    // "shaper" whose output feeds the 3D one.
+    return { ...table('3D', size3, data.subarray(size1 * 3)), shaper: table('1D', size1, data.subarray(0, size1 * 3)) };
 }
 // ---- Adobe SpeedGrade / Iridas .look ----------------------------------------
 // A .look is XML: a <shaders> stack of grading stages (basic correction, tints,
@@ -170,7 +170,7 @@ function lookActiveParams(params) {
 const prettyLookParam = (k) => k.replace(/\./g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2');
 const fmtLookNum = (v) => { const n = parseFloat(v); return Number.isInteger(n) ? String(n) : n.toFixed(2); };
 function lookNamedStages(stages) { return stages.filter((s) => s.name && !s.name.startsWith('__')); }
-function buildLookStack(stages) {
+function buildLookStack(stages, hasLut) {
     const card = el('div', { class: 'anr-card' });
     const [h, help] = h3help('Grade stack', 'The grading stages this look applies, in order, as built in Adobe SpeedGrade / Premiere Lumetri. Stages left at their defaults are marked so; the baked 3D LUT is the whole stack flattened into one table.');
     card.appendChild(h);
@@ -181,7 +181,7 @@ function buildLookStack(stages) {
         const active = lookActiveParams(op.params);
         let val;
         if (op.name === 'LUT')
-            val = 'embedded 3D LUT (shown below)';
+            val = hasLut ? 'embedded 3D LUT' : 'no 3D LUT embedded';
         else if (op.visible === '0')
             val = 'hidden';
         else if (active.length)
@@ -195,6 +195,12 @@ function buildLookStack(stages) {
 }
 // ---- LUT sampling (trilinear for 3D, linear for 1D) --------------------------
 function makeSampler(lut) {
+    const table = tableSampler(lut), pre = lut.shaper && makeSampler(lut.shaper);
+    const all = pre ? (r, g, b) => { const s = pre(r, g, b); return table(s[0], s[1], s[2]); } : table;
+    // A cut-off table has no value for part of the cube: those colours pass unchanged.
+    return lut.complete ? all : (r, g, b) => { const o = all(r, g, b); return o.some(Number.isNaN) ? [r, g, b] : o; };
+}
+function tableSampler(lut) {
     const { data, size: n } = lut;
     const dmn = lut.domainMin, dmx = lut.domainMax;
     const norm = (v, c) => {
@@ -314,12 +320,7 @@ function buildCubePair(lut, sample) {
     const S = 460; // backing-store pixels (CSS-scaled down)
     const n = lut.size, step = Math.max(1, Math.ceil(n / 20));
     const packed = (r, g, b) => (255 << 24) | (to255(b) << 16) | (to255(g) << 8) | to255(r); // little-endian ABGR
-    const positions = [];
-    let M = 0;
-    for (let z = 0; z < n; z += step)
-        for (let y = 0; y < n; y += step)
-            for (let x = 0; x < n; x += step)
-                M++;
+    const M = Math.ceil(n / step) ** 3;
     const px = new Float32Array(M), py = new Float32Array(M), pz = new Float32Array(M);
     const colN = new Uint32Array(M), colL = new Uint32Array(M);
     let i = 0;
@@ -480,7 +481,7 @@ function buildCubePair(lut, sample) {
     return el('div', { style: 'display:flex;gap:14px;flex-wrap:wrap;justify-content:center' }, [wrap(cN, 'Original (RGB cube)'), wrap(cL, 'Through LUT', wheelZoom.el)]);
 }
 // ---- apply the LUT to your own photo / video ---------------------------------
-// Apply the LUT to an ImageData, in place-free fashion, at full resolution.
+// Apply the LUT to an ImageData; the result is a new one.
 function applyLut(src, sample) {
     const out = new ImageData(src.width, src.height);
     const s = src.data, d = out.data;
@@ -573,7 +574,7 @@ function itemUrl(it) {
 }
 function buildTryout(sample) {
     const card = el('div', { class: 'anr-card' });
-    const [h, help] = h3help('See the look', 'Your file is handled on your device - nothing is uploaded. A video is sampled at 8 equally spaced frames at full resolution. Click any frame to open it full-size, step through with the arrows (or ← / → keys, or a swipe), and switch between Original and Through LUT to compare the same spot.');
+    const [h, help] = h3help('See the look', 'Your file is handled on your device - nothing is uploaded. A video is sampled at 8 equally spaced frames, and large pictures are scaled down for the preview. Click any frame to open it, step through with the arrows (or ← / → keys, or a swipe), and switch between Original and Through LUT to compare the same spot.');
     card.appendChild(h);
     card.appendChild(help);
     card.appendChild(el('p', { class: 'anr-hint', style: 'margin:0 0 10px' }, 'This LUT applied to a sample photo, shown original next to graded. Drop in your own photo or video to replace it.'));
@@ -641,20 +642,27 @@ function buildTryout(sample) {
             grid.appendChild(el('div', { class: 'anr-lut-frame' }, cell));
         });
     }
+    // The last picture asked for wins: a slower one, the sample above all, that arrives
+    // after it is dropped.
+    let latest = 0;
     input.addEventListener('change', async () => {
         const file = input.files && input.files[0];
         if (!file)
             return;
+        const mine = ++latest;
         status.textContent = 'Processing ' + file.name + '…';
         grid.innerHTML = '';
         try {
             const isVideo = /^video\//.test(file.type) || /\.(mp4|mov|webm|mkv|m4v|avi|ogv)$/i.test(file.name);
             const res = isVideo ? await extractVideoFrames(file, 8, 1280) : await loadImageFrame(file, 1800);
+            if (mine !== latest)
+                return;
             status.textContent = (isVideo ? '8 frames from ' : '') + file.name + '  ·  ' + res.W + ' x ' + res.H;
             renderGrid(res.frames);
         }
         catch (e) {
-            status.textContent = 'Could not process this file: ' + ((e && e.message) || e);
+            if (mine === latest)
+                status.textContent = 'Could not process this file: ' + ((e && e.message) || e);
         }
         input.value = '';
     });
@@ -662,9 +670,12 @@ function buildTryout(sample) {
     // straight away, without waiting for the user to drop their own footage.
     status.textContent = 'Loading sample photo…';
     loadSampleFrame(1800).then((res) => {
+        if (latest)
+            return;
         status.textContent = 'Sample photo  ·  ' + res.W + ' x ' + res.H + '  ·  choose your own above to replace it';
         renderGrid(res.frames);
-    }).catch((e) => { status.textContent = 'Could not load the sample photo: ' + ((e && e.message) || e); });
+    }).catch((e) => { if (!latest)
+        status.textContent = 'Could not load the sample photo: ' + ((e && e.message) || e); });
     return card;
 }
 // ------------------------------------------------------------------------------
@@ -706,7 +717,7 @@ export async function renderLut(file, resultsEl) {
         idTbl.appendChild(row('Size', fmtBytes(file.size)));
         idCard.appendChild(idTbl);
         resultsEl.appendChild(idCard);
-        resultsEl.appendChild(buildLookStack(look.stages));
+        resultsEl.appendChild(buildLookStack(look.stages, false));
         resultsEl.appendChild(integrityCard(file));
         return;
     }
@@ -723,8 +734,10 @@ export async function renderLut(file, resultsEl) {
         tbl.appendChild(row('Title', lut.title));
     tbl.appendChild(rowHelp('Type', lut.type === '3D' ? '3D LUT (full colour cube)' : '1D LUT (per-channel curve)', 'A LUT (look-up table) is a colour recipe. A 3D LUT can remap any red/green/blue mix, so it can shift both colour and richness; a 1D LUT only adjusts each colour channel on its own, like a simple brightness curve.'));
     tbl.appendChild(rowHelp('Grid size', lut.type === '3D' ? `${lut.size} x ${lut.size} x ${lut.size}  (${lut.count.toLocaleString()} entries)` : `${lut.size} points`, 'How finely the colour table is sampled. Colours that fall between the stored points are blended smoothly from the nearest ones (trilinear interpolation).'));
+    if (lut.shaper)
+        tbl.appendChild(rowHelp('Shaper', '1D, ' + lut.shaper.size + ' points', 'A curve stored in front of the 3D table. Every colour goes through it first, so the table’s points land where the footage needs them most.'));
     if (!lut.complete)
-        tbl.appendChild(rowHelp('Entries', lut.count.toLocaleString() + ' of ' + lut.expected.toLocaleString() + ' (truncated)', 'The table holds fewer entries than it says it should, so the file looks incomplete or cut off.'));
+        tbl.appendChild(rowHelp('Entries', lut.count.toLocaleString() + ' of ' + lut.expected.toLocaleString() + ' (truncated)', 'The table holds fewer entries than it says it should, so the file looks incomplete or cut off. Colours with no entry are shown unchanged below.'));
     if (lut.domainMin.some((v, i) => v !== 0 || lut.domainMax[i] !== 1))
         tbl.appendChild(rowHelp('Input domain', `[${lut.domainMin.join(', ')}] - [${lut.domainMax.join(', ')}]`, 'The range of input values the LUT expects for each colour channel, normally 0 to 1 (black to white). A different range means it was built for a special input such as log or HDR footage.'));
     if (lut.range[0] < -0.001 || lut.range[1] > 1.001)
@@ -736,7 +749,7 @@ export async function renderLut(file, resultsEl) {
     resultsEl.appendChild(card);
     // ---- Grade stack (.look only) ----
     if (look)
-        resultsEl.appendChild(buildLookStack(look.stages));
+        resultsEl.appendChild(buildLookStack(look.stages, true));
     // ---- Tone-response curve ----
     const _renderAnchor = resultsEl.firstChild;
     const curveCard = el('div', { class: 'anr-card' });
@@ -784,7 +797,7 @@ export async function renderLut(file, resultsEl) {
         const [ccH, ccHelp] = h3help('Colour cube', 'The left cube is the untouched RGB space; the right is the same lattice recoloured by this LUT, so the difference is exactly what the LUT does. Each point sits at its input R/G/B position.');
         cubeCard.appendChild(ccH);
         cubeCard.appendChild(ccHelp);
-        cubeCard.appendChild(el('p', { class: 'anr-hint', style: 'margin:0 0 10px' }, 'Drag either cube to rotate both, scroll (or pinch) to zoom in and look inside.'));
+        cubeCard.appendChild(el('p', { class: 'anr-hint', style: 'margin:0 0 10px' }, 'Drag either cube to rotate both, or pinch to zoom in and look inside.'));
         cubeCard.appendChild(buildCubePair(lut, sample));
         resultsEl.insertBefore(cubeCard, _renderAnchor);
     }

@@ -19,7 +19,8 @@
      reason to touch is flagged.
    - **Keras** carries its architecture as JSON - inside the ZIP for a .keras,
      as an HDF5 attribute for a legacy .h5 - so the layer list reads directly. */
-import { el, row, rowHelp, h3help, errorCard, fmtBytes, preBlock } from '../core/util.js';
+import { el, row, rowHelp, h3help, errorCard, fileExt, fmtBytes, preBlock } from '../core/util.js';
+import { latin1 } from '../core/binutil.js';
 import { openZip } from './zip.js';
 import { parseOnnxModel, parseTfGraphDef } from '../lib/onnx.js';
 import { ML_MODEL_MAX, ML_GRAPH_NODES, ML_NODE_MAX, GGUF_HEADER_MAX } from '../core/limits.js';
@@ -137,7 +138,7 @@ function buildGraphDiagram(nodes) {
     return { wrap, depth: cols.length };
 }
 function opHistogram(nodes) {
-    const counts = {};
+    const counts = Object.create(null);
     for (const n of nodes)
         counts[n.op] = (counts[n.op] || 0) + 1;
     const rows = Object.entries(counts).sort((a, b) => b[1] - a[1]);
@@ -153,7 +154,14 @@ function opHistogram(nodes) {
     }
     return { table: t, distinct: rows.length };
 }
-function tensorTable(tensors, limit = 500) {
+// The weights table: largest first, and it says so when the list is cut.
+function weightsTable(tensors) {
+    const wrap = el('div', {}, [el('div', { class: 'anr-table-wrap' }, [tensorTable(tensors.slice().sort((a, b) => b.params - a.params), 500)])]);
+    if (tensors.length > 500)
+        wrap.appendChild(el('p', { class: 'anr-hint' }, 'Showing the 500 largest of ' + tensors.length.toLocaleString() + '.'));
+    return wrap;
+}
+function tensorTable(tensors, limit) {
     const t = el('table', { class: 'anr-readout' });
     t.appendChild(el('tr', {}, [el('th', {}, 'Tensor'), el('th', {}, 'Type'), el('th', {}, 'Shape'), el('th', {}, 'Parameters')]));
     for (const x of tensors.slice(0, limit)) {
@@ -200,7 +208,8 @@ async function renderGraphModel(file, resultsEl) {
         if (model.opsets.length)
             tbl.appendChild(rowHelp('Opset', model.opsets.map((o) => o.domain + ' v' + o.version).join(', '), 'The operator-set version the model was written against. A runtime older than this will not have every operation the graph uses.'));
     }
-    tbl.appendChild(row('Nodes', nodes.length.toLocaleString()));
+    const cut = !!(model && model.graph ? model.graph.truncated : tf && tf.truncated);
+    tbl.appendChild(row('Nodes', nodes.length.toLocaleString() + (cut ? ' (the graph has more; only these were read)' : '')));
     const inits = model && model.graph ? model.graph.initializers : [];
     const totalParams = inits.reduce((s, t) => s + t.params, 0);
     if (inits.length) {
@@ -233,7 +242,7 @@ async function renderGraphModel(file, resultsEl) {
         c.appendChild(gh);
         c.appendChild(ghelp);
         if (nodes.length > ML_GRAPH_NODES) {
-            c.appendChild(el('p', { class: 'anr-hint' }, 'This graph has ' + nodes.length.toLocaleString() + ' nodes - too many to draw legibly, so the first ' + ML_GRAPH_NODES.toLocaleString() + ' are shown. The tables below cover all of them.'));
+            c.appendChild(el('p', { class: 'anr-hint' }, 'This graph has ' + (cut ? 'more than ' : '') + nodes.length.toLocaleString() + ' nodes - too many to draw legibly, so the first ' + ML_GRAPH_NODES.toLocaleString() + ' are shown. The operation counts below cover ' + (cut ? 'the ' + nodes.length.toLocaleString() + ' that were read.' : 'all of them.')));
         }
         const diagram = buildGraphDiagram(nodes.slice(0, ML_GRAPH_NODES));
         c.appendChild(diagram.wrap);
@@ -256,9 +265,7 @@ async function renderGraphModel(file, resultsEl) {
         const [wh, whelp] = h3help('Weights (' + inits.length.toLocaleString() + ')', 'The learned tensors baked into the file, with the shape and parameter count of each. Sorted largest first, so the layers carrying the model\'s size come to the top.');
         c.appendChild(wh);
         c.appendChild(whelp);
-        c.appendChild(tensorTable(inits.slice().sort((a, b) => b.params - a.params)));
-        if (inits.length > 500)
-            c.appendChild(el('p', { class: 'anr-hint' }, 'Showing the 500 largest of ' + inits.length.toLocaleString() + '.'));
+        c.appendChild(weightsTable(inits));
         resultsEl.appendChild(c);
     }
     // Node list
@@ -379,9 +386,7 @@ async function renderSafetensors(file, resultsEl) {
     }
     const c = el('div', { class: 'anr-card' });
     c.appendChild(el('h3', {}, 'Tensors (' + tensors.length.toLocaleString() + ')'));
-    c.appendChild(el('div', { class: 'anr-table-wrap' }, [tensorTable(tensors.slice().sort((a, b) => b.params - a.params))]));
-    if (tensors.length > 500)
-        c.appendChild(el('p', { class: 'anr-hint' }, 'Showing the 500 largest of ' + tensors.length.toLocaleString() + '.'));
+    c.appendChild(weightsTable(tensors));
     resultsEl.appendChild(c);
 }
 /* ---- GGUF ---- */
@@ -396,6 +401,15 @@ async function renderGguf(file, resultsEl) {
     const cap = Math.min(file.size, GGUF_HEADER_MAX);
     const buf = new Uint8Array(await file.slice(0, cap).arrayBuffer());
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const magic = latin1(buf.subarray(0, 4));
+    if (magic !== 'GGUF') {
+        // The older llama.cpp magics are 32-bit numbers, so their letters are stored backwards.
+        const old = { lmgg: 'GGML', fmgg: 'GGMF', tjgg: 'GGJT' };
+        resultsEl.appendChild(errorCard(old[magic]
+            ? 'This is an older ' + old[magic] + ' model file, from before GGUF replaced the format in 2023. Only GGUF is read here.'
+            : 'This file does not start with the GGUF signature, so it is not a GGUF model.'));
+        return;
+    }
     let p = 4;
     const version = dv.getUint32(p, true);
     p += 4;
@@ -559,7 +573,8 @@ async function renderGguf(file, resultsEl) {
     tbl.appendChild(row('Metadata entries', kvCount.toLocaleString()));
     if (params) {
         tbl.appendChild(rowHelp('Parameters', fmtParams(params) + ' (' + params.toLocaleString() + ')', 'Every learned number in the model, added up across its tensors.'));
-        tbl.appendChild(rowHelp('Bits per parameter', ((file.size * 8) / params).toFixed(2), 'File size divided by parameter count. It is the practical measure of how hard the model has been quantised: 16 is unquantised half precision, and a Q4 model lands near 4.5 once its metadata is counted.'));
+        if (readOk)
+            tbl.appendChild(rowHelp('Bits per parameter', ((file.size * 8) / params).toFixed(2), 'File size divided by parameter count. It is the practical measure of how hard the model has been quantised: 16 is unquantised half precision, and a Q4 model lands near 4.5 once its metadata is counted.'));
     }
     const quants = {};
     for (const t of tensors)
@@ -570,7 +585,11 @@ async function renderGguf(file, resultsEl) {
     card.appendChild(tbl);
     resultsEl.appendChild(card);
     if (!readOk) {
-        resultsEl.appendChild(el('p', { class: 'anr-hint' }, 'The header runs past the first ' + fmtBytes(cap) + ' of the file, so the listings below are partial. The counts above come from the file\'s own header and are complete.'));
+        resultsEl.appendChild(el('p', { class: 'anr-hint' }, (cap < file.size
+            ? 'The header could not be read to its end within the first ' + fmtBytes(cap) + ' of the file'
+            : 'The header is damaged or holds a value this does not know how to read') +
+            ', so the listings below are partial' + (params ? ' and the parameter count covers only the tensors that were read' : '') +
+            '. The tensor and metadata counts above are the ones the file states itself.'));
     }
     if (kv.length) {
         const c = el('div', { class: 'anr-card' });
@@ -586,7 +605,7 @@ async function renderGguf(file, resultsEl) {
     if (tensors.length) {
         const c = el('div', { class: 'anr-card' });
         c.appendChild(el('h3', {}, 'Tensors (' + tensors.length.toLocaleString() + ')'));
-        c.appendChild(el('div', { class: 'anr-table-wrap' }, [tensorTable(tensors.slice().sort((a, b) => b.params - a.params))]));
+        c.appendChild(weightsTable(tensors));
         resultsEl.appendChild(c);
     }
 }
@@ -594,7 +613,9 @@ async function renderGguf(file, resultsEl) {
 // Modules a tensor file has any business importing. Everything else is listed as
 // a finding: a pickle can name any callable at all, and unpickling calls it.
 const PICKLE_SAFE = /^(torch|collections|numpy|_codecs|__builtin__|builtins|torch\._utils|torch\.storage|torch\.nn|argparse|omegaconf|pytorch_lightning|fractions|typing)\b/;
-const PICKLE_DANGEROUS = /^(os|posix|nt|subprocess|sys|shutil|socket|pty|commands|webbrowser|importlib|runpy|pickle|builtins\.(eval|exec|compile|__import__|getattr))\b/;
+// `__builtin__` is the Python 2 name of `builtins`; protocol 2, torch.save's
+// default, still writes it.
+const PICKLE_DANGEROUS = /^(os|posix|nt|subprocess|sys|shutil|socket|pty|commands|webbrowser|importlib|runpy|pickle|(builtins|__builtin__)\.(eval|exec|execfile|compile|__import__|getattr|open))\b/;
 // Read GLOBAL opcodes out of a pickle stream WITHOUT unpickling it. Two spellings
 // exist: the old `c module\nname\n`, and protocol 4's STACK_GLOBAL, which pushes
 // the two strings first and then names them with a single 0x93 byte.
@@ -627,7 +648,7 @@ function pickleGlobalsWalk(b, found) {
     const memo = new Map();
     let memoNext = 0;
     const FIXED = { 0x4a: 4, 0x4b: 1, 0x4d: 2, 0x47: 8, 0x82: 1, 0x83: 2, 0x84: 4 };
-    const NOARG = new Set([0x28, 0x30, 0x31, 0x32, 0x4e, 0x52, 0x5d, 0x61, 0x62, 0x64, 0x7d, 0x65, 0x6c, 0x29, 0x74,
+    const NOARG = new Set([0x28, 0x30, 0x31, 0x32, 0x4e, 0x51, 0x52, 0x5d, 0x61, 0x62, 0x64, 0x7d, 0x65, 0x6c, 0x29, 0x74,
         0x73, 0x75, 0x6f, 0x81, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8f, 0x90, 0x91, 0x92, 0x97, 0x98]);
     try {
         while (i < b.length) {
@@ -770,7 +791,7 @@ async function renderPyTorch(file, resultsEl) {
     if (versionText)
         tbl.appendChild(row('Serialisation version', versionText.trim()));
     tbl.appendChild(rowHelp('Tensor storages', dataEntries.length.toLocaleString(), 'The raw blocks of numbers. The pickle beside them says which tensor each block is, what shape it has and what dtype to read it as.'));
-    const storageBytes = dataEntries.reduce((s, e) => s + (e.size || e.uncompressedSize || 0), 0);
+    const storageBytes = dataEntries.reduce((s, e) => s + e.uncompSize, 0);
     if (storageBytes)
         tbl.appendChild(row('Weight data', fmtBytes(storageBytes)));
     card.appendChild(tbl);
@@ -922,7 +943,7 @@ async function renderKeras(file, resultsEl, ext) {
 export async function renderMlModel(file, resultsEl) {
     resultsEl.hidden = false;
     resultsEl.innerHTML = '';
-    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    const ext = fileExt(file.name);
     try {
         if (ext === 'safetensors')
             return await renderSafetensors(file, resultsEl);

@@ -83,9 +83,7 @@ export interface Route {
   render(file: File, resultsEl: HTMLElement, arg?: string | RenderOpts): Promise<unknown> | unknown;
   /** Which results container to draw into; omitted means #unknownResults. */
   results?: ResultsSection;
-  /** Nav anchors to light up, e.g. ['#video', '#audio', '#photo']. */
-  nav?: string[];
-  /** Which sections count as "analysed" for the stats ping. */
+  /** Which sections get the is-analysed class (the mobile card layout). */
   analysed?: string[];
 }
 
@@ -126,8 +124,6 @@ export interface Row {
   /** Per-field help text: label -> explanation, merged over LABEL_HELP for
       this parser's rows. (A few parsers pass a single string instead.) */
   _help?: Record<string, string> | string;
-  /** Embedded font details. */
-  _font?: any;
   /** Classic Mac resource-fork details. */
   _rsrc?: any;
   /** PE section table (lib/pe-packer.js `PeSection[]`), stripped before printing. */
@@ -169,20 +165,3 @@ export type ParseFn = (c: ParseCtx) => Row | null | undefined | Promise<Row | nu
     by another, and only ever index into them - so this names that rather than
     forcing one precision on every call site. */
 export type FloatBuf = Float32Array | Float64Array | number[];
-
-/* --------------------------------------------------------- worker protocol -- */
-
-/** Messages the DSP/ML clients post to their workers. Both halves of each
-    client/worker pair should import these so the `msg.type` checks in the
-    workers are checked against the senders rather than trusted. */
-export type WorkerRequest =
-  | { type: 'prepare'; [k: string]: unknown }
-  | { type: 'separate'; [k: string]: unknown }
-  | { type: 'process'; [k: string]: unknown };
-
-/** Messages the workers post back. */
-export type WorkerResponse =
-  | { type: 'ready' }
-  | { type: 'progress'; value: number }
-  | { type: 'result'; [k: string]: unknown }
-  | { type: 'error'; error: string };

@@ -17,11 +17,12 @@
    `access-control-allow-origin: *`, so the worker can read the bytes back - the
    same requirement as the MDX models). The ONNX runtime is shared with MDX
    (same ORT_* constants), so once either feature has fetched the runtime the
-   other reuses it. */
+   other reuses it (not on WebKit, see below). */
 
 // Reuse the exact ONNX Runtime the MDX separator uses (same pinned version, same
 // WebGPU/WASM entry + wasm files). Sharing means the ~21 MB runtime is downloaded
-// and cached once for both AI audio features.
+// and cached once for both AI audio features - except on WebKit, where the MDX
+// worker takes ORT's smaller WASM-only build instead.
 import { ORT_BASE, ORT_ENTRY, ortThreads } from './mdx-model.js';
 export { ORT_BASE, ORT_ENTRY, ortThreads };
 

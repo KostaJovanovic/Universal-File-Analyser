@@ -16,7 +16,6 @@
    ============================================================================ */
 
 import { el, buildReadout, fmtBytes, integrityCard, errorCard, escHtml as esc, type ElChild } from '../core/util.js';
-import { HASH_FILE_MAX } from '../core/limits.js';
 import { inflate } from '../core/binutil.js';
 
 function parseXml(text: string) { const d = new DOMParser().parseFromString(text, 'application/xml'); return d.querySelector('parsererror') ? null : d; }
@@ -52,8 +51,15 @@ async function decodeDiagram(node: Element) {
 }
 
 function num(v: string|null) { const n = parseFloat(v!); return Number.isFinite(n) ? n : 0; }
+// A cell with custom data sits in an <object> or <UserObject>, which then holds its
+// id and its label.
+function wrapperOf(cell: Element) {
+  const p = cell.parentElement;
+  return p && /^(object|UserObject)$/.test(p.tagName) ? p : null;
+}
+const idOf = (cell: Element) => cell.getAttribute('id') || wrapperOf(cell)?.getAttribute('id') || '';
 function labelOf(cell: Element) {
-  let v = cell.getAttribute('value') || '';
+  let v = cell.getAttribute('value') || wrapperOf(cell)?.getAttribute('label') || '';
   if (!v) return '';
   // Cells with html=1 carry HTML; strip to text. Use DOMParser, not a detached
   // div's innerHTML: assigning innerHTML eagerly starts resource loads, so an
@@ -75,11 +81,36 @@ function renderMxModel(model: Element) {
   const verts = [];
   const edges = [];
   const byId: any = {};
+
+  // Where each cell really is: a position is measured from the parent (a group, a
+  // container, a lane), or is a fraction of the parent's size when marked relative.
+  const cellById = new Map(cells.map((c) => [idOf(c), c]));
+  const boxes = new Map<string, { x: number; y: number; w: number; h: number }>();
+  const boxOf = (c: Element | undefined) => {
+    const id = c ? idOf(c) : '';
+    const known = boxes.get(id);
+    if (known) return known;
+    const box = { x: 0, y: 0, w: 0, h: 0 };
+    if (!c) return box;
+    if (id) boxes.set(id, box);   // before the parent is looked up, so a loop of parents ends here
+    const parent = boxOf(cellById.get(c.getAttribute('parent') || ''));
+    box.x = parent.x; box.y = parent.y;
+    const geo = c.getElementsByTagName('mxGeometry')[0];
+    if (!geo) return box;
+    const x = num(geo.getAttribute('x')), y = num(geo.getAttribute('y'));
+    if (geo.getAttribute('relative') === '1') {
+      const off = Array.from<Element>(geo.getElementsByTagName('mxPoint')).find((p) => p.getAttribute('as') === 'offset');
+      box.x += x * parent.w + (off ? num(off.getAttribute('x')) : 0);
+      box.y += y * parent.h + (off ? num(off.getAttribute('y')) : 0);
+    } else { box.x += x; box.y += y; }
+    box.w = num(geo.getAttribute('width')); box.h = num(geo.getAttribute('height'));
+    return box;
+  };
+
   for (const c of cells) {
     const geo = c.getElementsByTagName('mxGeometry')[0];
     if (c.getAttribute('vertex') === '1' && geo && geo.getAttribute('width')) {
-      const v: MxVert = { id: c.getAttribute('id')!, x: num(geo.getAttribute('x')), y: num(geo.getAttribute('y')),
-        w: num(geo.getAttribute('width')), h: num(geo.getAttribute('height')),
+      const v: MxVert = { id: idOf(c), ...boxOf(c),
         style: c.getAttribute('style') || '', label: labelOf(c) };
       v.cx = v.x + v.w / 2; v.cy = v.y + v.h / 2;
       byId[v.id] = v; verts.push(v);
@@ -137,7 +168,6 @@ export async function renderDrawio(file: File, container: HTMLElement) {
 
     if (!diagrams.length) { container.appendChild(errorCard('No diagram pages found in this file.')); return; }
 
-    let drewAny = false;
     const _renderAnchor = container.firstChild;
     for (let i = 0; i < diagrams.length; i++) {
       const name = diagrams[i].getAttribute('name') || ('Page ' + (i + 1));
@@ -145,7 +175,6 @@ export async function renderDrawio(file: File, container: HTMLElement) {
       if (!model) { container.insertBefore(el('div', { class: 'anr-card' }, [el('h3', {}, name), el('p', { class: 'anr-hint' }, 'Could not decode this page.')]), _renderAnchor); continue; }
       const r = renderMxModel(model);
       if (r.svg) {
-        drewAny = true;
         const card = svgCard(name, r.svg);
         card.appendChild(el('p', { class: 'anr-hint' }, r.verts + ' shape' + (r.verts === 1 ? '' : 's') + ', ' + r.edges + ' connector' + (r.edges === 1 ? '' : 's')));
         container.insertBefore(card, _renderAnchor);
@@ -153,9 +182,8 @@ export async function renderDrawio(file: File, container: HTMLElement) {
         container.insertBefore(el('div', { class: 'anr-card' }, [el('h3', {}, name), el('p', { class: 'anr-hint' }, 'This page has no drawable shapes (' + r.edges + ' connectors).')]), _renderAnchor);
       }
     }
-    if (!drewAny && diagrams.length) { /* messages already shown per page */ }
 
-    if (file.size <= HASH_FILE_MAX) container.appendChild(integrityCard(file));
+    container.appendChild(integrityCard(file));
   } catch (e) {
     container.innerHTML = '';
     container.appendChild(errorCard('Could not read diagram: ' + (e && e.message || 'unknown error')));
@@ -196,6 +224,17 @@ function parseDxfEntities(text: string) {
     }
   }
   if (cur) entities.push(cur);
+
+  // An old-style POLYLINE keeps its points in the VERTEX entities after it, up to
+  // SEQEND; its own 10/20 is a dummy. Meshes (flags 16 and 64) are not one line, and
+  // vertices flagged 16 only shape a spline, so neither is joined up.
+  const flags = (e: any) => parseInt(e.codes[70], 10) || 0;
+  let poly: any = null;
+  for (const e of entities) {
+    if (e.type === 'POLYLINE') { e.xs = []; e.ys = []; poly = flags(e) & 80 ? null : e; }
+    else if (e.type !== 'VERTEX') poly = null;
+    else if (poly && !(flags(e) & 16)) { poly.xs.push(e.xs[0]); poly.ys.push(e.ys[0]); }
+  }
   return entities;
 }
 
@@ -266,7 +305,7 @@ export async function renderDxf(file: File, container: HTMLElement) {
       info.appendChild(buildReadout([['File', file.name], ['Size', fmtBytes(file.size)], ['Variant', 'Binary DXF']]));
       container.appendChild(info);
       container.appendChild(el('div', { class: 'anr-card' }, [el('h3', {}, 'Preview'), el('p', { class: 'anr-hint' }, 'This is a binary DXF. Analyser previews ASCII DXF drawings; the binary variant is identified only.')]));
-      if (file.size <= HASH_FILE_MAX) container.appendChild(integrityCard(file));
+      container.appendChild(integrityCard(file));
       return;
     }
 
@@ -288,7 +327,7 @@ export async function renderDxf(file: File, container: HTMLElement) {
     if (r.svg) container.insertBefore(svgCard('Drawing preview', r.svg), container.firstChild);
     else container.appendChild(el('div', { class: 'anr-card' }, [el('h3', {}, 'Preview'), el('p', { class: 'anr-hint' }, entities.length ? 'No drawable geometry in the ENTITIES section (it may use blocks/inserts only).' : 'No entities found to draw.')]));
 
-    if (file.size <= HASH_FILE_MAX) container.appendChild(integrityCard(file));
+    container.appendChild(integrityCard(file));
   } catch (e) {
     container.innerHTML = '';
     container.appendChild(errorCard('Could not read DXF: ' + (e && e.message || 'unknown error')));

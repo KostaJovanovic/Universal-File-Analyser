@@ -35,7 +35,8 @@ export function setReanalyse(fn: (file: File, opts?: any) => void) { _reanalyse 
 //   ftyp/ISO-BMFF (mp4/mov/m4a/heic/avif/3gp ...) all share one container, so any
 //   ftyp-sniffed result satisfies any ftyp extension - renaming .m4a to .mp4 is
 //   benign and must not flag. Likewise the whole PK zip family (docx/xlsx/epub ...).
-const ISOBMFF = ['mp4', 'heic', 'avif', 'm4a', '3gp'];
+//   A classic QuickTime file (no ftyp) is the same box format, hence 'mov'.
+const ISOBMFF = ['mp4', 'heic', 'avif', 'm4a', '3gp', 'mov'];
 const SIG_EXPECT: Record<string, { sniff: string[]; label: string }> = {
   jpg:  { sniff: ['jpg'],  label: 'JPEG image' }, jpeg: { sniff: ['jpg'], label: 'JPEG image' },
   jpe:  { sniff: ['jpg'],  label: 'JPEG image' }, jfif: { sniff: ['jpg'], label: 'JPEG image' },
@@ -95,6 +96,8 @@ export async function signatureCheck(file: File, sniff: Sniff) {
     const b = new Uint8Array(await file.slice(0, 16).arrayBuffer());
     hex = hexBytes(b, ' ');
   } catch (_) {}
+  // A password-protected Office file is an OLE container holding the encrypted ZIP.
+  if (/^(docx|xlsx|pptx)$/.test(ext) && /^d0 cf 11 e0 a1 b1 1a e1/i.test(hex)) return null;
   return { ext, label: expect.label, sniff: sniff || null, missing: !sniff, hex };
 }
 
@@ -129,8 +132,8 @@ export function signatureCard(info: any) {
 // ignore them. PDF has its own appended-%%EOF check in pdf.js; this generalises
 // the idea to the common containers whose true end we can pin down cheaply:
 // declared-size formats (BMP, RIFF/WAV/AVI/WebP, ZIP-via-EOCD) and the chunk/
-// marker-terminated images (PNG IEND, JPEG EOI, GIF trailer). Whole-file scans
-// (PNG/JPEG/GIF) are capped so a giant image can't stall the drop.
+// marker-terminated images (PNG IEND, JPEG EOI, GIF trailer). JPEG and GIF read the
+// whole file, so they are capped and a giant image can't stall the drop.
 const TRAIL_MAX_FULL = SCAN_MED;
 
 // ZIP: the End Of Central Directory record is the last structure; anything after
@@ -148,8 +151,8 @@ async function zipLogicalEnd(file: File) {
   return null;
 }
 
-// Fast path shared by the three whole-file scans below. These sit on the
-// critical path for every PNG/JPEG/GIF - trailingDataCheck is awaited before the
+// Fast path shared by the two whole-file scans below. These sit on the
+// critical path for every JPEG/GIF - trailingDataCheck is awaited before the
 // renderer is even dispatched - and each one used to pull the entire file into
 // memory just to confirm the usual answer, "nothing is appended". A file whose
 // final bytes are its own terminator has nothing after its logical end, so check
@@ -162,9 +165,6 @@ async function endsWith(file: File, sig: string|any[]) {
   for (let i = 0; i < sig.length; i++) if (b[i] !== sig[i]) return false;
   return true;
 }
-
-// IEND is always a zero-length chunk with a fixed CRC, so all 12 bytes are known.
-const PNG_IEND = [0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82];
 
 // PNG: walk length-prefixed chunks from byte 8 to IEND; end is past IEND's CRC.
 // No endsWith() shortcut here: a second PNG appended to a PNG ends in a valid
@@ -246,18 +246,17 @@ export async function trailingDataCheck(file: File, sniff: Sniff) {
       logicalEnd = 8 + ((b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24)) >>> 0);
     } else if (ext === 'zip') {
       logicalEnd = await zipLogicalEnd(file);
-    } else if (ext === 'png' || ext === 'jpg' || ext === 'gif') {
+    } else if (ext === 'png') {
+      logicalEnd = await pngLogicalEnd(file);
+    } else if (ext === 'jpg' || ext === 'gif') {
       if (file.size > TRAIL_MAX_FULL) return null;
-      logicalEnd = ext === 'png' ? await pngLogicalEnd(file)
-        : ext === 'jpg' ? await jpegLogicalEnd(file)
-        : await gifLogicalEnd(file);
+      logicalEnd = ext === 'jpg' ? await jpegLogicalEnd(file) : await gifLogicalEnd(file);
     } else {
       return null;
     }
   } catch (_) { return null; }
   if (logicalEnd == null || logicalEnd <= 0 || logicalEnd >= file.size) return null;
   const trailing = file.size - logicalEnd;
-  if (trailing < 1) return null;
   // Ignore benign zero-padding (some tools pad to a block boundary).
   const sample = new Uint8Array(await file.slice(logicalEnd, logicalEnd + Math.min(trailing, 4096)).arrayBuffer());
   if (sample.every((x) => x === 0)) return null;
@@ -310,7 +309,7 @@ export function trailingCard(info: any, file: File) {
     if (info.sniffKind) {
       const an = el('button', { type: 'button', class: 'anr-btn anr-btn-sm' },
         'Analyse appended ' + (info.sniffExt ? info.sniffExt.toUpperCase() : 'data'));
-      an.addEventListener('click', () => { if (_reanalyse) _reanalyse(new File([slice()], dlName, { type: '' })); });
+      an.addEventListener('click', () => { if (_reanalyse) _reanalyse(new File([slice()], dlName, { type: '' }), { nested: true }); });
       btns.push(an);
     }
     card.appendChild(el('div', { class: 'anr-btn-row', style: 'margin-top:8px;' }, btns));

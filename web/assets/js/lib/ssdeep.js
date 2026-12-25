@@ -47,7 +47,6 @@ class Roll {
         this.h3 = (((this.h3 << 5) >>> 0) ^ c) >>> 0;
         return (this.h1 + this.h2 + this.h3) >>> 0;
     }
-    reset() { this.h1 = this.h2 = this.h3 = this.n = 0; this.win.fill(0); }
 }
 // FNV-1 over one byte, 32-bit. Math.imul because a plain * overflows to a double
 // and silently stops being the 32-bit multiply the algorithm specifies.

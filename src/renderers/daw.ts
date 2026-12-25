@@ -215,6 +215,10 @@ function fmtClock(sec: number) {
   return m + ':' + String(s).padStart(2, '0');
 }
 
+// A position as shown: a clock time, or the plain beat number when the project
+// states no tempo to convert beats with.
+const fmtPos = (p: Project, v: number) => p.units === 'beats' ? String(Math.round(v * 100) / 100) : fmtClock(v);
+
 /* Draw the arrangement.
 
    One row per track, clips positioned as a percentage of the project length, so
@@ -243,7 +247,7 @@ function buildTimeline(p: Project) {
   const step = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600].find((s) => endSec / s <= 20)
     || Math.ceil(endSec / 20 / 600) * 600;
   for (let t = 0, n = 0; t <= endSec && n < DAW_RULER_MARKS_MAX; t += step, n++) {
-    const mark = el('span', { class: 'anr-daw-mark' }, fmtClock(t));
+    const mark = el('span', { class: 'anr-daw-mark' }, fmtPos(p, t));
     mark.style.left = (t / endSec * 100) + '%';
     ruler.appendChild(mark);
   }
@@ -253,7 +257,7 @@ function buildTimeline(p: Project) {
     const lane = el('div', { class: 'anr-daw-lane' + (t.muted ? ' is-muted' : '') });
     for (const c of t.clips) {
       const s = toSec(c.start), e = toSec(c.end);
-      const block = el('div', { class: 'anr-daw-clip', title: (c.name || 'clip') + ' - ' + fmtClock(s) + ' to ' + fmtClock(e) });
+      const block = el('div', { class: 'anr-daw-clip', title: (c.name || 'clip') + (p.units === 'beats' ? ' - beat ' : ' - ') + fmtPos(p, s) + ' to ' + fmtPos(p, e) });
       block.style.left = (s / endSec * 100) + '%';
       block.style.width = Math.max(0.15, (e - s) / endSec * 100) + '%';
       if (c.name) block.appendChild(el('span', { class: 'anr-daw-cliplabel' }, c.name));
@@ -281,7 +285,7 @@ function buildTimeline(p: Project) {
   zoom.addEventListener('input', () => { strip.style.width = zoom.value + '%'; });
   const controls = el('div', { class: 'anr-daw-controls' }, [
     el('span', { class: 'anr-daw-zoomlabel' }, 'Zoom'), zoom,
-    el('span', { class: 'anr-daw-zoomlabel' }, fmtClock(endSec) + ' long'),
+    el('span', { class: 'anr-daw-zoomlabel' }, fmtPos(p, endSec) + (p.units === 'beats' ? ' beats long' : ' long')),
   ]);
   return { wrap, controls, end: endSec };
 }
@@ -301,9 +305,15 @@ export async function renderDaw(file: File, resultsEl: HTMLElement) {
     if (bytes[0] === 0x1F && bytes[1] === 0x8B) {
       // Ableton gzips its XML; the extension alone never says so.
       const xmlBytes = await gunzip(bytes, DECOMP_ENTRY_MAX);
-      if (!xmlBytes) throw new Error('gunzip failed');
+      if (!xmlBytes) {
+        // gzip ends with the unpacked size, which tells a big set from a damaged one.
+        const unpacked = new DataView(bytes.buffer).getUint32(bytes.length - 4, true);
+        throw new Error(unpacked > DECOMP_ENTRY_MAX
+          ? 'the set unpacks to ' + fmtBytes(unpacked) + ', more than the ' + fmtBytes(DECOMP_ENTRY_MAX) + ' that is read here.'
+          : 'its compressed data is damaged or cut off.');
+      }
       const doc = new DOMParser().parseFromString(new TextDecoder().decode(xmlBytes), 'application/xml');
-      if (doc.querySelector('parsererror')) throw new Error('bad xml');
+      if (doc.querySelector('parsererror')) throw new Error('the XML inside is not well formed.');
       p = parseAls(doc);
     } else {
       const text = new TextDecoder().decode(bytes);
@@ -315,7 +325,7 @@ export async function renderDaw(file: File, resultsEl: HTMLElement) {
       }
     }
   } catch (e) {
-    resultsEl.appendChild(errorCard('Could not read this project file.'));
+    resultsEl.appendChild(errorCard('Could not read this project file: ' + (e && (e as Error).message)));
     return;
   }
   if (!p) {
@@ -341,7 +351,7 @@ export async function renderDaw(file: File, resultsEl: HTMLElement) {
   tbl.appendChild(row('Tracks', String(p.tracks.length)));
   tbl.appendChild(rowHelp('Clips', clipTotal.toLocaleString() + (p.truncated ? ' (stopped counting here)' : ''),
     'Every positioned clip in the arrangement. Session-view clips in a Live set are not counted: they have no position on a timeline.'));
-  if (timeline.end) tbl.appendChild(row('Length', fmtClock(timeline.end) + (p.units === 'beats' ? ' (in beats)' : '')));
+  if (timeline.end) tbl.appendChild(row('Length', fmtPos(p, timeline.end) + (p.units === 'beats' ? ' beats' : '')));
   if (p.media.length) tbl.appendChild(rowHelp('Media files referenced', String(p.media.length),
     'A project points at its audio rather than containing it, so these are the files it needs alongside it to open complete.'));
   card.appendChild(tbl);

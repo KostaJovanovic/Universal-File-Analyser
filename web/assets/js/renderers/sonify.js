@@ -31,8 +31,9 @@
  * Everything stays on-device: File API in, Web Audio out, nothing uploaded.
  */
 import { el, downloadBlob, asciiBar, h3help } from '../core/util.js';
-import { fft, colormaps } from './spectrogram.js';
+import { fft, colormaps, windows } from './spectrogram.js';
 import { renderAudio } from './audio.js';
+import { encodeWav } from './video-avi.js';
 // Working-resolution caps. These do NOT drive synthesis speed - Griffin-Lim is
 // O(iterations x frames x N log N) and the oscillator bank is O(activeBins x
 // samples), both functions of duration / FFT size / iterations, not image size.
@@ -96,14 +97,14 @@ function sourceToImageData(src, maxW, maxH) {
     ctx.drawImage(src, 0, 0, w, h);
     return { imageData: ctx.getImageData(0, 0, w, h), resized: scale < 1, srcW: sw, srcH: sh, w, h };
 }
+const luma = (r, g, b) => (0.299 * r + 0.587 * g + 0.114 * b) / 255;
 // Build a 256-step lookup that inverts a named colormap: given a pixel colour it
 // finds the ramp position t in [0,1] whose colour is nearest. Used in
 // spectrogram mode to undo viridis/magma back into a magnitude. Grayscale short-
 // circuits to plain luminance.
 function makeColormapInverter(name) {
-    if (name === 'grayscale' || !colormaps[name]) {
-        return (r, g, b) => (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-    }
+    if (name === 'grayscale' || !colormaps[name])
+        return luma;
     const cmap = colormaps[name];
     const steps = 256;
     const lut = new Float32Array(steps * 3);
@@ -133,7 +134,7 @@ function channelValue(px, idx, src) {
         case 'r': return r / 255;
         case 'g': return g / 255;
         case 'b': return b / 255;
-        default: return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        default: return luma(r, g, b);
     }
 }
 /**
@@ -429,12 +430,6 @@ async function synthOscillatorGpu(mag, o, total, onProgress) {
     }
 }
 // ---------- synthesis: Griffin-Lim ----------
-function hannWindow(N) {
-    const w = new Float32Array(N);
-    for (let i = 0; i < N; i++)
-        w[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (N - 1));
-    return w;
-}
 // Inverse STFT: rebuild each frame's complex spectrum from target magnitude +
 // the current phase estimate, ifft, window, and overlap-add with window-power
 // normalisation. Hermitian symmetry is enforced so the output is real.
@@ -493,7 +488,7 @@ function stftPhase(samples, o, win) {
 }
 async function synthGriffin(mag, o, onProgress) {
     const N = o.fftSize, half = N >> 1, frames = o.frames;
-    const win = hannWindow(N);
+    const win = (windows[o.window] || windows.hann)(N);
     const pStride = half + 1;
     const phase = new Float32Array(frames * pStride);
     for (let i = 0; i < phase.length; i++)
@@ -524,37 +519,9 @@ function peakNormalise(channels, target = 0.9) {
         for (let i = 0; i < ch.length; i++)
             ch[i] *= g;
 }
-function encodeWav(channels, sampleRate) {
-    const numCh = channels.length;
-    const len = channels[0].length;
-    const buffer = new ArrayBuffer(44 + len * numCh * 2);
-    const view = new DataView(buffer);
-    const wr = (off, s) => { for (let i = 0; i < s.length; i++)
-        view.setUint8(off + i, s.charCodeAt(i)); };
-    wr(0, 'RIFF');
-    view.setUint32(4, 36 + len * numCh * 2, true);
-    wr(8, 'WAVE');
-    wr(12, 'fmt ');
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, numCh, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * numCh * 2, true);
-    view.setUint16(32, numCh * 2, true);
-    view.setUint16(34, 16, true);
-    wr(36, 'data');
-    view.setUint32(40, len * numCh * 2, true);
-    let off = 44;
-    for (let i = 0; i < len; i++) {
-        for (let c = 0; c < numCh; c++) {
-            let s = channels[c][i];
-            s = s < -1 ? -1 : s > 1 ? 1 : s;
-            view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-            off += 2;
-        }
-    }
-    return new Blob([buffer], { type: 'audio/wav' });
-}
+const toWav = (channels, sampleRate) => encodeWav({
+    numberOfChannels: channels.length, sampleRate, length: channels[0].length, getChannelData: (c) => channels[c],
+});
 // ---------- UI helpers (mirroring the spectrogram control markup) ----------
 // A single labelled control: mono-uppercase <label> + the control, styled by the
 // site's .anr-control rules. Pass an empty label for a bare control (e.g. a button).
@@ -656,7 +623,6 @@ const SETTINGS_HELP = 'Analyser reads your picture as a spectrogram: left to rig
  * Mount the sonifier UI into `mountEl` for an already-decoded image.
  *
  *   opts.source - HTMLImageElement / canvas / ImageBitmap to read pixels from.
- *                 When omitted, the File is decoded with createImageBitmap.
  */
 export async function renderSonify(file, mountEl, opts = {}) {
     mountEl.innerHTML = '';
@@ -665,18 +631,7 @@ export async function renderSonify(file, mountEl, opts = {}) {
     card.appendChild(headH);
     card.appendChild(headHelp);
     mountEl.appendChild(card);
-    // Resolve a pixel source (reuse the photo's already-decoded image when given).
-    let source = opts.source;
-    if (!source) {
-        try {
-            source = await createImageBitmap(file);
-        }
-        catch (e) {
-            card.appendChild(el('p', { class: 'anr-hint' }, 'Could not decode this image for sonification.'));
-            return;
-        }
-    }
-    const { imageData, resized, srcW, srcH, w: workW, h: workH } = sourceToImageData(source, MAX_COLS, MAX_ROWS);
+    const { imageData, resized, srcW, srcH, w: workW, h: workH } = sourceToImageData(opts.source, MAX_COLS, MAX_ROWS);
     if (resized)
         card.appendChild(el('p', { class: 'anr-hint' }, `Resized for synthesis: ${srcW} x ${srcH} to ${workW} x ${workH}.`));
     // ---- working-image canvas with scrub playhead ----
@@ -697,7 +652,6 @@ export async function renderSonify(file, mountEl, opts = {}) {
     // Preview into a separate buffer - the synthesis reads the pristine `imageData` and
     // applies the mapping itself, so baking it into those pixels would double-apply it.
     const viewCtx = viewCv.getContext('2d');
-    const basePixels = new Uint8ClampedArray(imageData.data);
     const displayData = viewCtx.createImageData(workW, workH);
     const gammaLut = new Uint8ClampedArray(256);
     // Reverse-colourmap preview: the exact inverter runs a 256-step nearest search per
@@ -709,7 +663,7 @@ export async function renderSonify(file, mountEl, opts = {}) {
     function cubeValue(r, g, b) {
         const name = cmapSel.value;
         if (name === 'grayscale' || !colormaps[name])
-            return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+            return luma(r, g, b);
         if (cubeName !== name) {
             cubeName = name;
             cubeLut = new Float32Array(CUBE * CUBE * CUBE);
@@ -728,7 +682,7 @@ export async function renderSonify(file, mountEl, opts = {}) {
         const g = +gammaSld._input.value;
         const left = leftSel.value;
         const dbInvert = dbTog._value === 'db';
-        const dst = displayData.data, src = basePixels;
+        const dst = displayData.data, src = imageData.data;
         const colour = !spectro && left === 'luma'; // keep the colour photo when reading luminance
         if (colour)
             for (let i = 0; i < 256; i++)
@@ -748,12 +702,7 @@ export async function renderSonify(file, mountEl, opts = {}) {
                 dst[i + 3] = src[i + 3];
                 continue;
             }
-            const r = src[i], gc = src[i + 1], b = src[i + 2];
-            let t = spectro ? cubeValue(r, gc, b)
-                : left === 'r' ? r / 255
-                    : left === 'g' ? gc / 255
-                        : left === 'b' ? b / 255
-                            : (0.299 * r + 0.587 * gc + 0.114 * b) / 255;
+            let t = spectro ? cubeValue(src[i], src[i + 1], src[i + 2]) : channelValue(src, i, left);
             if (invert)
                 t = 1 - t;
             let d;
@@ -891,7 +840,7 @@ export async function renderSonify(file, mountEl, opts = {}) {
     // moves the playhead over the picture too.
     async function buildOutput() {
         teardownAudio();
-        const blob = encodeWav(lastChannels, lastRate);
+        const blob = toWav(lastChannels, lastRate);
         const base = (file.name.replace(/\.[^.]+$/, '') || 'sonified') + '-sonified';
         const wavFile = new File([blob], base + '.wav', { type: 'audio/wav' });
         specSlot.style.display = 'block';
@@ -900,7 +849,7 @@ export async function renderSonify(file, mountEl, opts = {}) {
         specSlot.appendChild(analysisSlot);
         // inline: its own abort controller, so this never cancels the page's main
         // audio render (the other compare panel, or a newly dropped file).
-        await renderAudio(wavFile, analysisSlot, { spectrogramFirst: true, inline: true, signal: opts.signal });
+        await renderAudio(wavFile, analysisSlot, { inline: true, signal: opts.signal });
         if (opts.signal && opts.signal.aborted)
             return;
         // renderAudio builds its own hidden <audio>; borrow it to drive the image playhead.
@@ -995,7 +944,7 @@ export async function renderSonify(file, mountEl, opts = {}) {
         if (!lastChannels)
             return;
         const base = file.name.replace(/\.[^.]+$/, '') || 'sonified';
-        downloadBlob(base + '-sonified.wav', encodeWav(lastChannels, lastRate));
+        downloadBlob(base + '-sonified.wav', toWav(lastChannels, lastRate));
     });
     // Tidy up audio when the host view is replaced.
     if (opts.signal)
